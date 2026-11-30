@@ -347,6 +347,18 @@ async function initSchema() {
       );
 
       
+      
+      CREATE TABLE IF NOT EXISTS perfume_opening_movements (
+        id SERIAL PRIMARY KEY,
+        movement_date TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        credit NUMERIC DEFAULT 0,
+        debit NUMERIC DEFAULT 0,
+        balance_after NUMERIC DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_perfume_movements_date ON perfume_opening_movements(movement_date);
+
       CREATE TABLE IF NOT EXISTS cash_opening_movements (
         id SERIAL PRIMARY KEY,
         movement_date TEXT NOT NULL,
@@ -1290,12 +1302,13 @@ async function getCumulativeStats(sheetDate) {
 
 async function getDailySheet(sheetDate) {
   await initSchema();
-  const [sheet, priorUndeposited, priorPerfume, cumStats, cashSummary] = await Promise.all([
+  const [sheet, priorUndeposited, priorPerfume, cumStats, cashSummary, perfumeSummary] = await Promise.all([
     get('SELECT * FROM daily_sheets WHERE sheet_date = ?', [sheetDate]),
     getPriorUndepositedCash(sheetDate),
     getPriorPerfumeSales(sheetDate),
     getCumulativeStats(sheetDate),
-    getCashOpeningSummary()
+    getCashOpeningSummary(),
+    getPerfumeOpeningSummary()
   ]);
 
   if (!sheet) {
@@ -1308,6 +1321,7 @@ async function getDailySheet(sheetDate) {
       day_name: dayName,
       prior_undeposited_cash: priorUndeposited,
       cash_opening_balance: Number(cashSummary?.net_balance || 0),
+      perfume_opening_balance: Number(perfumeSummary?.net_balance || 0),
       prior_perfume_sales: priorPerfume,
       cum_stats: cumStats,
       sales_cash: 0,
@@ -1382,6 +1396,7 @@ async function getDailySheet(sheetDate) {
     ...sheet,
     prior_undeposited_cash: priorUndeposited,
     cash_opening_balance: Number(cashSummary?.net_balance || 0),
+    perfume_opening_balance: Number(perfumeSummary?.net_balance || 0),
     prior_perfume_sales: priorPerfume,
     cum_stats: cumStats,
     items: categorizedItems
@@ -2629,6 +2644,172 @@ async function deleteCashOpeningMovement(id) {
   return { success: true, summary };
 }
 
+
+// ----------------------------------------------------
+// Perfume Opening Movements (رصيد وحركات العطور)
+// ----------------------------------------------------
+async function getPerfumeOpeningSummary() {
+  await initSchema();
+  const row = await get(`
+    SELECT
+      COALESCE(SUM(credit), 0) as total_credit,
+      COALESCE(SUM(debit), 0) as total_debit,
+      COALESCE(SUM(credit - debit), 0) as net_balance,
+      COUNT(*) as count
+    FROM perfume_opening_movements
+  `);
+  return {
+    total_credit: Math.round(Number(row?.total_credit || 0) * 100) / 100,
+    total_debit: Math.round(Number(row?.total_debit || 0) * 100) / 100,
+    net_balance: Math.round(Number(row?.net_balance || 0) * 100) / 100,
+    count: parseInt(row?.count || 0, 10)
+  };
+}
+
+async function getPerfumeOpeningMovements(includeDaily = true) {
+  await initSchema();
+  const directMovements = await all('SELECT * FROM perfume_opening_movements ORDER BY movement_date ASC, id ASC');
+  
+  let allMovements = directMovements.map(r => ({
+    id: r.id,
+    source: 'settings', // حركة إعدادات مباشرة
+    movement_date: r.movement_date,
+    description: r.description || '',
+    credit: Number(r.credit || 0),
+    debit: Number(r.debit || 0),
+    balance_after: 0,
+    created_at: r.created_at
+  }));
+
+  // إثبات حركات مبيعات العطور التي تتم في دفتر اليومية
+  if (includeDaily) {
+    try {
+      // 1. من بنود اليومية daily_sheet_items
+      const dailyItems = await all(`
+        SELECT 
+          i.id as item_id,
+          s.sheet_date,
+          COALESCE(i.col1, '') as desc,
+          COALESCE(i.amount2, 0) as credit_amount,
+          COALESCE(i.amount1, 0) as debit_amount,
+          i.created_at
+        FROM daily_sheet_items i
+        JOIN daily_sheets s ON s.id = i.sheet_id
+        WHERE i.category IN ('perfume_sale', 'perfume_sales')
+          AND (COALESCE(i.amount1, 0) > 0 OR COALESCE(i.amount2, 0) > 0)
+        ORDER BY s.sheet_date ASC, i.id ASC
+      `);
+
+      dailyItems.forEach(item => {
+        allMovements.push({
+          id: 'daily_' + item.item_id,
+          source: 'daily_sheet', // مبيعات دفتر اليومية
+          movement_date: item.sheet_date,
+          description: (item.desc ? item.desc : 'مبيعات عطور') + ' (يومية ' + item.sheet_date + ')',
+          credit: Number(item.credit_amount || 0),
+          debit: Number(item.debit_amount || 0),
+          balance_after: 0,
+          created_at: item.created_at
+        });
+      });
+
+      // 2. من جدول daily_sheets للأيام التي تم تسجيل perfume_credit / perfume_debit فيها مباشرة
+      const directSheets = await all(`
+        SELECT 
+          id,
+          sheet_date,
+          COALESCE(perfume_desc, '') as desc,
+          COALESCE(perfume_credit, 0) as credit_amount,
+          COALESCE(perfume_debit, 0) as debit_amount,
+          created_at
+        FROM daily_sheets
+        WHERE (COALESCE(perfume_credit, 0) > 0 OR COALESCE(perfume_debit, 0) > 0)
+          AND id NOT IN (
+            SELECT DISTINCT sheet_id FROM daily_sheet_items WHERE category IN ('perfume_sale', 'perfume_sales')
+          )
+        ORDER BY sheet_date ASC, id ASC
+      `);
+
+      directSheets.forEach(sheet => {
+        allMovements.push({
+          id: 'sheet_' + sheet.id,
+          source: 'daily_sheet',
+          movement_date: sheet.sheet_date,
+          description: (sheet.desc ? sheet.desc : 'مبيعات عطور مباشرة') + ' (يومية ' + sheet.sheet_date + ')',
+          credit: Number(sheet.credit_amount || 0),
+          debit: Number(sheet.debit_amount || 0),
+          balance_after: 0,
+          created_at: sheet.created_at
+        });
+      });
+    } catch (e) {
+      console.warn('Warning loading daily perfume items:', e.message);
+    }
+  }
+
+  // ترتيب زمني تصاعدي للحركات
+  allMovements.sort((a, b) => {
+    const cmp = (a.movement_date || '').localeCompare(b.movement_date || '');
+    if (cmp !== 0) return cmp;
+    return String(a.id).localeCompare(String(b.id));
+  });
+
+  // حساب الرصيد التراكمي بعد كل حركة
+  let running = 0;
+  return allMovements.map(m => {
+    running = Math.round((running + m.credit - m.debit) * 100) / 100;
+    return {
+      ...m,
+      balance_after: running
+    };
+  });
+}
+
+async function addPerfumeOpeningMovement(data) {
+  await initSchema();
+  const dateStr = data.date || data.movement_date || new Date().toISOString().split('T')[0];
+  let credit = Number(data.credit || 0);
+  let debit = Number(data.debit || 0);
+  const initialBal = Number(data.initial_balance || 0);
+  let desc = String(data.description || '').trim();
+
+  if (initialBal > 0 && credit === 0 && debit === 0) {
+    credit = initialBal;
+    if (!desc) desc = 'رصيد العطور الافتتاحي';
+  } else if (!desc) {
+    desc = credit > 0 ? 'إضافة رصيد عطور (دائن)' : 'خصم من رصيد العطور (مدين)';
+  }
+
+  const prevSummary = await getPerfumeOpeningSummary();
+  const newBalance = Math.round((prevSummary.net_balance + credit - debit) * 100) / 100;
+
+  const res = await run(
+    'INSERT INTO perfume_opening_movements (movement_date, description, credit, debit, balance_after) VALUES (?, ?, ?, ?, ?)',
+    [dateStr, desc, credit, debit, newBalance]
+  );
+
+  const summary = await getPerfumeOpeningSummary();
+  return {
+    success: true,
+    movement: {
+      id: res.lastInsertRowid,
+      movement_date: dateStr,
+      description: desc,
+      credit,
+      debit,
+      balance_after: newBalance
+    },
+    summary
+  };
+}
+
+async function deletePerfumeOpeningMovement(id) {
+  await initSchema();
+  await run('DELETE FROM perfume_opening_movements WHERE id = ?', [id]);
+  const summary = await getPerfumeOpeningSummary();
+  return { success: true, summary };
+}
+
 const db = {
   pool,
   getAccounts,
@@ -2695,7 +2876,11 @@ const db = {
   getCashOpeningSummary,
   getCashOpeningMovements,
   addCashOpeningMovement,
-  deleteCashOpeningMovement
+  deleteCashOpeningMovement,
+  getPerfumeOpeningSummary,
+  getPerfumeOpeningMovements,
+  addPerfumeOpeningMovement,
+  deletePerfumeOpeningMovement
 };
 
 export default db;

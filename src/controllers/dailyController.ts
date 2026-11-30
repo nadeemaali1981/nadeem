@@ -83,6 +83,7 @@ let state = {
   notes: '',
   priorUndepositedCash: 0,
   cashOpeningBalance: 0,
+  perfumeOpeningBalance: 0,
   priorPerfumeSales: 0,
   items: {
     internal_expenses: [],
@@ -411,6 +412,7 @@ async function loadSheet(dateStr) {
     state.notes = data.notes || '';
     state.priorUndepositedCash = Number(data.prior_undeposited_cash || 0);
       state.cashOpeningBalance = Number(data.cash_opening_balance || 0);
+    state.perfumeOpeningBalance = Number(data.perfume_opening_balance || 0);
     state.priorPerfumeSales = Number(data.prior_perfume_sales || 0);
     state.cum_stats = data.cum_stats || { cum_sales: 0, cum_items: 0, year_sales: 0, year_items: 0 };
     state.perfume = {
@@ -2002,7 +2004,7 @@ function recalculateAll() {
   setText('kpiPerfumeSub', `دائن: ${formatMoney(sumPerfumeCredit)} | مدين: ${formatMoney(sumPerfumeDebit)}`);
 
   // إجمالي العطور KPI (تراكمي لجميع دفاتر اليومية) - أي قيمة مدين تخصم من إجمالي العطور
-  const totalPerfumes = (state.priorPerfumeSales || 0) + (sumPerfumeCredit - sumPerfumeDebit);
+  const totalPerfumes = (state.priorPerfumeSales || 0) + (state.perfumeOpeningBalance || 0) + (sumPerfumeCredit - sumPerfumeDebit);
   setText('kpiTotalPerfumeSales', formatMoney(totalPerfumes));
 
   // 1. معادلة الصندوق الحالي لليوم:
@@ -2536,6 +2538,10 @@ function showToast(msg) {
   (window as any).markUnsaved = markUnsaved;
   (window as any).saveSheet = saveSheet;
   (window as any).clearCurrentSheetFields = clearCurrentSheetFields;
+    (window as any).updatePerfumeOpeningBalanceInDaily = function(newBalance) {
+      state.perfumeOpeningBalance = Number(newBalance || 0);
+      recalculateAll();
+    };
     (window as any).updateCashOpeningBalanceInDaily = function(newBalance) {
       state.cashOpeningBalance = Number(newBalance || 0);
       recalculateAll();
