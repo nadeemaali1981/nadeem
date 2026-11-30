@@ -1094,6 +1094,7 @@ function openModalAddSupplierInvoice() {
 // 4. Employees Module
 let currentEmployeesList: any[] = [];
 let editingEmployeeId: number | null = null;
+let activeEmployeeDetailId: any = null;
 
 function syncEmployeesPageToDailyDropdown(employeesList: any[]) {
   try {
@@ -1136,6 +1137,60 @@ fetch('/api/modules/employees')
   })
   .catch(() => {});
 
+function renderEmployeesNavTabs(employees: any[]) {
+  const tabsContainer = document.getElementById('employeesNavTabs');
+  const countEl = document.getElementById('employeesNavCount');
+  if (!tabsContainer) return;
+  tabsContainer.innerHTML = '';
+
+  const list = Array.isArray(employees) ? employees : [];
+  if (countEl) countEl.textContent = '(' + list.length + ' موظف مسجل)';
+
+  if (list.length === 0) {
+    tabsContainer.innerHTML = '<span style="font-size:0.8rem; color:#94a3b8;">لا يوجد موظفون مضافون حالياً.</span>';
+    return;
+  }
+
+  // زر "جدول جميع الموظفين"
+  const allBtn = document.createElement('button');
+  allBtn.type = 'button';
+  allBtn.className = 'btn btn-secondary btn-sm';
+  const isAllActive = !activeEmployeeDetailId;
+  allBtn.style.cssText = isAllActive
+    ? 'padding: 5px 12px; font-size: 0.82rem; font-weight: 800; border-radius: 6px; background: #0d9488; color: #fff; border: 1px solid #0f766e; box-shadow: 0 1px 3px rgba(13,148,136,0.25);'
+    : 'padding: 5px 12px; font-size: 0.82rem; font-weight: 700; border-radius: 6px; background: #f8fafc; border: 1px solid #cbd5e1; color: #334155;';
+  allBtn.innerHTML = '📋 جدول جميع الموظفين';
+  allBtn.onclick = () => showEmployeesOverview();
+  tabsContainer.appendChild(allBtn);
+
+  list.forEach(e => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-sm';
+    const isCurrent = Number(activeEmployeeDetailId) === Number(e.id);
+    btn.style.cssText = isCurrent
+      ? 'padding: 5px 12px; font-size: 0.82rem; font-weight: 800; border-radius: 6px; background: #0d9488; color: #fff; border: 1px solid #0f766e; box-shadow: 0 1px 3px rgba(13,148,136,0.25);'
+      : 'padding: 5px 12px; font-size: 0.82rem; font-weight: 700; border-radius: 6px; background: #f0fdfa; color: #0f766e; border: 1px solid #99f6e4; transition: all 0.15s;';
+    btn.innerHTML = '👤 ' + escapeHtml(e.name);
+    btn.onclick = () => openEmployeeDetailPage(e.id);
+    tabsContainer.appendChild(btn);
+  });
+}
+(window as any).renderEmployeesNavTabs = renderEmployeesNavTabs;
+
+function showEmployeesOverview() {
+  activeEmployeeDetailId = null;
+  const overviewEl = document.getElementById('employeesOverviewView');
+  const detailEl = document.getElementById('employeeDetailView');
+  if (overviewEl) overviewEl.style.display = 'block';
+  if (detailEl) detailEl.style.display = 'none';
+
+  if (Array.isArray(currentEmployeesList)) {
+    renderEmployeesNavTabs(currentEmployeesList);
+  }
+}
+(window as any).showEmployeesOverview = showEmployeesOverview;
+
 async function loadEmployeesTab() {
   try {
     const res = await fetch('/api/modules/employees');
@@ -1151,50 +1206,220 @@ async function loadEmployeesTab() {
     currentEmployeesList = employees;
     syncEmployeesPageToDailyDropdown(employees);
 
-    document.getElementById('empKpiTotal').textContent = String(employees.length);
+    const totalEl = document.getElementById('empKpiTotal');
+    if (totalEl) totalEl.textContent = String(employees.length);
     let sumSales = 0;
     let sumAdvances = 0;
     employees.forEach(e => {
-      sumSales += (e.total_sales || 0);
-      sumAdvances += (e.total_advances || 0);
+      sumSales += (Number(e.total_sales) || 0);
+      sumAdvances += (Number(e.total_advances) || 0);
     });
-    document.getElementById('empKpiTotalSales').textContent = formatCurrency(sumSales);
-    document.getElementById('empKpiTotalAdvances').textContent = formatCurrency(sumAdvances);
+    const totalSalesEl = document.getElementById('empKpiTotalSales');
+    const totalAdvEl = document.getElementById('empKpiTotalAdvances');
+    if (totalSalesEl) totalSalesEl.textContent = formatCurrency(sumSales);
+    if (totalAdvEl) totalAdvEl.textContent = formatCurrency(sumAdvances);
+
+    renderEmployeesNavTabs(employees);
 
     const tbody = document.getElementById('employeesTableBody');
-    if (!tbody) return;
-    if (employees.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="7" style="text-align:center; padding:1.5rem;">لا يوجد موظفون مسجلون. انقر فوق (+ إضافة موظف جديد)</td></tr>';
-      return;
+    if (tbody) {
+      if (employees.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="7" style="text-align:center; padding:1.5rem;">لا يوجد موظفون مسجلون. انقر فوق (+ إضافة موظف جديد)</td></tr>';
+      } else {
+        tbody.innerHTML = '';
+        employees.forEach(e => {
+          const tr = document.createElement('tr');
+          tr.innerHTML = `
+            <td style="text-align:center; font-weight:700; color:#0f766e;">${escapeHtml(e.employee_id || '-')}</td>
+            <td style="text-align:center; font-weight:700;">
+              <a href="javascript:void(0)" onclick="openEmployeeDetailPage(${e.id})" style="color:#0f766e; text-decoration:underline; cursor:pointer;" title="عرض صفحة الموظف">
+                ${escapeHtml(e.name)}
+              </a>
+            </td>
+            <td style="text-align:center;">${escapeHtml(e.phone || '-')}</td>
+            <td style="text-align:center; font-weight:600;">${formatCurrency(e.salary)}</td>
+            <td style="text-align:center; font-weight:700; color:#059669;">${formatCurrency(e.total_sales)}</td>
+            <td style="text-align:center; font-weight:700; color:#dc2626;">${formatCurrency(e.total_advances)}</td>
+            <td style="text-align:center; white-space:nowrap;">
+              <div style="display:inline-flex; align-items:center; justify-content:center; gap:6px;">
+                <button type="button" class="btn-del-row" style="color:#0f766e;" title="الصفحة الخاصة بالموظف" onclick="openEmployeeDetailPage(${e.id})">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+                </button>
+                <button type="button" class="btn-del-row" style="color:#0284c7;" title="تعديل بيانات الموظف" onclick="openEditEmployeeModal(${e.id})">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+                </button>
+                <button type="button" class="btn-del-row" title="حذف الموظف" onclick="deleteModuleItem('/api/modules/employees/${e.id}', loadEmployeesTab)">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18m-2 0v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6m3 0V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+                </button>
+              </div>
+            </td>
+          `;
+          tbody.appendChild(tr);
+        });
+      }
     }
 
-    tbody.innerHTML = '';
-    employees.forEach(e => {
-      const tr = document.createElement('tr');
-      tr.innerHTML = `
-        <td style="text-align:center; font-weight:700; color:#0f766e;">${e.employee_id || '-'}</td>
-        <td style="text-align:center; font-weight:700;">${e.name}</td>
-        <td style="text-align:center;">${e.phone || '-'}</td>
-        <td style="text-align:center; font-weight:600;">${formatCurrency(e.salary)}</td>
-        <td style="text-align:center; font-weight:700; color:#059669;">${formatCurrency(e.total_sales)}</td>
-        <td style="text-align:center; font-weight:700; color:#dc2626;">${formatCurrency(e.total_advances)}</td>
-        <td style="text-align:center; white-space:nowrap;">
-          <div style="display:inline-flex; align-items:center; justify-content:center; gap:6px;">
-            <button type="button" class="btn-del-row" style="color:#0284c7;" title="تعديل بيانات الموظف" onclick="openEditEmployeeModal(${e.id})">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
-            </button>
-            <button type="button" class="btn-del-row" title="حذف الموظف" onclick="deleteModuleItem('/api/modules/employees/${e.id}', loadEmployeesTab)">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18m-2 0v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6m3 0V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
-            </button>
-          </div>
-        </td>
-      `;
-      tbody.appendChild(tr);
-    });
+    if (activeEmployeeDetailId) {
+      openEmployeeDetailPage(activeEmployeeDetailId);
+    }
   } catch (err) {
     console.error('Error loading employees:', err);
   }
 }
+(window as any).loadEmployeesTab = loadEmployeesTab;
+
+async function openEmployeeDetailPage(empId: any) {
+  const emp = currentEmployeesList.find(item => Number(item.id) === Number(empId));
+  if (!emp) return;
+
+  activeEmployeeDetailId = Number(emp.id);
+
+  const overviewEl = document.getElementById('employeesOverviewView');
+  const detailEl = document.getElementById('employeeDetailView');
+  if (overviewEl) overviewEl.style.display = 'none';
+  if (detailEl) detailEl.style.display = 'block';
+
+  renderEmployeesNavTabs(currentEmployeesList);
+
+  // Set Header & Badges
+  const titleName = document.getElementById('empDetailName');
+  if (titleName) titleName.textContent = emp.name;
+
+  const cardSub = document.getElementById('empDetailCardSub');
+  if (cardSub) cardSub.textContent = 'الرقم الوظيفي: ' + (emp.employee_id || '-');
+
+  const jobBadge = document.getElementById('empDetJobBadge');
+  if (jobBadge) jobBadge.textContent = emp.job_title || 'موظف مبيعات';
+
+  // Set KPIs
+  const kpiSalary = document.getElementById('empDetKpiSalary');
+  const kpiSocial = document.getElementById('empDetKpiSocialSecurity');
+  const kpiSales = document.getElementById('empDetKpiSales');
+  const kpiAdvances = document.getElementById('empDetKpiAdvances');
+  const kpiNet = document.getElementById('empDetKpiNet');
+
+  const basicSal = Number(emp.salary || 0);
+  const socialSal = Number(emp.social_security_salary || 0);
+  const totalSales = Number(emp.total_sales || 0);
+  const totalAdv = Number(emp.total_advances || 0);
+  const netRem = basicSal - totalAdv;
+
+  if (kpiSalary) kpiSalary.textContent = formatCurrency(basicSal);
+  if (kpiSocial) kpiSocial.textContent = formatCurrency(socialSal);
+  if (kpiSales) kpiSales.textContent = formatCurrency(totalSales);
+  if (kpiAdvances) kpiAdvances.textContent = formatCurrency(totalAdv);
+  if (kpiNet) {
+    kpiNet.textContent = formatCurrency(netRem);
+    kpiNet.style.color = netRem < 0 ? '#dc2626' : '#059669';
+  }
+
+  // Set Dedicated Table Values
+  const valId = document.getElementById('empDetValId');
+  const valName = document.getElementById('empDetValName');
+  const valPhone = document.getElementById('empDetValPhone');
+  const valSalary = document.getElementById('empDetValSalary');
+  const valOfficialHire = document.getElementById('empDetValOfficialHireDate');
+  const valCurrentYear = document.getElementById('empDetValCurrentYearStartDate');
+  const valDailyHours = document.getElementById('empDetValDailyHours');
+  const valSocial = document.getElementById('empDetValSocialSecuritySalary');
+  const overtimeRow = document.getElementById('empDetValOvertimeRow');
+  const valOvertime = document.getElementById('empDetValOvertimeHours');
+
+  if (valId) valId.textContent = emp.employee_id || '-';
+  if (valName) valName.textContent = emp.name || '-';
+  if (valPhone) valPhone.textContent = emp.phone || '-';
+  if (valSalary) valSalary.textContent = formatCurrency(basicSal);
+  if (valOfficialHire) valOfficialHire.textContent = emp.official_hire_date || '-';
+  if (valCurrentYear) valCurrentYear.textContent = emp.current_year_start_date || emp.hire_date || '-';
+  
+  const dailyHoursNum = Number(emp.daily_working_hours !== undefined && emp.daily_working_hours !== null && emp.daily_working_hours !== '' ? emp.daily_working_hours : 8);
+  if (valDailyHours) valDailyHours.textContent = dailyHoursNum + ' ساعات يومياً';
+  if (valSocial) valSocial.textContent = formatCurrency(socialSal);
+
+  if (overtimeRow && valOvertime) {
+    if (dailyHoursNum > 8) {
+      overtimeRow.style.display = 'table-row';
+      valOvertime.textContent = emp.overtime_purpose_hours 
+        ? emp.overtime_purpose_hours 
+        : ('احتساب إضافي (' + (Math.round((dailyHoursNum - 8) * 100) / 100) + ' ساعات تزيد عن 8 ساعات)');
+    } else {
+      overtimeRow.style.display = 'none';
+    }
+  }
+
+  // Load Transactions Statement for this employee
+  await loadEmployeeTransactions(emp.id, emp.name);
+}
+(window as any).openEmployeeDetailPage = openEmployeeDetailPage;
+
+async function loadEmployeeTransactions(empId: any, empName: string) {
+  const tbody = document.getElementById('empDetailTransactionsBody');
+  const rowsCountEl = document.getElementById('empDetRowsCount');
+  if (!tbody) return;
+
+  tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; padding:1.25rem; color:#64748b;">جاري تحميل سجل حركات الموظف...</td></tr>';
+
+  try {
+    const res = await fetch('/api/modules/employees/' + empId + '/statement?name=' + encodeURIComponent(empName));
+    const data = await res.json();
+    const transactions = data?.statement?.transactions || [];
+
+    if (rowsCountEl) rowsCountEl.textContent = transactions.length + ' حركة مسجلة';
+
+    if (transactions.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; padding:1.25rem; color:#94a3b8;">لا توجد سلف أو مبيعات مسجلة لهذا الموظف في دفاتر اليومية.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = '';
+    transactions.forEach((tx: any) => {
+      const tr = document.createElement('tr');
+      const isAdvance = tx.type === 'advance';
+      const badgeClass = isAdvance ? 'badge-bounced' : 'badge-completed';
+      const badgeText = isAdvance ? 'سلفة / مسحوبات' : 'مبيعات يومية';
+      const amtColor = isAdvance ? '#dc2626' : '#059669';
+
+      tr.innerHTML = `
+        <td style="text-align:center; font-weight:600; white-space:nowrap;">${escapeHtml(tx.date)}</td>
+        <td style="text-align:center;"><span class="badge-status ${badgeClass}">${badgeText}</span></td>
+        <td style="text-align:center; font-weight:800; color:${amtColor}; direction:ltr;">${formatCurrency(tx.amount)}</td>
+        <td style="text-align:right; font-weight:600; color:#334155;">${escapeHtml(tx.notes || '-')}</td>
+      `;
+      tbody.appendChild(tr);
+    });
+  } catch (err) {
+    console.error('Error loading employee transactions:', err);
+    tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; padding:1.25rem; color:#dc2626;">تعذر جلب سجل الحركات</td></tr>';
+  }
+}
+
+function openEditActiveEmployee() {
+  if (activeEmployeeDetailId) {
+    openEditEmployeeModal(activeEmployeeDetailId);
+  }
+}
+(window as any).openEditActiveEmployee = openEditActiveEmployee;
+
+function handleEmpDailyHoursChange(val: any) {
+  const hours = parseFloat(val) || 0;
+  const group = document.getElementById('empOvertimeGroup');
+  const input = document.getElementById('empFormOvertimeHours') as HTMLInputElement;
+  if (!group) return;
+  if (hours > 8) {
+    group.style.display = 'block';
+    if (input && (!input.value || input.getAttribute('data-auto') === 'true')) {
+      const extra = Math.round((hours - 8) * 100) / 100;
+      input.value = extra + ' ساعة إضافية يومياً (تزيد عن 8 ساعات)';
+      input.setAttribute('data-auto', 'true');
+    }
+  } else {
+    group.style.display = 'none';
+    if (input && input.getAttribute('data-auto') === 'true') {
+      input.value = '';
+    }
+  }
+}
+(window as any).handleEmpDailyHoursChange = handleEmpDailyHoursChange;
 
 window.openEditEmployeeModal = function(empId: number) {
   const emp = currentEmployeesList.find(item => Number(item.id) === Number(empId));
@@ -1212,13 +1437,33 @@ window.openEditEmployeeModal = function(empId: number) {
   const nameInput = form.querySelector('[name="name"]') as HTMLInputElement;
   const phoneInput = form.querySelector('[name="phone"]') as HTMLInputElement;
   const salaryInput = form.querySelector('[name="salary"]') as HTMLInputElement;
+  const currentYearDateInput = form.querySelector('[name="current_year_start_date"]') as HTMLInputElement;
   const hireDateInput = form.querySelector('[name="hire_date"]') as HTMLInputElement;
+  const officialHireDateInput = form.querySelector('[name="official_hire_date"]') as HTMLInputElement;
+  const dailyHoursInput = form.querySelector('[name="daily_working_hours"]') as HTMLInputElement;
+  const socialSecurityInput = form.querySelector('[name="social_security_salary"]') as HTMLInputElement;
+  const overtimeInput = form.querySelector('[name="overtime_purpose_hours"]') as HTMLInputElement;
 
   if (empIdInput) empIdInput.value = emp.employee_id || '';
   if (nameInput) nameInput.value = emp.name || '';
   if (phoneInput) phoneInput.value = emp.phone || '';
   if (salaryInput) salaryInput.value = emp.salary !== undefined && emp.salary !== null ? String(emp.salary) : '';
-  if (hireDateInput) hireDateInput.value = emp.hire_date || '';
+  const cDate = emp.current_year_start_date || emp.hire_date || '';
+  if (currentYearDateInput) currentYearDateInput.value = cDate;
+  if (hireDateInput) hireDateInput.value = cDate;
+  if (officialHireDateInput) officialHireDateInput.value = emp.official_hire_date || '';
+  const dHours = emp.daily_working_hours !== undefined && emp.daily_working_hours !== null && emp.daily_working_hours !== '' ? String(emp.daily_working_hours) : '8';
+  if (dailyHoursInput) dailyHoursInput.value = dHours;
+  if (socialSecurityInput) socialSecurityInput.value = emp.social_security_salary !== undefined && emp.social_security_salary !== null ? String(emp.social_security_salary) : '0';
+  if (overtimeInput) {
+    overtimeInput.value = emp.overtime_purpose_hours || '';
+    overtimeInput.removeAttribute('data-auto');
+  }
+
+  handleEmpDailyHoursChange(dHours);
+  if (overtimeInput && emp.overtime_purpose_hours) {
+    overtimeInput.value = emp.overtime_purpose_hours;
+  }
 
   modal.classList.add('open');
   setTimeout(() => {
@@ -2470,6 +2715,11 @@ window.openModal = function(modalId) {
     const modal = document.getElementById('modalAddEmployee');
     const titleEl = modal?.querySelector('.modal-header h3');
     if (titleEl) titleEl.textContent = '+ إضافة موظف جديد';
+    const dailyHoursInput = form?.querySelector('[name="daily_working_hours"]') as HTMLInputElement;
+    if (dailyHoursInput) dailyHoursInput.value = '8';
+    if (typeof (window as any).handleEmpDailyHoursChange === 'function') {
+      (window as any).handleEmpDailyHoursChange(8);
+    }
   }
   const m = document.getElementById(modalId);
   if (m) m.classList.add('open');
@@ -2518,14 +2768,20 @@ window.submitAddSupplier = function(e) {
 
 window.submitAddEmployee = async function(e) {
   e.preventDefault();
+  const form = document.getElementById('formAddEmployee') as HTMLFormElement;
+  if (!form) return;
+  const formData = new FormData(form);
+  const data = Object.fromEntries(formData.entries());
+
+  if (data.current_year_start_date && !data.hire_date) {
+    data.hire_date = data.current_year_start_date;
+  }
+
   if (editingEmployeeId !== null) {
-    const form = document.getElementById('formAddEmployee') as HTMLFormElement;
-    if (!form) return;
-    const formData = new FormData(form);
-    const data = Object.fromEntries(formData.entries());
     const oldEmp = currentEmployeesList.find(item => Number(item.id) === Number(editingEmployeeId));
+    const updatedId = editingEmployeeId;
     try {
-      const res = await fetch(`/api/modules/employees/${editingEmployeeId}`, {
+      const res = await fetch('/api/modules/employees/' + editingEmployeeId, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(data)
@@ -2547,6 +2803,9 @@ window.submitAddEmployee = async function(e) {
         closeModal('modalAddEmployee');
         showToast('تم تعديل بيانات الموظف بنجاح!');
         await loadEmployeesTab();
+        if (activeEmployeeDetailId && Number(activeEmployeeDetailId) === Number(updatedId)) {
+          openEmployeeDetailPage(updatedId);
+        }
       } else {
         const err = await res.json();
         alert('خطأ: ' + (err.error || 'تعذر حفظ التعديلات'));
@@ -2557,7 +2816,30 @@ window.submitAddEmployee = async function(e) {
     }
     return;
   }
-  submitForm('/api/modules/employees', 'formAddEmployee', 'modalAddEmployee', loadEmployeesTab);
+
+  try {
+    const res = await fetch('/api/modules/employees', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data)
+    });
+    if (res.ok) {
+      const newEmp = await res.json();
+      form.reset();
+      closeModal('modalAddEmployee');
+      showToast('تمت إضافة الموظف بنجاح!');
+      await loadEmployeesTab();
+      if (newEmp && newEmp.id) {
+        openEmployeeDetailPage(newEmp.id);
+      }
+    } else {
+      const err = await res.json();
+      alert('خطأ: ' + (err.error || 'تعذر الحفظ'));
+    }
+  } catch (e) {
+    console.error(e);
+    alert('حدث خطأ أثناء الحفظ');
+  }
 };
 
 window.submitAddCheck = function(e) {

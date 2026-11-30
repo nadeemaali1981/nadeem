@@ -175,6 +175,11 @@ app.post('/api/modules/suppliers/invoices', async (c) => c.json(await db.createS
 app.delete('/api/modules/suppliers/invoices/:id', async (c) => c.json(await db.deleteSupplierInvoice(parseInt(c.req.param('id'), 10))));
 app.delete('/api/modules/suppliers/:id', async (c) => c.json(await db.deleteSupplier(parseInt(c.req.param('id'), 10))));
 app.get('/api/modules/employees', async (c) => c.json(await db.getEmployeesList()));
+app.get('/api/modules/employees/:id/statement', async (c) => {
+  const id = parseInt(c.req.param('id'), 10);
+  const name = c.req.query('name') || '';
+  return c.json(await db.getEmployeeStatement(id, name));
+});
 app.post('/api/modules/employees', async (c) => c.json(await db.createEmployee(await c.req.json()), 201));
 app.put('/api/modules/employees/:id', async (c) => c.json(await db.updateEmployee(parseInt(c.req.param('id'), 10), await c.req.json())));
 app.patch('/api/modules/employees/:id', async (c) => c.json(await db.updateEmployee(parseInt(c.req.param('id'), 10), await c.req.json())));

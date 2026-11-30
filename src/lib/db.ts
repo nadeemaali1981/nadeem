@@ -342,6 +342,11 @@ async function initSchema() {
         phone TEXT,
         salary REAL DEFAULT 0,
         hire_date TEXT,
+        current_year_start_date TEXT DEFAULT '',
+        official_hire_date TEXT DEFAULT '',
+        daily_working_hours NUMERIC DEFAULT 8,
+        overtime_purpose_hours TEXT DEFAULT '',
+        social_security_salary NUMERIC DEFAULT 0,
         notes TEXT,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
@@ -397,6 +402,12 @@ async function initSchema() {
         ALTER TABLE daily_sheets ADD COLUMN IF NOT EXISTS deposit_owner_hand REAL DEFAULT 0;
         ALTER TABLE daily_sheets ADD COLUMN IF NOT EXISTS deposit_owner_hand_date TEXT DEFAULT '';
         ALTER TABLE contacts ADD COLUMN IF NOT EXISTS opening_balance NUMERIC DEFAULT 0;
+        ALTER TABLE employees ADD COLUMN IF NOT EXISTS current_year_start_date TEXT DEFAULT '';
+        ALTER TABLE employees ADD COLUMN IF NOT EXISTS official_hire_date TEXT DEFAULT '';
+        ALTER TABLE employees ADD COLUMN IF NOT EXISTS daily_working_hours NUMERIC DEFAULT 8;
+        ALTER TABLE employees ADD COLUMN IF NOT EXISTS overtime_purpose_hours TEXT DEFAULT '';
+        ALTER TABLE employees ADD COLUMN IF NOT EXISTS social_security_salary NUMERIC DEFAULT 0;
+        UPDATE employees SET current_year_start_date = hire_date WHERE (current_year_start_date IS NULL OR current_year_start_date = '') AND hire_date IS NOT NULL AND hire_date != '';
       `);
     } catch (migErr) {
       console.warn('PostgreSQL column migration note:', migErr.message);
@@ -2098,19 +2109,45 @@ async function getEmployeesList() {
 async function createEmployee(data) {
   await initSchema();
   const nextId = data.employee_id || await generateNextNumber('EMP', 'employees', 'employee_id');
+  const hireDate = data.current_year_start_date || data.hire_date || new Date().toISOString().split('T')[0];
+  const currentYearDate = data.current_year_start_date || hireDate;
+  const officialHireDate = data.official_hire_date || '';
+  const dailyHours = data.daily_working_hours !== undefined && data.daily_working_hours !== '' ? Number(data.daily_working_hours) : 8;
+  const overtimePurpose = data.overtime_purpose_hours !== undefined ? String(data.overtime_purpose_hours) : '';
+  const socialSecurity = data.social_security_salary !== undefined && data.social_security_salary !== '' ? Number(data.social_security_salary) : 0;
+
   const res = await run(
-    'INSERT INTO employees (employee_id, name, job_title, phone, salary, hire_date, notes) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    `INSERT INTO employees (
+      employee_id, name, job_title, phone, salary, 
+      hire_date, current_year_start_date, official_hire_date, 
+      daily_working_hours, overtime_purpose_hours, social_security_salary, notes
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       nextId,
       data.name,
       data.job_title || 'موظف مبيعات',
       data.phone || '',
       Number(data.salary || 0),
-      data.hire_date || new Date().toISOString().split('T')[0],
+      hireDate,
+      currentYearDate,
+      officialHireDate,
+      dailyHours,
+      overtimePurpose,
+      socialSecurity,
       data.notes || ''
     ]
   );
-  return { id: res.lastInsertRowid, employee_id: nextId, ...data };
+  return { 
+    id: res.lastInsertRowid, 
+    employee_id: nextId, 
+    ...data,
+    hire_date: hireDate,
+    current_year_start_date: currentYearDate,
+    official_hire_date: officialHireDate,
+    daily_working_hours: dailyHours,
+    overtime_purpose_hours: overtimePurpose,
+    social_security_salary: socialSecurity
+  };
 }
 
 async function updateEmployee(id, data) {
@@ -2122,11 +2159,40 @@ async function updateEmployee(id, data) {
   const newEmpId = String(data.employee_id !== undefined ? data.employee_id : existing.employee_id).trim() || existing.employee_id;
   const newPhone = data.phone !== undefined ? String(data.phone) : (existing.phone || '');
   const newSalary = data.salary !== undefined && data.salary !== '' ? Number(data.salary) : Number(existing.salary || 0);
-  const newHireDate = data.hire_date !== undefined && data.hire_date !== '' ? String(data.hire_date) : (existing.hire_date || '');
+  const newCurrentYearDate = data.current_year_start_date !== undefined && data.current_year_start_date !== '' 
+    ? String(data.current_year_start_date) 
+    : (data.hire_date !== undefined && data.hire_date !== '' ? String(data.hire_date) : (existing.current_year_start_date || existing.hire_date || ''));
+  const newOfficialHireDate = data.official_hire_date !== undefined ? String(data.official_hire_date) : (existing.official_hire_date || '');
+  const newDailyHours = data.daily_working_hours !== undefined && data.daily_working_hours !== '' ? Number(data.daily_working_hours) : Number(existing.daily_working_hours || 8);
+  const newOvertimePurpose = data.overtime_purpose_hours !== undefined ? String(data.overtime_purpose_hours) : (existing.overtime_purpose_hours || '');
+  const newSocialSecuritySalary = data.social_security_salary !== undefined && data.social_security_salary !== '' ? Number(data.social_security_salary) : Number(existing.social_security_salary || 0);
 
   await run(
-    'UPDATE employees SET employee_id = ?, name = ?, phone = ?, salary = ?, hire_date = ? WHERE id = ?',
-    [newEmpId, newName, newPhone, newSalary, newHireDate, Number(id)]
+    `UPDATE employees SET 
+      employee_id = ?, 
+      name = ?, 
+      phone = ?, 
+      salary = ?, 
+      hire_date = ?, 
+      current_year_start_date = ?, 
+      official_hire_date = ?, 
+      daily_working_hours = ?, 
+      overtime_purpose_hours = ?, 
+      social_security_salary = ? 
+    WHERE id = ?`,
+    [
+      newEmpId,
+      newName,
+      newPhone,
+      newSalary,
+      newCurrentYearDate,
+      newCurrentYearDate,
+      newOfficialHireDate,
+      newDailyHours,
+      newOvertimePurpose,
+      newSocialSecuritySalary,
+      Number(id)
+    ]
   );
 
   if (existing.name && newName && existing.name !== newName) {
@@ -2142,7 +2208,98 @@ async function updateEmployee(id, data) {
     name: newName,
     phone: newPhone,
     salary: newSalary,
-    hire_date: newHireDate
+    hire_date: newCurrentYearDate,
+    current_year_start_date: newCurrentYearDate,
+    official_hire_date: newOfficialHireDate,
+    daily_working_hours: newDailyHours,
+    overtime_purpose_hours: newOvertimePurpose,
+    social_security_salary: newSocialSecuritySalary
+  };
+}
+
+async function getEmployeeStatement(empId, empName) {
+  await initSchema();
+  let emp = null;
+  if (empId) {
+    emp = await get('SELECT * FROM employees WHERE id = ?', [Number(empId)]);
+  }
+  if (!emp && empName) {
+    emp = await get('SELECT * FROM employees WHERE name = ?', [empName]);
+  }
+  if (!emp) {
+    return { employee: null, statement: { kpis: {}, transactions: [] } };
+  }
+
+  const advRows = await all(`
+    SELECT i.id, s.sheet_date as date, i.col1, i.col2, i.amount1 as amount, i.notes
+    FROM daily_sheet_items i
+    JOIN daily_sheets s ON s.id = i.sheet_id
+    WHERE i.category IN ('employee_advance', 'employee_advances') AND (i.col1 = ? OR i.col1 LIKE ?)
+    ORDER BY s.sheet_date ASC, i.id ASC
+  `, [emp.name, `%${emp.name}%`]);
+
+  const salesRows = await all(`
+    SELECT i.id, s.sheet_date as date, i.col1, i.col2, i.amount1 as amount, i.notes
+    FROM daily_sheet_items i
+    JOIN daily_sheets s ON s.id = i.sheet_id
+    WHERE i.category IN ('employee_sale', 'employee_sales') AND (i.col1 = ? OR (i.col2 != '' AND i.col2 = ?))
+    ORDER BY s.sheet_date ASC, i.id ASC
+  `, [emp.name, emp.employee_id || '']);
+
+  let totalSales = 0;
+  let totalAdvances = 0;
+  const transactions = [];
+
+  (advRows || []).forEach(r => {
+    const amt = Number(r.amount || 0);
+    totalAdvances += amt;
+    transactions.push({
+      id: r.id,
+      date: r.date || '-',
+      type: 'advance',
+      type_label: 'سلفة / مسحوبات',
+      amount: amt,
+      notes: r.notes || r.col2 || 'سلفة موظف'
+    });
+  });
+
+  (salesRows || []).forEach(r => {
+    const amt = Number(r.amount || 0);
+    totalSales += amt;
+    transactions.push({
+      id: r.id,
+      date: r.date || '-',
+      type: 'sale',
+      type_label: 'مبيعات يومية',
+      amount: amt,
+      notes: r.notes || r.col2 || 'مبيعات موظف'
+    });
+  });
+
+  transactions.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+
+  const basicSalary = Number(emp.salary || 0);
+  const netRemaining = Math.round((basicSalary - totalAdvances) * 100) / 100;
+
+  return {
+    employee: {
+      ...emp,
+      total_sales: Math.round(totalSales * 100) / 100,
+      total_advances: Math.round(totalAdvances * 100) / 100,
+      net_remaining_salary: netRemaining
+    },
+    statement: {
+      kpis: {
+        basic_salary: basicSalary,
+        social_security_salary: Number(emp.social_security_salary || 0),
+        daily_working_hours: Number(emp.daily_working_hours || 8),
+        overtime_purpose_hours: emp.overtime_purpose_hours || '',
+        total_sales: Math.round(totalSales * 100) / 100,
+        total_advances: Math.round(totalAdvances * 100) / 100,
+        net_remaining_salary: netRemaining
+      },
+      transactions
+    }
   };
 }
 
@@ -2850,6 +3007,7 @@ const db = {
   createEmployee,
   updateEmployee,
   deleteEmployee,
+  getEmployeeStatement,
   getReceivablesSummary,
   getChecksList,
   createCheck,
