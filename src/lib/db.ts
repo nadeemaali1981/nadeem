@@ -2231,7 +2231,7 @@ async function getEmployeeStatement(empId, empName) {
   }
 
   const advRows = await all(`
-    SELECT i.id, s.sheet_date as date, i.col1, i.col2, i.amount1 as amount, i.notes
+    SELECT i.id, s.sheet_date as date, i.col1, i.col2, i.amount1 as amount
     FROM daily_sheet_items i
     JOIN daily_sheets s ON s.id = i.sheet_id
     WHERE i.category IN ('employee_advance', 'employee_advances') AND (i.col1 = ? OR i.col1 LIKE ?)
@@ -2239,7 +2239,7 @@ async function getEmployeeStatement(empId, empName) {
   `, [emp.name, `%${emp.name}%`]);
 
   const salesRows = await all(`
-    SELECT i.id, s.sheet_date as date, i.col1, i.col2, i.amount1 as amount, i.notes
+    SELECT i.id, s.sheet_date as date, i.col1, i.col2, i.col3, i.amount1 as amount
     FROM daily_sheet_items i
     JOIN daily_sheets s ON s.id = i.sheet_id
     WHERE i.category IN ('employee_sale', 'employee_sales') AND (i.col1 = ? OR (i.col2 != '' AND i.col2 = ?))
@@ -2259,7 +2259,7 @@ async function getEmployeeStatement(empId, empName) {
       type: 'advance',
       type_label: 'سلفة / مسحوبات',
       amount: amt,
-      notes: r.notes || r.col2 || 'سلفة موظف'
+      notes: r.col2 || 'سلفة موظف'
     });
   });
 
@@ -2272,7 +2272,7 @@ async function getEmployeeStatement(empId, empName) {
       type: 'sale',
       type_label: 'مبيعات يومية',
       amount: amt,
-      notes: r.notes || r.col2 || 'مبيعات موظف'
+      notes: r.col3 || r.col2 || 'مبيعات موظف'
     });
   });
 
