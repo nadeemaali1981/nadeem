@@ -82,6 +82,7 @@ let state = {
   },
   notes: '',
   priorUndepositedCash: 0,
+  cashOpeningBalance: 0,
   priorPerfumeSales: 0,
   items: {
     internal_expenses: [],
@@ -409,6 +410,7 @@ async function loadSheet(dateStr) {
 
     state.notes = data.notes || '';
     state.priorUndepositedCash = Number(data.prior_undeposited_cash || 0);
+      state.cashOpeningBalance = Number(data.cash_opening_balance || 0);
     state.priorPerfumeSales = Number(data.prior_perfume_sales || 0);
     state.cum_stats = data.cum_stats || { cum_sales: 0, cum_items: 0, year_sales: 0, year_items: 0 };
     state.perfume = {
@@ -2053,7 +2055,8 @@ function recalculateAll() {
 
   // 2. إجمالي الصندوق (التراكمي لجميع الأيام غير المودعة):
   // جمع جميع قيم الصندوق الحالي التي لم يتم إيداعها (المتبقي من الأيام السابقة + حركة الصندوق لليوم - إيداعات اليوم)
-  const totalCashInSafe = (state.priorUndepositedCash || 0) + (netCashRemaining - totalDeposits);
+  // 2. إجمالي الصندوق (التراكمي لجميع الأيام غير المودعة + رصيد وحركات الصندوق الافتتاحي في الإعدادات)
+  const totalCashInSafe = (state.priorUndepositedCash || 0) + (state.cashOpeningBalance || 0) + (netCashRemaining - totalDeposits);
   setText('kpiTotalCashInSafe', formatMoney(totalCashInSafe));
   const kpiTotalSafeCard = document.getElementById('kpiTotalSafeCard');
   if (kpiTotalSafeCard) {
@@ -2533,6 +2536,10 @@ function showToast(msg) {
   (window as any).markUnsaved = markUnsaved;
   (window as any).saveSheet = saveSheet;
   (window as any).clearCurrentSheetFields = clearCurrentSheetFields;
+    (window as any).updateCashOpeningBalanceInDaily = function(newBalance) {
+      state.cashOpeningBalance = Number(newBalance || 0);
+      recalculateAll();
+    };
   (window as any).reSeedHistoricalData = reSeedHistoricalData;
   (window as any).openHistoryModal = openHistoryModal;
   (window as any).renderHistoryRows = renderHistoryRows;

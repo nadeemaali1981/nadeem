@@ -346,6 +346,18 @@ async function initSchema() {
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
 
+      
+      CREATE TABLE IF NOT EXISTS cash_opening_movements (
+        id SERIAL PRIMARY KEY,
+        movement_date TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        credit NUMERIC DEFAULT 0,
+        debit NUMERIC DEFAULT 0,
+        balance_after NUMERIC DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_cash_movements_date ON cash_opening_movements(movement_date);
+
       CREATE TABLE IF NOT EXISTS media_assets (
         id SERIAL PRIMARY KEY,
         entity_type TEXT NOT NULL DEFAULT 'product',
@@ -1278,11 +1290,12 @@ async function getCumulativeStats(sheetDate) {
 
 async function getDailySheet(sheetDate) {
   await initSchema();
-  const [sheet, priorUndeposited, priorPerfume, cumStats] = await Promise.all([
+  const [sheet, priorUndeposited, priorPerfume, cumStats, cashSummary] = await Promise.all([
     get('SELECT * FROM daily_sheets WHERE sheet_date = ?', [sheetDate]),
     getPriorUndepositedCash(sheetDate),
     getPriorPerfumeSales(sheetDate),
-    getCumulativeStats(sheetDate)
+    getCumulativeStats(sheetDate),
+    getCashOpeningSummary()
   ]);
 
   if (!sheet) {
@@ -1294,6 +1307,7 @@ async function getDailySheet(sheetDate) {
       sheet_date: sheetDate,
       day_name: dayName,
       prior_undeposited_cash: priorUndeposited,
+      cash_opening_balance: Number(cashSummary?.net_balance || 0),
       prior_perfume_sales: priorPerfume,
       cum_stats: cumStats,
       sales_cash: 0,
@@ -1367,6 +1381,7 @@ async function getDailySheet(sheetDate) {
   return {
     ...sheet,
     prior_undeposited_cash: priorUndeposited,
+    cash_opening_balance: Number(cashSummary?.net_balance || 0),
     prior_perfume_sales: priorPerfume,
     cum_stats: cumStats,
     items: categorizedItems
@@ -2523,6 +2538,97 @@ initSchema().catch(err => {
   console.error('Initial Supabase schema setup warning:', err.message);
 });
 
+
+// ----------------------------------------------------
+// Cash Opening Movements (رصيد وحركات الصندوق الافتتاحي)
+// ----------------------------------------------------
+async function getCashOpeningSummary() {
+  await initSchema();
+  const row = await get(`
+    SELECT
+      COALESCE(SUM(credit), 0) as total_credit,
+      COALESCE(SUM(debit), 0) as total_debit,
+      COALESCE(SUM(credit - debit), 0) as net_balance,
+      COUNT(*) as count
+    FROM cash_opening_movements
+  `);
+  return {
+    total_credit: Math.round(Number(row?.total_credit || 0) * 100) / 100,
+    total_debit: Math.round(Number(row?.total_debit || 0) * 100) / 100,
+    net_balance: Math.round(Number(row?.net_balance || 0) * 100) / 100,
+    count: parseInt(row?.count || 0, 10)
+  };
+}
+
+async function getCashOpeningMovements() {
+  await initSchema();
+  const rows = await all('SELECT * FROM cash_opening_movements ORDER BY movement_date ASC, id ASC');
+  let running = 0;
+  return rows.map(r => {
+    const c = Number(r.credit || 0);
+    const d = Number(r.debit || 0);
+    running = Math.round((running + c - d) * 100) / 100;
+    return {
+      id: r.id,
+      movement_date: r.movement_date,
+      description: r.description || '',
+      credit: c,
+      debit: d,
+      balance_after: running,
+      created_at: r.created_at
+    };
+  });
+}
+
+async function addCashOpeningMovement(data) {
+  await initSchema();
+  const dateStr = data.date || data.movement_date || new Date().toISOString().split('T')[0];
+  let credit = Number(data.credit || 0);
+  let debit = Number(data.debit || 0);
+  const initialBal = Number(data.initial_balance || 0);
+  let desc = String(data.description || '').trim();
+
+  if (initialBal > 0 && credit === 0 && debit === 0) {
+    credit = initialBal;
+    if (!desc) desc = 'رصيد الصندوق الافتتاحي';
+  } else if (!desc) {
+    desc = credit > 0 ? 'إضافة إلى الصندوق (دائن)' : 'صرف من الصندوق (مدين)';
+  }
+
+  const prevSummary = await getCashOpeningSummary();
+  const newBalance = Math.round((prevSummary.net_balance + credit - debit) * 100) / 100;
+
+  const res = await run(
+    'INSERT INTO cash_opening_movements (movement_date, description, credit, debit, balance_after) VALUES (?, ?, ?, ?, ?)',
+    [dateStr, desc, credit, debit, newBalance]
+  );
+
+  const summary = await getCashOpeningSummary();
+  return {
+    success: true,
+    movement: {
+      id: res.lastInsertRowid,
+      movement_date: dateStr,
+      description: desc,
+      credit,
+      debit,
+      balance_after: newBalance
+    },
+    summary
+  };
+}
+
+async function deleteCashOpeningMovement(id) {
+  await initSchema();
+  await run('DELETE FROM cash_opening_movements WHERE id = ?', [id]);
+  const movements = await getCashOpeningMovements();
+  for (const m of movements) {
+    await run('UPDATE cash_opening_movements SET balance_after = ? WHERE id = ?', [m.balance_after, m.id]);
+  }
+  const summary = await getCashOpeningSummary();
+  return { success: true, summary };
+}
+
 const db = {
   pool,
   getAccounts,
@@ -2585,7 +2691,11 @@ const db = {
   deleteMediaAsset,
   getMediaStorageStats,
   getExpenseDefinitions,
-  saveExpenseDefinitions
+  saveExpenseDefinitions,
+  getCashOpeningSummary,
+  getCashOpeningMovements,
+  addCashOpeningMovement,
+  deleteCashOpeningMovement
 };
 
 export default db;

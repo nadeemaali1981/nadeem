@@ -47,6 +47,32 @@ app.all('/api/seed-historical', async (c) => {
   return c.json({ success: true, message: 'البيانات محملة' });
 });
 
+// Cash Opening Movements (رصيد وحركات الصندوق الافتتاحي)
+app.get('/api/settings/cash-movements', async (c) => {
+  const [movements, summary] = await Promise.all([
+    db.getCashOpeningMovements(),
+    db.getCashOpeningSummary()
+  ]);
+  return c.json({ success: true, movements, summary });
+});
+
+app.post('/api/settings/cash-movements', async (c) => {
+  try {
+    const body = await c.req.json();
+    const res = await db.addCashOpeningMovement(body);
+    return c.json(res);
+  } catch (err) {
+    return c.json({ success: false, error: err.message }, 400);
+  }
+});
+
+app.delete('/api/settings/cash-movements/:id', async (c) => {
+  const id = parseInt(c.req.param('id'), 10);
+  const res = await db.deleteCashOpeningMovement(id);
+  return c.json(res);
+});
+
+
 app.get('/api/backup', async (c) => {
   const [sales, expenses, suppliers, employees, checks, partners, investments, imports, accounts] = await Promise.all([
     db.getSalesSummary(),

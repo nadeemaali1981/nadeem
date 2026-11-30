@@ -1722,6 +1722,9 @@ window.showSettingsSection = function(secId, btnEl) {
   if (secId === 'sec_expenses' && typeof window.renderExpenseSettingsTables === 'function') {
     window.renderExpenseSettingsTables();
   }
+  if (secId === 'sec_cash_opening' && typeof window.loadCashMovements === 'function') {
+    window.loadCashMovements();
+  }
 };
 
 window.updateFieldNamePreview = function(key) {
@@ -2519,6 +2522,179 @@ if (document.readyState === 'loading') {
   if (typeof window.applyCustomFieldNames === 'function') window.applyCustomFieldNames();
 }
 
+
+
+// ====================================================
+// Cash Opening Balance & Movements Management (إدارة رصيد وحركات الصندوق الافتتاحي)
+// ====================================================
+let cashMovementsCache = [];
+
+async function loadCashMovements() {
+  const tbody = document.getElementById('cashMovementsTableBody');
+  const tfoot = document.getElementById('cashMovementsTableFoot');
+  const dateInput = document.getElementById('inputCashOpeningDate') as HTMLInputElement | null;
+  if (dateInput && !dateInput.value) {
+    dateInput.value = new Date().toISOString().split('T')[0];
+  }
+
+  try {
+    const res = await fetch('/api/settings/cash-movements');
+    const data = await res.json();
+    if (!data.success) throw new Error(data.error || 'فشل جلب الحركات');
+
+    cashMovementsCache = Array.isArray(data.movements) ? data.movements : [];
+    const summary = data.summary || { total_credit: 0, total_debit: 0, net_balance: 0, count: 0 };
+
+    // Update KPI Cards
+    const netEl = document.getElementById('kpiCashOpeningNet');
+    if (netEl) netEl.textContent = formatCurrency(summary.net_balance) + ' د.أ';
+
+    const creditEl = document.getElementById('kpiCashOpeningTotalCredit');
+    if (creditEl) creditEl.textContent = '+' + formatCurrency(summary.total_credit) + ' د.أ';
+
+    const debitEl = document.getElementById('kpiCashOpeningTotalDebit');
+    if (debitEl) debitEl.textContent = '-' + formatCurrency(summary.total_debit) + ' د.أ';
+
+    const countEl = document.getElementById('kpiCashOpeningCount');
+    if (countEl) countEl.textContent = String(summary.count);
+
+    // Sync with Daily Journal if loaded
+    if (typeof (window as any).updateCashOpeningBalanceInDaily === 'function') {
+      (window as any).updateCashOpeningBalanceInDaily(summary.net_balance);
+    }
+
+    // Render Table
+    if (tbody) {
+      if (cashMovementsCache.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="7" style="text-align:center; padding: 2rem; color: #64748b;">لا توجد حركات مسجلة حتى الآن. استخدم النموذج أعلاه لتسجيل رصيد أو حركة.</td></tr>';
+      } else {
+        tbody.innerHTML = cashMovementsCache.map((m, idx) => {
+          const c = Number(m.credit || 0);
+          const d = Number(m.debit || 0);
+          const bal = Number(m.balance_after || 0);
+          return `
+            <tr>
+              <td style="text-align: center; font-weight: 700; color: #64748b;">${idx + 1}</td>
+              <td style="text-align: center; font-size: 0.82rem; font-weight: 600;">${m.movement_date || ''}</td>
+              <td style="font-weight: 700; color: #1e293b;">${(window as any).escapeHtml ? (window as any).escapeHtml(m.description) : m.description}</td>
+              <td style="text-align: center; font-weight: 800; color: #059669; background: #f0fdf4;">
+                ${c > 0 ? '+' + formatCurrency(c) : '-'}
+              </td>
+              <td style="text-align: center; font-weight: 800; color: #dc2626; background: #fef2f2;">
+                ${d > 0 ? '-' + formatCurrency(d) : '-'}
+              </td>
+              <td style="text-align: center; font-weight: 800; color: #0284c7; background: #f0f9ff; direction: ltr;">
+                ${formatCurrency(bal)} د.أ
+              </td>
+              <td style="text-align: center;">
+                <button type="button" class="btn btn-danger btn-sm" onclick="deleteCashMovement(${m.id})" title="حذف هذه الحركة" style="padding: 2px 7px; font-size: 0.75rem;">
+                  🗑️
+                </button>
+              </td>
+            </tr>
+          `;
+        }).join('');
+      }
+    }
+
+    if (tfoot) {
+      tfoot.innerHTML = `
+        <tr>
+          <td colspan="3" style="text-align: right; padding: 0.75rem 1rem;">المجموع الكلي:</td>
+          <td style="text-align: center; color: #059669; font-weight: 800; background: #ecfdf5;">+${formatCurrency(summary.total_credit)}</td>
+          <td style="text-align: center; color: #dc2626; font-weight: 800; background: #fef2f2;">-${formatCurrency(summary.total_debit)}</td>
+          <td style="text-align: center; color: #0284c7; font-weight: 900; background: #e0f2fe; direction: ltr;">${formatCurrency(summary.net_balance)} د.أ</td>
+          <td></td>
+        </tr>
+      `;
+    }
+  } catch (err) {
+    console.error('Error loading cash movements:', err);
+    if (tbody) {
+      tbody.innerHTML = `<tr><td colspan="7" style="text-align:center; padding: 1.5rem; color:#dc2626;">تعذر تحميل حركات الصندوق: ${err.message}</td></tr>`;
+    }
+  }
+}
+
+async function handleCashMovementSubmit(e) {
+  if (e && typeof e.preventDefault === 'function') e.preventDefault();
+
+  const initInput = document.getElementById('inputCashOpeningInitial') as HTMLInputElement | null;
+  const creditInput = document.getElementById('inputCashOpeningCredit') as HTMLInputElement | null;
+  const debitInput = document.getElementById('inputCashOpeningDebit') as HTMLInputElement | null;
+  const descInput = document.getElementById('inputCashOpeningDesc') as HTMLInputElement | null;
+  const dateInput = document.getElementById('inputCashOpeningDate') as HTMLInputElement | null;
+
+  const initial_balance = parseFloat(initInput?.value || '0') || 0;
+  const credit = parseFloat(creditInput?.value || '0') || 0;
+  const debit = parseFloat(debitInput?.value || '0') || 0;
+  let description = (descInput?.value || '').trim();
+  const date = dateInput?.value || new Date().toISOString().split('T')[0];
+
+  if (initial_balance <= 0 && credit <= 0 && debit <= 0) {
+    alert('يرجى إدخال مبلغ في خانة رصيد الصندوق الافتتاحي أو الدائن أو المدين أولاً');
+    return;
+  }
+
+  if (!description) {
+    if (initial_balance > 0) description = 'رصيد الصندوق الافتتاحي';
+    else if (credit > 0) description = 'إضافة رصيد إلى الصندوق (دائن)';
+    else description = 'صرف من الصندوق (مدين)';
+  }
+
+  try {
+    const res = await fetch('/api/settings/cash-movements', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        initial_balance,
+        credit,
+        debit,
+        description,
+        date
+      })
+    });
+    const result = await res.json();
+    if (!result.success) throw new Error(result.error || 'فشل حفظ الحركة');
+
+    if (initInput) initInput.value = '';
+    if (creditInput) creditInput.value = '';
+    if (debitInput) debitInput.value = '';
+    if (descInput) descInput.value = '';
+
+    if (typeof (window as any).showToast === 'function') {
+      (window as any).showToast('تم تسجيل حركة الصندوق بنجاح');
+    } else {
+      alert('تم تسجيل حركة الصندوق بنجاح');
+    }
+
+    await loadCashMovements();
+  } catch (err) {
+    console.error('Error submitting cash movement:', err);
+    alert('خطأ أثناء حفظ الحركة: ' + err.message);
+  }
+}
+
+async function deleteCashMovement(id) {
+  if (!confirm('هل أنت متأكد من رغبتك في حذف حركة الصندوق هذه؟')) return;
+  try {
+    const res = await fetch(`/api/settings/cash-movements/${id}`, { method: 'DELETE' });
+    const result = await res.json();
+    if (!result.success) throw new Error(result.error || 'فشل الحذف');
+
+    if (typeof (window as any).showToast === 'function') {
+      (window as any).showToast('تم حذف الحركة بنجاح');
+    }
+    await loadCashMovements();
+  } catch (err) {
+    console.error('Error deleting cash movement:', err);
+    alert('خطأ أثناء الحذف: ' + err.message);
+  }
+}
+
+(window as any).loadCashMovements = loadCashMovements;
+(window as any).handleCashMovementSubmit = handleCashMovementSubmit;
+(window as any).deleteCashMovement = deleteCashMovement;
 
   (window as any).formatCurrency = formatCurrency;
   (window as any).loadSalesTab = loadSalesTab;
