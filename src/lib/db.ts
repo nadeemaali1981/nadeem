@@ -449,6 +449,7 @@ async function seedDefaultAccounts() {
 }
 
 async function seedModuleData() {
+  if (process.env.SEED_SAMPLE_DATA !== '1') return;
   const checkCount = await get('SELECT COUNT(*) as count FROM checks');
   if (checkCount && parseInt(checkCount.count, 10) === 0) {
     await run(`
@@ -501,16 +502,8 @@ async function seedModuleData() {
 async function seedHistoricalSales(force = false) {
   try {
     if (!force) {
-      const row = await get('SELECT COUNT(*) as count FROM daily_sheets');
-      const itemsRow = await get('SELECT COALESCE(SUM(sales_items_count), 0) as total_items FROM daily_sheets');
-      const count = parseInt(row?.count || 0, 10);
-      const totalItems = parseInt(itemsRow?.total_items || 0, 10);
-
-      if (count >= 365 && totalItems >= 13666) {
-        return { success: true, message: 'البيانات التاريخية كاملة لجميع أيام السنة ومحدثة مع عدد القطع', count, totalItems };
-      }
+      return { success: true, message: 'التلقائي متوقف للحفاظ على تصفير البيانات إلا عند الطلب الصريح' };
     }
-
     let records = null;
     try {
       records = historicalData;
