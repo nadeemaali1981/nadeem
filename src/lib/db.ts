@@ -3167,9 +3167,21 @@ async function updateCheck(id, data) {
   const bankName = String(data.bank_name !== undefined ? data.bank_name : existing.bank_name).trim();
   const dueDate = String(data.due_date !== undefined ? data.due_date : existing.due_date).trim();
   const dayName = getCheckArabicDayName(dueDate) || String(data.day_name || existing.day_name || '').trim();
+  const oldAmount = Math.round((Number(existing.amount || 0)) * 100) / 100;
+  const oldPaid = Math.round((Number(existing.paid_amount || 0)) * 100) / 100;
   const amount = Math.round((Number(data.amount !== undefined ? data.amount : existing.amount)) * 100) / 100;
   const paidAmount = Math.round((Number(data.paid_amount !== undefined ? data.paid_amount : existing.paid_amount)) * 100) / 100;
-  const finalStatus = (amount > 0 && paidAmount >= amount && status === 'pending') ? 'collected' : status;
+  let finalStatus = status;
+  if (amount > 0 && paidAmount >= amount && finalStatus === 'pending') {
+    finalStatus = 'collected';
+  } else if (
+    amount > 0 &&
+    paidAmount < amount &&
+    finalStatus === 'collected' &&
+    (paidAmount < oldPaid || amount > oldAmount)
+  ) {
+    finalStatus = 'pending';
+  }
   const notes = String(data.notes !== undefined ? data.notes : (existing.notes || '')).trim();
 
   if (!chkNum) throw new Error('يرجى إدخال رقم الشيك');
@@ -3181,6 +3193,30 @@ async function updateCheck(id, data) {
       'UPDATE checks SET check_number = ?, section = ?, party_name = ?, bank_name = ?, due_date = ?, day_name = ?, amount = ?, paid_amount = ?, status = ?, notes = ? WHERE id = ?',
       [chkNum, section, partyName, bankName, dueDate, dayName, amount, paidAmount, finalStatus, notes, Number(id)]
     );
+
+    // If paid_amount was manually lowered via Edit Check, keep manual check_payments rows in sync (never touching daily-linked rows)
+    if (paidAmount < oldPaid) {
+      const existingPayments = await all(
+        'SELECT id, amount, daily_sheet_id FROM check_payments WHERE check_id = ? ORDER BY id DESC',
+        [Number(id)]
+      );
+      let recordedSum = existingPayments.reduce((acc, p) => Math.round((acc + Number(p.amount || 0)) * 100) / 100, 0);
+      let excess = Math.round((recordedSum - paidAmount) * 100) / 100;
+      for (const p of existingPayments) {
+        if (excess <= 0) break;
+        if (p.daily_sheet_id !== null && p.daily_sheet_id !== undefined) continue;
+        const pAmt = Math.round(Number(p.amount || 0) * 100) / 100;
+        if (pAmt <= excess + 0.005) {
+          await run('DELETE FROM check_payments WHERE id = ?', [p.id]);
+          excess = Math.round((excess - pAmt) * 100) / 100;
+        } else {
+          const reducedAmt = Math.round((pAmt - excess) * 100) / 100;
+          await run('UPDATE check_payments SET amount = ? WHERE id = ?', [reducedAmt, p.id]);
+          excess = 0;
+        }
+      }
+    }
+
     const updated = await get('SELECT * FROM checks WHERE id = ?', [Number(id)]);
     const payments = await all('SELECT * FROM check_payments WHERE check_id = ? ORDER BY payment_date ASC, id ASC', [Number(id)]);
     return formatCheckRow(updated, { [Number(id)]: payments });

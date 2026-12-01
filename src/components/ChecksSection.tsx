@@ -1419,6 +1419,8 @@ function ChecksContent() {
                       const p = parseFloat(formPaidAmount) || 0;
                       if (a > 0 && round2(a - p) <= 0 && formStatus === 'pending') {
                         setFormStatus('collected');
+                      } else if (a > 0 && round2(a - p) > 0 && formStatus === 'collected') {
+                        setFormStatus('pending');
                       }
                     }}
                   />
@@ -1499,6 +1501,8 @@ function ChecksContent() {
                       const p = parseFloat(nextPaidStr) || 0;
                       if (a > 0 && round2(a - p) <= 0 && formStatus === 'pending') {
                         setFormStatus('collected');
+                      } else if (a > 0 && round2(a - p) > 0 && formStatus === 'collected') {
+                        setFormStatus('pending');
                       }
                     }}
                   />
