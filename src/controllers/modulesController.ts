@@ -23,7 +23,7 @@ function formatCurrency(val) {
 async function loadSalesTab() {
   const tbody = document.getElementById('salesHistoryBody');
   if (tbody && salesDataCache.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="12" style="text-align:center; padding:1.5rem; color:#64748b;">جاري تحميل سجل المبيعات...</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="11" style="text-align:center; padding:1.5rem; color:#64748b;">جاري تحميل سجل المبيعات...</td></tr>';
   }
   try {
     const res = await fetch('/api/modules/sales-summary');
@@ -34,7 +34,7 @@ async function loadSalesTab() {
   } catch (err) {
     console.error('Error loading sales:', err);
     if (tbody) {
-      tbody.innerHTML = '<tr><td colspan="12" style="text-align:center; padding:1.5rem; color:#dc2626;">تعذر تحميل بيانات المبيعات، يرجى المحاولة مجدداً.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="11" style="text-align:center; padding:1.5rem; color:#dc2626;">تعذر تحميل بيانات المبيعات، يرجى المحاولة مجدداً.</td></tr>';
     }
   }
 }
@@ -65,17 +65,21 @@ window.applySalesFilters = function() {
     }
 
     if (channelFilter !== 'all') {
-      const fieldMap = {
-        cash: 'sales_cash',
-        delivery: 'sales_delivery',
-        visa: 'sales_visa',
-        ittihad: 'sales_ittihad',
-        ittihad_qr: 'sales_ittihad_qr',
-        cliq: 'sales_cliq',
-        other: 'sales_other'
-      };
-      const field = fieldMap[channelFilter];
-      if (field && !(parseFloat(r[field]) > 0)) return false;
+      if (channelFilter === 'delivery') {
+        const combinedDel = (parseFloat(r.sales_delivery) || 0) + (parseFloat(r.sales_other) || 0);
+        if (!(combinedDel > 0)) return false;
+      } else {
+        const fieldMap = {
+          cash: 'sales_cash',
+          visa: 'sales_visa',
+          ittihad: 'sales_ittihad',
+          ittihad_qr: 'sales_ittihad_qr',
+          cliq: 'sales_cliq',
+          other: 'sales_other'
+        };
+        const field = fieldMap[channelFilter];
+        if (field && !(parseFloat(r[field]) > 0)) return false;
+      }
     }
 
     return true;
@@ -123,6 +127,9 @@ window.applySalesFilters = function() {
     }
   });
 
+  // دمج مجموع (توصيل + توصيل محوّل كليك) في عمود التوصيل
+  const sumDeliveryCombined = Math.round((sumDelivery + sumOther) * 100) / 100;
+
   // حساب متوسط البيع اليومي = إجمالي المبيعات ÷ عدد أيام البيع
   const avgDailySales = salesDaysCount > 0 ? sumGrandTotal / salesDaysCount : 0;
 
@@ -137,14 +144,19 @@ window.applySalesFilters = function() {
   setKpi('salesKpiAverage', formatCurrency(avgDailySales));
   setKpi('salesKpiDaysCount', salesDaysCount);
   setKpi('salesKpiCash', formatCurrency(sumCash));
-  setKpi('salesKpiDelivery', formatCurrency(sumDelivery));
+  setKpi('salesKpiDelivery', formatCurrency(sumDeliveryCombined));
+  setKpi(
+    'salesKpiDeliverySub',
+    sumOther > 0
+      ? `توصيل: ${formatCurrency(sumDelivery)} | محوّل كليك: ${formatCurrency(sumOther)}`
+      : ''
+  );
   setKpi('salesKpiVisa', formatCurrency(sumVisa));
   setKpi('salesKpiIttihad', formatCurrency(sumIttihad));
   setKpi('salesKpiIttihadQr', formatCurrency(sumIttihadQr));
   setKpi('salesKpiCliq', formatCurrency(sumCliq));
-  setKpi('salesKpiOther', formatCurrency(sumOther));
 
-  // رسم جدول المبيعات مطابق تماماً لترتيب الأعمدة في الصورة:
+  // رسم جدول المبيعات مع دمج (توصيل + توصيل محوّل كليك) لكل يوم تحت عمود توصيل:
   // اليوم | التاريخ | صندوق | توصيل | فيزا / NETWORK | فيزا / الاتحاد | الاتحاد / QR | كليك | الإجمالي | عدد القطع | ملاحظات
   const tbody = document.getElementById('salesHistoryBody');
   const tfoot = document.getElementById('salesHistoryFoot');
@@ -153,7 +165,7 @@ window.applySalesFilters = function() {
   if (filtered.length === 0) {
     tbody.innerHTML = `
       <tr>
-        <td colspan="12" style="text-align: center; padding: 2rem; color: #64748b;">
+        <td colspan="11" style="text-align: center; padding: 2rem; color: #64748b;">
           لا توجد سجلات مبيعات تطابق الفلاتر المحددة
         </td>
       </tr>
@@ -171,8 +183,12 @@ window.applySalesFilters = function() {
     const cIttihadQr = parseFloat(r.sales_ittihad_qr) || 0;
     const cCliq = parseFloat(r.sales_cliq) || 0;
     const cOther = parseFloat(r.sales_other) || 0;
+    const cDeliveryCombined = Math.round((cDelivery + cOther) * 100) / 100;
     const cItems = parseInt(r.sales_items_count, 10) || 0;
-    const cTotal = parseFloat(r.day_total) || (cCash + cDelivery + cVisa + cIttihad + cIttihadQr + cCliq + cOther);
+    const cTotal = parseFloat(r.day_total) || (cCash + cDeliveryCombined + cVisa + cIttihad + cIttihadQr + cCliq);
+    const deliveryTitle = cOther > 0
+      ? `title="توصيل: ${formatCurrency(cDelivery)} + توصيل محوّل كليك: ${formatCurrency(cOther)}"`
+      : '';
 
     rowsHtml += `
       <tr>
@@ -183,12 +199,11 @@ window.applySalesFilters = function() {
           </a>
         </td>
         <td style="text-align: center; ${cCash > 0 ? 'font-weight:600;' : 'color:#94a3b8;'}">${formatCurrency(cCash)}</td>
-        <td style="text-align: center; ${cDelivery > 0 ? 'font-weight:600;' : 'color:#94a3b8;'}">${formatCurrency(cDelivery)}</td>
+        <td style="text-align: center; ${cDeliveryCombined > 0 ? 'font-weight:600;' : 'color:#94a3b8;'}" ${deliveryTitle}>${formatCurrency(cDeliveryCombined)}</td>
         <td style="text-align: center; ${cVisa > 0 ? 'font-weight:600;' : 'color:#94a3b8;'}">${formatCurrency(cVisa)}</td>
         <td style="text-align: center; ${cIttihad > 0 ? 'font-weight:600;' : 'color:#94a3b8;'}">${formatCurrency(cIttihad)}</td>
         <td style="text-align: center; ${cIttihadQr > 0 ? 'font-weight:600;' : 'color:#94a3b8;'}">${formatCurrency(cIttihadQr)}</td>
         <td style="text-align: center; ${cCliq > 0 ? 'font-weight:600;' : 'color:#94a3b8;'}">${formatCurrency(cCliq)}</td>
-        <td style="text-align: center; ${cOther > 0 ? 'font-weight:600;' : 'color:#94a3b8;'}">${formatCurrency(cOther)}</td>
         <td style="text-align: center; font-weight: 800; color: #1e40af; background: #f0f7ff;">${formatCurrency(cTotal)}</td>
         <td style="text-align: center; font-weight: 700; color: #be185d; background: #fdf2f8;">${cItems.toLocaleString()}</td>
         <td style="text-align: center; font-size: 0.8rem; color: #475569; max-width: 250px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${r.notes || ''}">
@@ -215,7 +230,6 @@ window.applySalesFilters = function() {
           <td>&nbsp;</td>
           <td>&nbsp;</td>
           <td>&nbsp;</td>
-          <td>&nbsp;</td>
         </tr>
       `;
     }
@@ -225,18 +239,20 @@ window.applySalesFilters = function() {
 
   // سطر الإجمالي بالأسفل
   if (tfoot) {
+    const footDeliveryTitle = sumOther > 0
+      ? `title="توصيل: ${formatCurrency(sumDelivery)} + توصيل محوّل كليك: ${formatCurrency(sumOther)}"`
+      : '';
     tfoot.innerHTML = `
       <tr>
         <td colspan="2" style="font-weight: 800; text-align: center; background: #cbd5e1; color: #0f172a;">
           الإجمالي (${filtered.length} يوم)
         </td>
         <td style="text-align: center; font-weight: 800;">${formatCurrency(sumCash)}</td>
-        <td style="text-align: center; font-weight: 800;">${formatCurrency(sumDelivery)}</td>
+        <td style="text-align: center; font-weight: 800;" ${footDeliveryTitle}>${formatCurrency(sumDeliveryCombined)}</td>
         <td style="text-align: center; font-weight: 800;">${formatCurrency(sumVisa)}</td>
         <td style="text-align: center; font-weight: 800;">${formatCurrency(sumIttihad)}</td>
         <td style="text-align: center; font-weight: 800;">${formatCurrency(sumIttihadQr)}</td>
         <td style="text-align: center; font-weight: 800;">${formatCurrency(sumCliq)}</td>
-        <td style="text-align: center; font-weight: 800;">${formatCurrency(sumOther)}</td>
         <td style="text-align: center; font-weight: 800; color: #1e40af; background: #e0f2fe; font-size: 0.95rem;">
           ${formatCurrency(sumGrandTotal)}
         </td>
