@@ -1228,6 +1228,63 @@ async function loadSupplierStatement(supplierId: any, supplierName: string) {
     }
 
     const { kpis, transactions } = statement;
+    const instruments = Array.isArray(statement.instruments) ? statement.instruments : [];
+
+    // تحديث جدول الشيكات والكمبيالات الخاصة بالمورد
+    const checksBody = document.getElementById('suppDetailChecksBody');
+    const checksFoot = document.getElementById('suppDetailChecksFoot');
+    const checksSummary = document.getElementById('suppDetailChecksSummary');
+    if (checksSummary) {
+      checksSummary.textContent = `${instruments.length} شيك / كمبيالة • المتبقي: ${formatCurrency(kpis.instruments_remaining || 0)}`;
+    }
+    if (checksBody) {
+      if (instruments.length === 0) {
+        checksBody.innerHTML = '<tr><td colspan="9" style="text-align:center; padding:1.25rem; color:#94a3b8;">لا توجد شيكات أو كمبيالات مسجلة لهذا المورد حالياً.</td></tr>';
+        if (checksFoot) checksFoot.innerHTML = '';
+      } else {
+        checksBody.innerHTML = instruments.map((inst: any) => {
+          const isProm = inst.instrument_type === 'promissory' || String(inst.bank_name || '').includes('كمبيال');
+          const typeBadge = isProm
+            ? '<span style="background:#fef3c7; color:#92400e; border:1px solid #fcd34d; padding:2px 8px; border-radius:999px; font-size:0.74rem; font-weight:800;">📜 كمبيالة</span>'
+            : '<span style="background:#ede9fe; color:#5b21b6; border:1px solid #c4b5fd; padding:2px 8px; border-radius:999px; font-size:0.74rem; font-weight:800;">🏦 شيك</span>';
+          const statusBadge = inst.status === 'collected'
+            ? '<span style="background:#ecfdf5; color:#047857; border:1px solid #6ee7b7; padding:2px 8px; border-radius:999px; font-size:0.74rem; font-weight:800;">صرف</span>'
+            : inst.status === 'bounced'
+              ? '<span style="background:#fef2f2; color:#b91c1c; border:1px solid #fca5a5; padding:2px 8px; border-radius:999px; font-size:0.74rem; font-weight:800;">مرتجع</span>'
+              : '<span style="background:#fffbeb; color:#b45309; border:1px solid #fcd34d; padding:2px 8px; border-radius:999px; font-size:0.74rem; font-weight:800;">قيد التحصيل</span>';
+          const remVal = roundSupplier2(inst.remaining_amount);
+          const remColor = remVal > 0 ? '#b91c1c' : '#059669';
+          return `
+            <tr>
+              <td style="text-align:center; font-weight:800; color:#1e3a8a;">${escapeHtml(inst.check_number || '-')}</td>
+              <td style="text-align:center;">${typeBadge}</td>
+              <td style="text-align:center; font-weight:700; color:#334155;">${escapeHtml(inst.bank_name || '-')}</td>
+              <td style="text-align:center; font-weight:600; white-space:nowrap;">${escapeHtml(inst.due_date || '-')}${inst.day_name ? ` <span style="color:#64748b; font-size:0.76rem;">(${escapeHtml(inst.day_name)})</span>` : ''}</td>
+              <td style="text-align:center; font-weight:800; color:#1e293b; direction:ltr;">${formatCurrency(inst.amount)}</td>
+              <td style="text-align:center; font-weight:800; color:#0891b2; direction:ltr;">${formatCurrency(inst.paid_amount)}</td>
+              <td style="text-align:center; font-weight:900; color:${remColor}; direction:ltr;">${formatCurrency(remVal)}</td>
+              <td style="text-align:center;">${statusBadge}</td>
+              <td style="text-align:right; color:#475569; font-weight:600;">${escapeHtml(inst.notes || '-')}</td>
+            </tr>
+          `;
+        }).join('');
+
+        if (checksFoot) {
+          const sumAmt = roundSupplier2(kpis.instruments_total);
+          const sumPaid = roundSupplier2(kpis.instruments_paid);
+          const sumRem = roundSupplier2(kpis.instruments_remaining);
+          checksFoot.innerHTML = `
+            <tr style="background:#fefce8; font-weight:900; border-top:2px solid #fde68a;">
+              <td colspan="4" style="text-align:center; color:#78350f;">إجمالي الشيكات والكمبيالات (${instruments.length})</td>
+              <td style="text-align:center; color:#1e293b; direction:ltr;">${formatCurrency(sumAmt)}</td>
+              <td style="text-align:center; color:#0891b2; direction:ltr;">${formatCurrency(sumPaid)}</td>
+              <td style="text-align:center; color:${sumRem > 0 ? '#b91c1c' : '#059669'}; direction:ltr;">${formatCurrency(sumRem)}</td>
+              <td colspan="2"></td>
+            </tr>
+          `;
+        }
+      }
+    }
 
     // تحديث كروت الـ KPI
     const openingEl = document.getElementById('suppDetailKpiOpening');

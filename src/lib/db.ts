@@ -2460,6 +2460,37 @@ async function getSupplierStatement(id, name) {
 
   const netBalance = roundSupplierMoney(openingBalance + totalInvoices - totalDiscounts - totalReturns - totalPaid);
 
+  // Fetch matching Checks & Promissory Notes (الشيكات والكمبيالات) for this supplier
+  const allChecksRows = supplierName ? await all("SELECT * FROM checks ORDER BY due_date ASC, id ASC") : [];
+  const supplierInstruments = [];
+  let instrTotalAmount = 0;
+  let instrTotalPaid = 0;
+  let instrTotalRemaining = 0;
+
+  for (const raw of allChecksRows) {
+    if (!namesMatchArabic(raw.party_name, supplierName)) continue;
+    const formatted = formatCheckRow(raw);
+    const isPromissory = String(formatted.bank_name || '').includes('كمبيال');
+    instrTotalAmount = roundSupplierMoney(instrTotalAmount + formatted.amount);
+    instrTotalPaid = roundSupplierMoney(instrTotalPaid + formatted.paid_amount);
+    instrTotalRemaining = roundSupplierMoney(instrTotalRemaining + formatted.remaining_amount);
+    supplierInstruments.push({
+      id: Number(formatted.id),
+      check_number: formatted.check_number,
+      bank_name: formatted.bank_name,
+      party_name: formatted.party_name,
+      section: formatted.section,
+      due_date: formatted.due_date,
+      day_name: formatted.day_name,
+      amount: formatted.amount,
+      paid_amount: formatted.paid_amount,
+      remaining_amount: formatted.remaining_amount,
+      status: formatted.status,
+      notes: formatted.notes,
+      instrument_type: isPromissory ? 'promissory' : 'check'
+    });
+  }
+
   const statementPayload = {
     supplier: {
       id: supplierId,
@@ -2473,9 +2504,14 @@ async function getSupplierStatement(id, name) {
       total_discounts: totalDiscounts,
       total_returns: totalReturns,
       total_paid: totalPaid,
-      net_balance: netBalance
+      net_balance: netBalance,
+      instruments_total: instrTotalAmount,
+      instruments_paid: instrTotalPaid,
+      instruments_remaining: instrTotalRemaining,
+      instruments_count: supplierInstruments.length
     },
-    transactions
+    transactions,
+    instruments: supplierInstruments
   };
 
   return {
@@ -2567,6 +2603,21 @@ function normalizeArabicMatchKey(val) {
     .replace(/\s+/g, ' ');
 }
 
+function namesMatchArabic(nameA, nameB) {
+  const a = normalizeArabicMatchKey(nameA);
+  const b = normalizeArabicMatchKey(nameB);
+  if (!a || !b) return false;
+  if (a === b || a.includes(b) || b.includes(a)) return true;
+  const tokensA = a.split(' ').filter(Boolean);
+  const tokensB = b.split(' ').filter(Boolean);
+  if (tokensA.length >= 2 && tokensB.length >= 2) {
+    const aInB = tokensA.every(t => tokensB.includes(t));
+    const bInA = tokensB.every(t => tokensA.includes(t));
+    if (aInB || bInA) return true;
+  }
+  return false;
+}
+
 async function getSupplierPaymentTargets(supplierName) {
   await initSchema();
   const cleanName = String(supplierName || '').trim();
@@ -2647,8 +2698,7 @@ async function getSupplierPaymentTargets(supplierName) {
       instrument_type: isPromissory ? 'promissory' : 'check'
     };
 
-    const partyNorm = normalizeArabicMatchKey(formatted.party_name);
-    const isExactMatch = partyNorm === targetNorm || (partyNorm && targetNorm && (partyNorm.includes(targetNorm) || targetNorm.includes(partyNorm)));
+    const isExactMatch = namesMatchArabic(formatted.party_name, cleanName) || namesMatchArabic(formatted.party_name, canonicalName);
 
     if (isExactMatch) {
       if (isPromissory) promissoryNotes.push(item);
