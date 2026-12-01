@@ -232,6 +232,9 @@ function ChecksContent() {
       const safeList: CheckRecord[] = (Array.isArray(data) ? data : []).map((c: any) => {
         const amt = round2(Number(c.amount || 0));
         const paid = round2(Number(c.paid_amount || 0));
+        const rem = round2(amt - paid);
+        const normStatus = normalizeStatus(c.status);
+        const effStatus: CheckStatusKey = amt > 0 && rem <= 0 && normStatus === 'pending' ? 'collected' : normStatus;
         return {
           ...c,
           id: Number(c.id),
@@ -243,8 +246,8 @@ function ChecksContent() {
           day_name: getArabicDayName(c.due_date) || String(c.day_name || ''),
           amount: amt,
           paid_amount: paid,
-          remaining_amount: round2(amt - paid),
-          status: normalizeStatus(c.status),
+          remaining_amount: rem,
+          status: effStatus,
           notes: String(c.notes || ''),
           payments: Array.isArray(c.payments) ? c.payments : [],
         };
@@ -528,7 +531,7 @@ function ChecksContent() {
     setPayAmount('');
     setPayDate(getTodayStr());
     setPayNotes('');
-    setMarkCashedIfPaid(false);
+    setMarkCashedIfPaid(true);
   };
 
   const handleAddPayment = async (e: React.FormEvent) => {
@@ -586,6 +589,27 @@ function ChecksContent() {
   };
 
   const renderDaysBadge = (chk: CheckRecord) => {
+    const remaining = round2(chk.amount - chk.paid_amount);
+    if (chk.amount > 0 && remaining <= 0) {
+      return (
+        <span
+          style={{
+            display: 'inline-block',
+            padding: '2px 8px',
+            borderRadius: '12px',
+            fontSize: '0.75rem',
+            fontWeight: 800,
+            background: '#ecfdf5',
+            color: '#047857',
+            border: '1px solid #a7f3d0',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          ✓ تم التسديد
+        </span>
+      );
+    }
+
     if (chk.status === 'collected') {
       return (
         <span
@@ -1388,7 +1412,15 @@ function ChecksContent() {
                     required
                     placeholder="0.00"
                     value={formAmount}
-                    onChange={(e) => setFormAmount(e.target.value)}
+                    onChange={(e) => {
+                      const nextAmtStr = e.target.value;
+                      setFormAmount(nextAmtStr);
+                      const a = parseFloat(nextAmtStr) || 0;
+                      const p = parseFloat(formPaidAmount) || 0;
+                      if (a > 0 && round2(a - p) <= 0 && formStatus === 'pending') {
+                        setFormStatus('collected');
+                      }
+                    }}
                   />
                 </div>
 
@@ -1423,17 +1455,25 @@ function ChecksContent() {
                     type="text"
                     className="form-input"
                     readOnly
-                    value={formatDaysRemainingText(modalDaysRemaining)}
+                    value={
+                      (parseFloat(formAmount) || 0) > 0 && modalRemainingAmount <= 0
+                        ? 'تم التسديد'
+                        : formatDaysRemainingText(modalDaysRemaining)
+                    }
                     style={{
                       background:
-                        modalDaysRemaining !== null && modalDaysRemaining < 0
+                        (parseFloat(formAmount) || 0) > 0 && modalRemainingAmount <= 0
+                          ? '#ecfdf5'
+                          : modalDaysRemaining !== null && modalDaysRemaining < 0
                           ? '#fef2f2'
                           : modalDaysRemaining === 0
                           ? '#fffbeb'
                           : '#eff6ff',
                       fontWeight: 800,
                       color:
-                        modalDaysRemaining !== null && modalDaysRemaining < 0
+                        (parseFloat(formAmount) || 0) > 0 && modalRemainingAmount <= 0
+                          ? '#047857'
+                          : modalDaysRemaining !== null && modalDaysRemaining < 0
                           ? '#b91c1c'
                           : modalDaysRemaining === 0
                           ? '#b45309'
@@ -1452,7 +1492,15 @@ function ChecksContent() {
                     className="form-input"
                     placeholder="0.00"
                     value={formPaidAmount}
-                    onChange={(e) => setFormPaidAmount(e.target.value)}
+                    onChange={(e) => {
+                      const nextPaidStr = e.target.value;
+                      setFormPaidAmount(nextPaidStr);
+                      const a = parseFloat(formAmount) || 0;
+                      const p = parseFloat(nextPaidStr) || 0;
+                      if (a > 0 && round2(a - p) <= 0 && formStatus === 'pending') {
+                        setFormStatus('collected');
+                      }
+                    }}
                   />
                 </div>
 

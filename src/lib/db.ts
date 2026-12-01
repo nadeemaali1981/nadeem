@@ -476,6 +476,7 @@ async function initSchema() {
         ALTER TABLE checks ADD COLUMN IF NOT EXISTS day_name TEXT DEFAULT '';
         UPDATE checks SET section = 'suppliers' WHERE section IS NULL OR section = '';
         UPDATE checks SET paid_amount = 0 WHERE paid_amount IS NULL;
+        UPDATE checks SET status = 'collected' WHERE amount > 0 AND COALESCE(paid_amount, 0) >= amount AND status = 'pending';
         ALTER TABLE check_payments ADD COLUMN IF NOT EXISTS daily_sheet_id INTEGER;
         CREATE INDEX IF NOT EXISTS idx_check_payments_daily_sheet_id ON check_payments(daily_sheet_id);
       `);
@@ -3061,10 +3062,14 @@ function formatCheckRow(row, paymentsMap = {}) {
   const paidAmount = Math.round((Number(row.paid_amount || 0)) * 100) / 100;
   const remainingAmount = Math.round((amount - paidAmount) * 100) / 100;
   const dueDate = String(row.due_date || '');
+  const normalizedStatus = normalizeCheckStatus(row.status);
+  const effectiveStatus = (amount > 0 && remainingAmount <= 0 && normalizedStatus === 'pending')
+    ? 'collected'
+    : normalizedStatus;
   return {
     ...row,
     section: normalizeCheckSection(row.section),
-    status: normalizeCheckStatus(row.status),
+    status: effectiveStatus,
     due_date: dueDate,
     day_name: getCheckArabicDayName(dueDate) || row.day_name || '',
     amount,
@@ -3106,6 +3111,7 @@ async function createCheck(data) {
   const dayName = getCheckArabicDayName(dueDate) || String(data.day_name || '').trim();
   const amount = Math.round((Number(data.amount || 0)) * 100) / 100;
   const paidAmount = Math.round((Number(data.paid_amount || 0)) * 100) / 100;
+  const finalStatus = (amount > 0 && paidAmount >= amount && status === 'pending') ? 'collected' : status;
   const notes = String(data.notes || '').trim();
 
   if (!partyName) throw new Error('يرجى إدخال اسم المستفيد');
@@ -3124,7 +3130,7 @@ async function createCheck(data) {
         dayName,
         amount,
         paidAmount,
-        status,
+        finalStatus,
         notes
       ]
     );
@@ -3163,6 +3169,7 @@ async function updateCheck(id, data) {
   const dayName = getCheckArabicDayName(dueDate) || String(data.day_name || existing.day_name || '').trim();
   const amount = Math.round((Number(data.amount !== undefined ? data.amount : existing.amount)) * 100) / 100;
   const paidAmount = Math.round((Number(data.paid_amount !== undefined ? data.paid_amount : existing.paid_amount)) * 100) / 100;
+  const finalStatus = (amount > 0 && paidAmount >= amount && status === 'pending') ? 'collected' : status;
   const notes = String(data.notes !== undefined ? data.notes : (existing.notes || '')).trim();
 
   if (!chkNum) throw new Error('يرجى إدخال رقم الشيك');
@@ -3172,7 +3179,7 @@ async function updateCheck(id, data) {
   try {
     await run(
       'UPDATE checks SET check_number = ?, section = ?, party_name = ?, bank_name = ?, due_date = ?, day_name = ?, amount = ?, paid_amount = ?, status = ?, notes = ? WHERE id = ?',
-      [chkNum, section, partyName, bankName, dueDate, dayName, amount, paidAmount, status, notes, Number(id)]
+      [chkNum, section, partyName, bankName, dueDate, dayName, amount, paidAmount, finalStatus, notes, Number(id)]
     );
     const updated = await get('SELECT * FROM checks WHERE id = ?', [Number(id)]);
     const payments = await all('SELECT * FROM check_payments WHERE check_id = ? ORDER BY payment_date ASC, id ASC', [Number(id)]);
@@ -3198,8 +3205,12 @@ async function addCheckPayment(checkId, data) {
   const notes = String(data.notes || '').trim();
 
   const newPaid = Math.round((Number(check.paid_amount || 0) + payAmount) * 100) / 100;
-  const remaining = Math.round((Number(check.amount || 0) - newPaid) * 100) / 100;
-  const nextStatus = (data.mark_cashed_if_paid && remaining <= 0) ? 'collected' : normalizeCheckStatus(check.status);
+  const checkAmt = Math.round((Number(check.amount || 0)) * 100) / 100;
+  const remaining = Math.round((checkAmt - newPaid) * 100) / 100;
+  const currentStatus = normalizeCheckStatus(check.status);
+  const nextStatus = (checkAmt > 0 && remaining <= 0 && (currentStatus === 'pending' || data.mark_cashed_if_paid))
+    ? 'collected'
+    : currentStatus;
 
   await run(
     'INSERT INTO check_payments (check_id, payment_date, amount, notes) VALUES (?, ?, ?, ?)',
@@ -3226,8 +3237,11 @@ async function deleteCheckPayment(paymentId) {
   await run('DELETE FROM check_payments WHERE id = ?', [pid]);
 
   if (check) {
+    const checkAmt = Math.round((Number(check.amount || 0)) * 100) / 100;
     const nextPaid = Math.max(0, Math.round((Number(check.paid_amount || 0) - Number(payment.amount || 0)) * 100) / 100);
-    await run('UPDATE checks SET paid_amount = ? WHERE id = ?', [nextPaid, cid]);
+    const currentStatus = normalizeCheckStatus(check.status);
+    const nextStatus = (checkAmt > 0 && nextPaid < checkAmt && currentStatus === 'collected') ? 'pending' : currentStatus;
+    await run('UPDATE checks SET paid_amount = ?, status = ? WHERE id = ?', [nextPaid, nextStatus, cid]);
   }
 
   const updated = await get('SELECT * FROM checks WHERE id = ?', [cid]);
