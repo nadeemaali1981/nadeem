@@ -99,9 +99,30 @@ let state = {
     employee_sales: [],
     extra_revenues: [],
     revenue_expenses: [],
-    daily_notes: []
+    daily_notes: [],
+    bank_deposits: []
   }
 };
+
+let dailyBankAccountsCache: Array<{ id: number; name: string; bank_name?: string; linked_deposit_field?: string }> = [];
+
+async function loadDailyBankAccounts(shouldRerender = true) {
+  try {
+    const res = await fetch('/api/modules/banks');
+    if (!res.ok) return dailyBankAccountsCache;
+    const list = await res.json();
+    dailyBankAccountsCache = Array.isArray(list) ? list : [];
+    if (shouldRerender) {
+      renderBankDepositsTable();
+      if (state.isLocked) setSheetLockedState(true);
+    }
+    return dailyBankAccountsCache;
+  } catch (err) {
+    console.error('Error loading bank accounts for daily journal:', err);
+    return dailyBankAccountsCache;
+  }
+}
+(window as any).refreshDailyBankAccounts = loadDailyBankAccounts;
 
 let autoSaveTimer = null;
 
@@ -111,7 +132,9 @@ function initDailyJournal() {
   if (window.__dailyJournalMounted) return;
   window.__dailyJournalMounted = true;
   setupEventListeners();
-  loadSheet(state.date);
+  loadDailyBankAccounts(false).finally(() => {
+    loadSheet(state.date);
+  });
 }
 window.initDailyJournal = initDailyJournal;
 
@@ -262,9 +285,14 @@ function setSheetLockedState(locked) {
     '.sales-binding, .table-input, #notesTextarea, .deposit-date-binding, #perfume_desc, #perfume_debit, #perfume_credit'
   );
   inputsToToggle.forEach(input => {
+    const isSelect = input.tagName === 'SELECT';
     if (locked) {
-      input.setAttribute('readonly', 'readonly');
-      input.removeAttribute('disabled');
+      if (isSelect) {
+        input.setAttribute('disabled', 'disabled');
+      } else {
+        input.setAttribute('readonly', 'readonly');
+        input.removeAttribute('disabled');
+      }
       input.style.backgroundColor = '#f8fafc';
       input.style.cursor = 'pointer';
       input.title = 'الدفتر مقفل للحماية - انقر هنا أو على [✏️ تعديل الدفتر] لتعديل الأرقام';
@@ -276,6 +304,13 @@ function setSheetLockedState(locked) {
       input.title = '';
     }
   });
+
+  const btnAddDeposit = document.getElementById('btnAddBankDepositRow') as HTMLButtonElement | null;
+  if (btnAddDeposit) {
+    btnAddDeposit.disabled = locked;
+    btnAddDeposit.style.opacity = locked ? '0.45' : '1';
+    btnAddDeposit.style.cursor = locked ? 'not-allowed' : 'pointer';
+  }
 
   document.querySelectorAll('.btn-del-row').forEach(btn => {
     btn.disabled = locked;
@@ -370,6 +405,8 @@ function requestEditSheet(clickedInput) {
       return;
     }
     setSheetLockedState(false);
+    renderBankDepositsTable();
+    checkDepositSlipBadges();
     showToast('تم فتح الدفتر للتعديل');
     const targetToFocus = (clickedInput && typeof clickedInput.focus === 'function')
       ? clickedInput
@@ -437,7 +474,8 @@ async function loadSheet(dateStr) {
       extra_revenues: (data.items && data.items.extra_revenues) || [],
       revenue_expenses: (data.items && data.items.revenue_expenses) || [],
       daily_obligations: (data.items && data.items.daily_obligations) || [],
-      daily_notes: (data.items && data.items.daily_notes) || []
+      daily_notes: (data.items && data.items.daily_notes) || [],
+      bank_deposits: (data.items && data.items.bank_deposits) || []
     };
 
     // If daily_notes is empty but notes exists from legacy sheet
@@ -499,7 +537,7 @@ function filterEmptyRows() {
   const allCategories = [
     'internal_expenses', 'employee_advances', 'supplier_payments',
     'cash_purchases', 'perfume_sales', 'merchant_dispatches',
-    'employee_sales', 'extra_revenues', 'revenue_expenses', 'daily_obligations', 'daily_notes'
+    'employee_sales', 'extra_revenues', 'revenue_expenses', 'daily_obligations', 'daily_notes', 'bank_deposits'
   ];
 
   for (const cat of allCategories) {
@@ -540,22 +578,6 @@ function renderUI() {
     }
   }
 
-  // Populate Deposits
-  const depPersonal = document.getElementById('input_deposit_personal');
-  if (depPersonal) depPersonal.value = state.deposits.personal > 0 ? formatMoney(state.deposits.personal) : '';
-  const depPersonalDate = document.getElementById('input_deposit_personal_date');
-  if (depPersonalDate) depPersonalDate.value = state.deposits.personal_date || state.sheet_date || '';
-
-  const depBiz = document.getElementById('input_deposit_business');
-  if (depBiz) depBiz.value = state.deposits.business > 0 ? formatMoney(state.deposits.business) : '';
-  const depBizDate = document.getElementById('input_deposit_business_date');
-  if (depBizDate) depBizDate.value = state.deposits.business_date || state.sheet_date || '';
-
-  const depOwner = document.getElementById('input_deposit_owner_hand');
-  if (depOwner) depOwner.value = state.deposits.owner_hand > 0 ? formatMoney(state.deposits.owner_hand) : '';
-  const depOwnerDate = document.getElementById('input_deposit_owner_hand_date');
-  if (depOwnerDate) depOwnerDate.value = state.deposits.owner_hand_date || state.sheet_date || '';
-
   // Notes
   const notesEl = document.getElementById('notesTextarea');
   if (notesEl) notesEl.value = state.notes;
@@ -568,6 +590,7 @@ function renderUI() {
   renderPerfumeSalesTable();
   renderExtraRevenuesTable();
   renderEmployeeSalesTable();
+  renderBankDepositsTable();
   renderMerchantDispatchesTable();
   renderDailyNotesTable();
 
@@ -579,6 +602,132 @@ function renderUI() {
     setSheetLockedState(true);
   }
 }
+
+function getBankDepositAccountLabel(accountKey, fallbackName = '') {
+  if (accountKey === 'owner_hand' || accountKey === 'deposit_owner_hand') {
+    return 'تسليم المالك باليد';
+  }
+  if (String(accountKey || '').startsWith('bank:')) {
+    const idNum = parseInt(String(accountKey).replace('bank:', ''), 10);
+    const found = dailyBankAccountsCache.find(b => Number(b.id) === idNum);
+    if (found) return found.name;
+  }
+  return fallbackName || '';
+}
+
+function renderBankDepositsTable() {
+  const tbody = document.getElementById('bankDepositsBody');
+  if (!tbody) return;
+  tbody.innerHTML = '';
+
+  if (!Array.isArray(state.items.bank_deposits)) {
+    state.items.bank_deposits = [];
+  }
+
+  // Ensure at least one editable row when unlocked so the user immediately sees the dropdown
+  if (state.items.bank_deposits.length === 0) {
+    if (state.isLocked) {
+      tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; padding:0.9rem; color:#94a3b8; font-size:0.82rem;">لا توجد إيداعات بنكية مسجلة لهذا اليوم</td></tr>';
+      return;
+    }
+    state.items.bank_deposits.push({
+      col1: '',
+      col2: state.date || '',
+      col3: '',
+      col4: '',
+      col5: '',
+      amount1: 0,
+      amount2: 0
+    });
+  }
+
+  state.items.bank_deposits.forEach((row, idx) => {
+    const tr = document.createElement('tr');
+    const selectedKey = String(row.col3 || '').trim();
+    const rowName = String(row.col1 || '').trim();
+    const rowDate = String(row.col2 || '').trim() || state.date || '';
+    const amountVal = parseFloat(row.amount1) > 0 ? formatMoney(row.amount1) : '';
+
+    // Build dropdown options from Banks page accounts + تسليم المالك باليد
+    let optionsHtml = `<option value="">-- اختر الحساب من صفحة البنوك / تسليم المالك باليد --</option>`;
+    let matchedInList = false;
+
+    dailyBankAccountsCache.forEach(acc => {
+      const optVal = `bank:${acc.id}`;
+      const displayLabel = acc.bank_name && acc.bank_name !== acc.name
+        ? `🏦 ${acc.name} (${acc.bank_name})`
+        : `🏦 ${acc.name}`;
+      const isSel = selectedKey === optVal || (!selectedKey && rowName && rowName === String(acc.name || '').trim());
+      if (isSel) matchedInList = true;
+      optionsHtml += `<option value="${escapeHtml(optVal)}" ${isSel ? 'selected' : ''}>${escapeHtml(displayLabel)}</option>`;
+    });
+
+    const isOwnerSelected = selectedKey === 'owner_hand' || selectedKey === 'deposit_owner_hand' || (!selectedKey && rowName === 'تسليم المالك باليد');
+    if (isOwnerSelected) matchedInList = true;
+    optionsHtml += `<option value="owner_hand" ${isOwnerSelected ? 'selected' : ''}>🤝 تسليم المالك باليد</option>`;
+
+    // Preserve legacy / deleted bank account name if present on an old record
+    if (!matchedInList && (selectedKey || rowName)) {
+      const fallbackVal = selectedKey || rowName;
+      const fallbackLabel = rowName || selectedKey;
+      optionsHtml += `<option value="${escapeHtml(fallbackVal)}" selected>🏦 ${escapeHtml(fallbackLabel)}</option>`;
+    }
+
+    const slipKey = String(row.col4 || selectedKey || `bank_dep_${idx}`).replace(/[^a-zA-Z0-9_:-]/g, '_');
+    const slipLabel = `فيشة إيداع - ${rowName || getBankDepositAccountLabel(selectedKey) || 'حساب بنكي'}`;
+    const btnId = `btn_slip_dep_${idx}`;
+    const labelId = `label_slip_dep_${idx}`;
+
+    tr.innerHTML = `
+      <td onclick="if (typeof requestEditSheet === 'function') requestEditSheet(this.querySelector('select'))">
+        <select class="table-input deposit-account-select" style="font-weight: 700; color: #1e293b; font-size: 0.84rem;"
+                onchange="updateBankDepositAccount(${idx}, this.value)">
+          ${optionsHtml}
+        </select>
+      </td>
+      <td>
+        <input type="text" inputmode="decimal" class="table-input num"
+               value="${amountVal}" placeholder="0:00"
+               oninput="updateRowAmount('bank_deposits', ${idx}, 'amount1', this.value)"
+               onblur="this.value = parseMoney(this.value) > 0 ? formatMoney(parseMoney(this.value)) : ''">
+      </td>
+      <td>
+        <input type="date" class="table-input deposit-date-binding" style="font-size: 0.78rem;"
+               value="${escapeHtml(rowDate)}"
+               onchange="updateRowCol('bank_deposits', ${idx}, 'col2', this.value)">
+      </td>
+      <td style="text-align: center; vertical-align: middle;">
+        <button type="button" class="btn-deposit-slip" id="${btnId}" data-slip-key="${escapeHtml(slipKey)}"
+                onclick="openDepositSlip('${escapeHtml(slipKey)}', '${escapeHtml(slipLabel)}')"
+                style="display: inline-flex; align-items: center; justify-content: center; gap: 5px; padding: 4px 10px; font-size: 0.78rem; font-weight: 700; color: #0284c7; background: #f0f9ff; border: 1px solid #bae6fd; border-radius: 6px; cursor: pointer; transition: all 0.2s;"
+                title="إرفاق أو استعراض صورة فيشة الإيداع">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          <span id="${labelId}">صورة فيشة الإيداع</span>
+        </button>
+      </td>
+      <td style="text-align: center;">
+        <button type="button" class="btn-del-row" title="حذف سطر الإيداع" onclick="deleteRow('bank_deposits', ${idx})">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18m-2 0v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6m3 0V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+        </button>
+      </td>
+    `;
+    tbody.appendChild(tr);
+  });
+}
+
+(window as any).updateBankDepositAccount = function(idx, selectedVal) {
+  if (!state.items.bank_deposits || !state.items.bank_deposits[idx]) return;
+  const row = state.items.bank_deposits[idx];
+  row.col3 = selectedVal || '';
+  row.col1 = getBankDepositAccountLabel(selectedVal, selectedVal);
+  if (!row.col2) row.col2 = state.date || '';
+  // Reset legacy slip key if user switches account
+  if (row.col4 && row.col4 !== selectedVal) row.col4 = '';
+  renderBankDepositsTable();
+  checkDepositSlipBadges();
+  recalculateAll();
+  markUnsaved();
+};
 
 // ----------------------------------------------------
 // Deposit Slip Image Attachments (صور فيش الإيداع البنكي)
@@ -603,24 +752,22 @@ window.openDepositSlip = openDepositSlip;
 
 async function checkDepositSlipBadges() {
   const sheetDate = state.date || (document.getElementById('sheetDateInput') as HTMLInputElement)?.value || '';
-  const accounts = [
-    { key: 'deposit_personal', btnId: 'btn_slip_deposit_personal', labelId: 'label_slip_deposit_personal' },
-    { key: 'deposit_business', btnId: 'btn_slip_deposit_business', labelId: 'label_slip_deposit_business' },
-    { key: 'deposit_owner_hand', btnId: 'btn_slip_deposit_owner_hand', labelId: 'label_slip_deposit_owner_hand' }
-  ];
+  const buttons = document.querySelectorAll('#bankDepositsBody .btn-deposit-slip');
+  if (!buttons || buttons.length === 0) return;
 
   try {
     const res = await fetch(`/api/media?entity_type=deposit_slip&limit=200`);
     const items = await res.json();
     const mediaList = Array.isArray(items) ? items : [];
 
-    accounts.forEach(acc => {
-      const btn = document.getElementById(acc.btnId);
-      const label = document.getElementById(acc.labelId);
-      if (!btn || !label) return;
+    buttons.forEach(btnEl => {
+      const btn = btnEl as HTMLElement;
+      const slipKey = btn.getAttribute('data-slip-key') || '';
+      const label = btn.querySelector('span');
+      if (!label || !slipKey) return;
 
-      const expectedId = `${sheetDate}_${acc.key}`;
-      const found = mediaList.find(m => m.entity_id === expectedId || (m.entity_id === acc.key && sheetDate === ''));
+      const expectedId = `${sheetDate}_${slipKey}`;
+      const found = mediaList.find(m => m.entity_id === expectedId || (m.entity_id === slipKey && sheetDate === ''));
 
       if (found) {
         btn.style.background = '#ecfdf5';
@@ -1754,7 +1901,11 @@ window.addRow = function(categoryKey) {
       return;
     }
   }
-  state.items[categoryKey].push({ col1: '', col2: '', col3: '', col4: '', col5: '', amount1: 0, amount2: 0 });
+  if (categoryKey === 'bank_deposits') {
+    state.items[categoryKey].push({ col1: '', col2: state.date || '', col3: '', col4: '', col5: '', amount1: 0, amount2: 0 });
+  } else {
+    state.items[categoryKey].push({ col1: '', col2: '', col3: '', col4: '', col5: '', amount1: 0, amount2: 0 });
+  }
   renderUI();
   recalculateAll();
   markUnsaved();
@@ -1952,8 +2103,8 @@ function recalculateAll() {
     if (itemsSubEl) itemsSubEl.textContent = `تراكمي حتى اليوم: ${cumItems.toLocaleString()} قطعة | إجمالي السنة: ${yearItems.toLocaleString()} قطعة`;
   }
 
-  // 2. Deposits Total
-  const totalDeposits = (state.deposits.personal || 0) + (state.deposits.business || 0) + (state.deposits.owner_hand || 0);
+  // 2. Deposits Total (من جدول الإيداعات البنكية الديناميكي)
+  const totalDeposits = sumCategory('bank_deposits', 'amount1');
   setText('totalDepositsVal', formatMoney(totalDeposits));
   setText('kpiTotalDeposits', formatMoney(totalDeposits));
 
@@ -2214,10 +2365,14 @@ async function saveSheet(isManual = true) {
     const allCategories = [
       'internal_expenses', 'employee_advances', 'supplier_payments',
       'cash_purchases', 'perfume_sales', 'merchant_dispatches',
-      'employee_sales', 'extra_revenues', 'revenue_expenses', 'daily_obligations', 'daily_notes'
+      'employee_sales', 'extra_revenues', 'revenue_expenses', 'daily_obligations', 'daily_notes', 'bank_deposits'
     ];
     const cleanedItems = {};
     for (const cat of allCategories) {
+      if (cat === 'bank_deposits') {
+        cleanedItems[cat] = (state.items[cat] || []).filter(r => parseFloat(r.amount1) > 0);
+        continue;
+      }
       cleanedItems[cat] = (state.items[cat] || []).filter(r =>
         (r.col1 && String(r.col1).trim() !== '') ||
         (r.col2 && String(r.col2).trim() !== '') ||
@@ -2245,12 +2400,12 @@ async function saveSheet(isManual = true) {
       sales_cliq: state.sales.cliq,
       sales_other: state.sales.other,
       sales_items_count: parsedCount,
-      deposit_personal: state.deposits.personal,
-      deposit_business: state.deposits.business,
-      deposit_owner_hand: state.deposits.owner_hand || 0,
-      deposit_personal_date: state.deposits.personal_date || '',
-      deposit_business_date: state.deposits.business_date || '',
-      deposit_owner_hand_date: state.deposits.owner_hand_date || '',
+      deposit_personal: 0,
+      deposit_business: 0,
+      deposit_owner_hand: 0,
+      deposit_personal_date: '',
+      deposit_business_date: '',
+      deposit_owner_hand_date: '',
       notes: notesSummary || state.notes || '',
       perfume_desc: state.perfume.desc,
       perfume_debit: state.perfume.debit,
@@ -2379,7 +2534,8 @@ function clearCurrentSheetFields() {
     employee_sales: [],
     extra_revenues: [],
     revenue_expenses: [],
-    daily_notes: []
+    daily_notes: [],
+    bank_deposits: []
   };
 
   state.hasSavedData = false;

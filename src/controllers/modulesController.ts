@@ -1852,6 +1852,7 @@ window.switchTab = function(targetTab) {
   });
 
   // Call loader
+  if (targetTab === 'daily' && typeof (window as any).refreshDailyBankAccounts === 'function') (window as any).refreshDailyBankAccounts(true);
   if (targetTab === 'sales') loadSalesTab();
   if (targetTab === 'expenses') loadExpensesTab();
   if (targetTab === 'suppliers') loadSuppliersTab();

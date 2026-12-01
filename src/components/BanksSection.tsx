@@ -457,6 +457,9 @@ function BanksContent() {
           editingAccount ? 'تم تحديث بيانات الحساب البنكي بنجاح' : 'تم فتح الحساب البنكي الجديد بنجاح'
         );
       }
+      if (typeof (window as any).refreshDailyBankAccounts === 'function') {
+        (window as any).refreshDailyBankAccounts(true);
+      }
       await loadBanksData(targetId || 'overview');
     } catch (err: any) {
       alert(err.message || 'حدث خطأ أثناء حفظ الحساب');
@@ -481,6 +484,9 @@ function BanksContent() {
       }
       if (typeof (window as any).loadExpensesTab === 'function') {
         (window as any).loadExpensesTab();
+      }
+      if (typeof (window as any).refreshDailyBankAccounts === 'function') {
+        (window as any).refreshDailyBankAccounts(true);
       }
       await loadBanksData('overview');
     } catch (err: any) {

@@ -1355,7 +1355,12 @@ async function getPriorUndepositedCash(sheetDate) {
             + CASE WHEN item_agg.perfume_credit > 0 THEN item_agg.perfume_credit ELSE COALESCE(s.perfume_credit, 0) END
             + COALESCE(item_agg.extra_rev, 0)
           )
-        - (COALESCE(s.deposit_personal, 0) + COALESCE(s.deposit_business, 0) + COALESCE(s.deposit_owner_hand, 0))
+        - (
+            CASE
+              WHEN COALESCE(item_agg.bank_deposits_count, 0) > 0 THEN COALESCE(item_agg.bank_deposits_total, 0)
+              ELSE (COALESCE(s.deposit_personal, 0) + COALESCE(s.deposit_business, 0) + COALESCE(s.deposit_owner_hand, 0))
+            END
+          )
       ), 0) as total_undeposited
     FROM daily_sheets s
     LEFT JOIN (
@@ -1367,7 +1372,9 @@ async function getPriorUndepositedCash(sheetDate) {
           ELSE 0
         END), 0) as total_expenses,
         COALESCE(SUM(CASE WHEN category IN ('extra_revenue', 'extra_revenues') THEN amount1 ELSE 0 END), 0) as extra_rev,
-        COALESCE(SUM(CASE WHEN category IN ('perfume_sale', 'perfume_sales') THEN amount2 ELSE 0 END), 0) as perfume_credit
+        COALESCE(SUM(CASE WHEN category IN ('perfume_sale', 'perfume_sales') THEN amount2 ELSE 0 END), 0) as perfume_credit,
+        COALESCE(SUM(CASE WHEN category IN ('bank_deposit', 'bank_deposits') THEN amount1 ELSE 0 END), 0) as bank_deposits_total,
+        COUNT(CASE WHEN category IN ('bank_deposit', 'bank_deposits') THEN 1 END) as bank_deposits_count
       FROM daily_sheet_items
       GROUP BY sheet_id
     ) item_agg ON item_agg.sheet_id = s.id
@@ -1453,12 +1460,16 @@ async function getDailySheet(sheetDate) {
         employee_sales: [],
         extra_revenues: [],
         revenue_expenses: [],
-        daily_notes: []
+        daily_notes: [],
+        bank_deposits: []
       }
     };
   }
 
-  const items = await all('SELECT * FROM daily_sheet_items WHERE sheet_id = ? ORDER BY id ASC', [sheet.id]);
+  const [items, bankAccounts] = await Promise.all([
+    all('SELECT * FROM daily_sheet_items WHERE sheet_id = ? ORDER BY id ASC', [sheet.id]),
+    all('SELECT id, name, linked_deposit_field FROM bank_accounts ORDER BY id ASC')
+  ]);
 
   const categorizedItems = {
     internal_expenses: [],
@@ -1471,7 +1482,8 @@ async function getDailySheet(sheetDate) {
     employee_sales: [],
     extra_revenues: [],
     revenue_expenses: [],
-    daily_notes: []
+    daily_notes: [],
+    bank_deposits: []
   };
 
   for (const item of items) {
@@ -1487,9 +1499,50 @@ async function getDailySheet(sheetDate) {
     if (cat === 'extra_revenue') cat = 'extra_revenues';
     if (cat === 'revenue_expense') cat = 'revenue_expenses';
     if (cat === 'daily_note') cat = 'daily_notes';
+    if (cat === 'bank_deposit') cat = 'bank_deposits';
 
     if (categorizedItems[cat]) {
       categorizedItems[cat].push(item);
+    }
+  }
+
+  // Backward compatibility: if this sheet only has legacy deposit columns and no bank_deposits rows yet, populate them dynamically
+  if (categorizedItems.bank_deposits.length === 0) {
+    const findBankByLink = (linkKey) => bankAccounts.find(b => String(b.linked_deposit_field || '').trim() === linkKey);
+    if (Number(sheet.deposit_personal || 0) > 0) {
+      const b = findBankByLink('deposit_personal');
+      categorizedItems.bank_deposits.push({
+        col1: b ? b.name : 'الحساب الشخصي',
+        col2: sheet.deposit_personal_date || sheet.sheet_date || '',
+        col3: b ? `bank:${b.id}` : 'deposit_personal',
+        col4: 'deposit_personal',
+        col5: '',
+        amount1: Number(sheet.deposit_personal || 0),
+        amount2: 0
+      });
+    }
+    if (Number(sheet.deposit_business || 0) > 0) {
+      const b = findBankByLink('deposit_business');
+      categorizedItems.bank_deposits.push({
+        col1: b ? b.name : 'حساب المؤسسة',
+        col2: sheet.deposit_business_date || sheet.sheet_date || '',
+        col3: b ? `bank:${b.id}` : 'deposit_business',
+        col4: 'deposit_business',
+        col5: '',
+        amount1: Number(sheet.deposit_business || 0),
+        amount2: 0
+      });
+    }
+    if (Number(sheet.deposit_owner_hand || 0) > 0) {
+      categorizedItems.bank_deposits.push({
+        col1: 'تسليم المالك باليد',
+        col2: sheet.deposit_owner_hand_date || sheet.sheet_date || '',
+        col3: 'owner_hand',
+        col4: 'deposit_owner_hand',
+        col5: '',
+        amount1: Number(sheet.deposit_owner_hand || 0),
+        amount2: 0
+      });
     }
   }
 
@@ -1606,7 +1659,8 @@ async function saveDailySheet(data) {
       'employee_sales',
       'extra_revenues',
       'revenue_expenses',
-      'daily_notes'
+      'daily_notes',
+      'bank_deposits'
     ];
 
     const categorySingularMap = {
@@ -1620,7 +1674,8 @@ async function saveDailySheet(data) {
       employee_sales: 'employee_sale',
       extra_revenues: 'extra_revenue',
       revenue_expenses: 'revenue_expense',
-      daily_notes: 'daily_note'
+      daily_notes: 'daily_note',
+      bank_deposits: 'bank_deposit'
     };
 
     if (data.items) {
@@ -1652,18 +1707,34 @@ async function saveDailySheet(data) {
 
 async function getDailySheetsHistory(limit = 500) {
   await initSchema();
-  const sheets = await all('SELECT * FROM daily_sheets ORDER BY sheet_date DESC LIMIT ?', [limit]);
+  const sheets = await all(`
+    SELECT s.*,
+      COALESCE(bd.bank_deposits_total, 0) as bank_deposits_total,
+      COALESCE(bd.bank_deposits_count, 0) as bank_deposits_count
+    FROM daily_sheets s
+    LEFT JOIN (
+      SELECT sheet_id, SUM(amount1) as bank_deposits_total, COUNT(*) as bank_deposits_count
+      FROM daily_sheet_items
+      WHERE category IN ('bank_deposit', 'bank_deposits')
+      GROUP BY sheet_id
+    ) bd ON bd.sheet_id = s.id
+    ORDER BY s.sheet_date DESC
+    LIMIT ?
+  `, [limit]);
   return sheets.map(s => {
     const totalSales = Number(s.sales_cash || 0) + Number(s.sales_delivery || 0) +
       Number(s.sales_visa || 0) + Number(s.sales_ittihad || 0) +
       Number(s.sales_ittihad_qr || 0) + Number(s.sales_cliq || 0) + Number(s.sales_other || 0);
+    const totalDeposits = Number(s.bank_deposits_count || 0) > 0
+      ? Number(s.bank_deposits_total || 0)
+      : Number(s.deposit_personal || 0) + Number(s.deposit_business || 0) + Number(s.deposit_owner_hand || 0);
     return {
       id: s.id,
       sheet_date: s.sheet_date,
       day_name: s.day_name,
       total_sales: Math.round(totalSales * 100) / 100,
       sales_items_count: Number(s.sales_items_count || 0),
-      total_deposits: Number(s.deposit_personal || 0) + Number(s.deposit_business || 0) + Number(s.deposit_owner_hand || 0),
+      total_deposits: Math.round(totalDeposits * 100) / 100,
       total_expenses: 0,
       notes: s.notes || '',
       created_at: s.created_at
@@ -3594,25 +3665,77 @@ async function getBankAccountMovements(accountId) {
   }
 
   // 1. نقل الإيداعات تلقائياً من دفتر اليومية بحسب الحساب المحدد
+  // أ) الإيداعات الديناميكية من القائمة المنسدلة لجدول الإيداعات البنكية في دفتر اليومية
+  const isOwnerHandAccount = String(account.linked_deposit_field || '').trim() === 'deposit_owner_hand';
+  const dynamicDepositRows = await all(`
+    SELECT
+      i.id,
+      i.col1,
+      i.col2,
+      i.col3,
+      i.amount1 as amount,
+      s.sheet_date,
+      s.day_name
+    FROM daily_sheet_items i
+    INNER JOIN daily_sheets s ON s.id = i.sheet_id
+    WHERE i.category IN ('bank_deposit', 'bank_deposits')
+      AND COALESCE(i.amount1, 0) > 0
+      AND (
+        TRIM(COALESCE(i.col3, '')) = ?
+        OR (TRIM(COALESCE(i.col3, '')) = '' AND TRIM(COALESCE(i.col1, '')) = ?)
+        OR (? = 1 AND TRIM(COALESCE(i.col3, '')) = 'owner_hand')
+      )
+    ORDER BY COALESCE(NULLIF(TRIM(i.col2), ''), s.sheet_date) ASC, i.id ASC
+  `, [`bank:${account.id}`, String(account.name || '').trim(), isOwnerHandAccount ? 1 : 0]);
+
+  const dynamicSheetIds = new Set();
+  for (const d of dynamicDepositRows) {
+    const amt = Math.round(Number(d.amount || 0) * 100) / 100;
+    const effDate = (d.col2 && String(d.col2).trim()) ? String(d.col2).trim() : d.sheet_date;
+    dynamicSheetIds.add(d.sheet_date);
+    movements.push({
+      id: 'daily_dyn_' + d.id,
+      source: 'daily_deposit',
+      tx_date: effDate,
+      day_name: getArabicDayName(effDate) || d.day_name || '',
+      credit: amt,
+      credit_description: `إيداع بنكي (${d.col1 || account.name}) من دفتر اليومية (يومية ${d.sheet_date})`,
+      debit: 0,
+      debit_description: '',
+      running_balance: 0,
+      matched_expense: false,
+      matched_expense_type: '',
+      matched_expense_category: '',
+      sheet_date: d.sheet_date,
+      can_delete: false
+    });
+  }
+
+  // ب) الربط التلقائي مع الحقول المرتبطة (المبيعات بالفيزا/كليك أو الإيداعات القديمة قبل الترحيل)
   const linkedKey = String(account.linked_deposit_field || '').trim();
   const linkMeta = BANK_LINKED_FIELDS[linkedKey];
   if (linkMeta) {
+    const isLegacyDepositField = linkedKey === 'deposit_personal' || linkedKey === 'deposit_business' || linkedKey === 'deposit_owner_hand';
     const dateExpr = linkMeta.dateCol
       ? `COALESCE(NULLIF(TRIM(${linkMeta.dateCol}), ''), sheet_date)`
       : 'sheet_date';
     const depositRows = await all(`
       SELECT
-        id,
-        sheet_date,
-        day_name,
+        s.id,
+        s.sheet_date,
+        s.day_name,
         ${dateExpr} as effective_date,
-        COALESCE(${linkMeta.col}, 0) as amount
-      FROM daily_sheets
-      WHERE COALESCE(${linkMeta.col}, 0) > 0
-      ORDER BY ${dateExpr} ASC, id ASC
+        COALESCE(s.${linkMeta.col}, 0) as amount,
+        (SELECT COUNT(*) FROM daily_sheet_items dsi WHERE dsi.sheet_id = s.id AND dsi.category IN ('bank_deposit', 'bank_deposits')) as has_dynamic_deposits
+      FROM daily_sheets s
+      WHERE COALESCE(s.${linkMeta.col}, 0) > 0
+      ORDER BY ${dateExpr} ASC, s.id ASC
     `);
 
     for (const d of depositRows) {
+      if (isLegacyDepositField && (Number(d.has_dynamic_deposits || 0) > 0 || dynamicSheetIds.has(d.sheet_date))) {
+        continue;
+      }
       const amt = Math.round(Number(d.amount || 0) * 100) / 100;
       const effDate = d.effective_date || d.sheet_date;
       movements.push({
