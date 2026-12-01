@@ -391,6 +391,32 @@ async function initSchema() {
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
       CREATE INDEX IF NOT EXISTS idx_media_entity ON media_assets (entity_type, entity_id);
+
+      CREATE TABLE IF NOT EXISTS bank_accounts (
+        id SERIAL PRIMARY KEY,
+        name TEXT NOT NULL,
+        bank_name TEXT DEFAULT '',
+        account_number TEXT DEFAULT '',
+        opening_balance NUMERIC DEFAULT 0,
+        linked_deposit_field TEXT DEFAULT '',
+        notes TEXT DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS bank_transactions (
+        id SERIAL PRIMARY KEY,
+        account_id INTEGER NOT NULL REFERENCES bank_accounts(id) ON DELETE CASCADE,
+        tx_date TEXT NOT NULL,
+        day_name TEXT DEFAULT '',
+        credit NUMERIC DEFAULT 0,
+        credit_description TEXT DEFAULT '',
+        debit NUMERIC DEFAULT 0,
+        debit_description TEXT DEFAULT '',
+        linked_expense_type TEXT DEFAULT '',
+        linked_expense_category TEXT DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_bank_tx_account_date ON bank_transactions(account_id, tx_date);
     `);
 
     try {
@@ -414,6 +440,7 @@ async function initSchema() {
     }
 
     await seedDefaultAccounts();
+    await ensureDefaultBankAccounts();
     await seedModuleData();
     await seedHistoricalSales();
     schemaInitialized = true;
@@ -1711,6 +1738,73 @@ async function getExpensesSummary() {
     }
   }
 
+  // الترحيل التلقائي من صفحة البنوك (حركات المدين المطابقة لبنود المصاريف التشغيلية أو الثابتة)
+  try {
+    const expenseDefs = await getExpenseDefinitions();
+    const bankDebits = await all(`
+      SELECT
+        bt.id,
+        bt.account_id,
+        ba.name as account_name,
+        bt.tx_date,
+        bt.day_name,
+        bt.debit,
+        bt.debit_description,
+        bt.linked_expense_type,
+        bt.linked_expense_category
+      FROM bank_transactions bt
+      JOIN bank_accounts ba ON ba.id = bt.account_id
+      WHERE COALESCE(bt.debit, 0) > 0
+      ORDER BY bt.tx_date ASC, bt.id ASC
+    `);
+
+    for (const bt of bankDebits) {
+      const amt = Number(bt.debit || 0);
+      if (!(amt > 0)) continue;
+      const match = matchBankDebitToExpense(
+        bt.debit_description || '',
+        expenseDefs,
+        bt.linked_expense_type || '',
+        bt.linked_expense_category || ''
+      );
+      if (!match.matched) continue;
+
+      const isFixed = match.expense_type === 'fixed';
+      const expRow = {
+        id: 'bank_' + bt.id,
+        bank_tx_id: bt.id,
+        bank_account_id: bt.account_id,
+        source_origin: 'bank',
+        sheet_date: bt.tx_date,
+        day_name: bt.day_name || getArabicDayName(bt.tx_date),
+        category: isFixed ? 'fixed_expense' : 'internal_expense',
+        source_table: `البنوك (${bt.account_name || 'حساب بنكي'})`,
+        main_category: isFixed ? 'المصاريف الثابتة' : 'المصاريف التشغيلية',
+        sub_category: match.category_name || '',
+        payment_channel: bt.account_name || 'بنك',
+        description: bt.debit_description || match.category_name || 'مصروف بنكي',
+        amount: Math.round(amt * 100) / 100,
+        note: `مرحل تلقائياً من صفحة البنوك (${bt.account_name || ''})`,
+        expense_type: isFixed ? 'fixed' : 'operational'
+      };
+
+      rows.push(expRow);
+      if (isFixed) {
+        totalFixed += amt;
+        fixedItems.push(expRow);
+      } else {
+        totalOperational += amt;
+        operationalItems.push(expRow);
+      }
+    }
+
+    rows.sort((a, b) => String(a.sheet_date || '').localeCompare(String(b.sheet_date || '')));
+    operationalItems.sort((a, b) => String(a.sheet_date || '').localeCompare(String(b.sheet_date || '')));
+    fixedItems.sort((a, b) => String(a.sheet_date || '').localeCompare(String(b.sheet_date || '')));
+  } catch (bankExpErr) {
+    console.warn('Warning merging bank debit expenses:', bankExpErr.message);
+  }
+
   const opRounded = Math.round(totalOperational * 100) / 100;
   const fixRounded = Math.round(totalFixed * 100) / 100;
   const grandRounded = Math.round((totalOperational + totalFixed) * 100) / 100;
@@ -2967,6 +3061,388 @@ async function deletePerfumeOpeningMovement(id) {
   return { success: true, summary };
 }
 
+// ----------------------------------------------------
+// Banks Module (إدارة البنوك والحسابات البنكية وحركات دائن/مدين)
+// ----------------------------------------------------
+const BANK_LINKED_FIELDS = {
+  deposit_personal: { col: 'deposit_personal', dateCol: 'deposit_personal_date', label: 'إيداع الحساب الشخصي' },
+  deposit_business: { col: 'deposit_business', dateCol: 'deposit_business_date', label: 'إيداع حساب المؤسسة' },
+  deposit_owner_hand: { col: 'deposit_owner_hand', dateCol: 'deposit_owner_hand_date', label: 'تسليم المالك باليد' },
+  sales_visa: { col: 'sales_visa', dateCol: '', label: 'مبيعات فيزا / NETWORK' },
+  sales_ittihad: { col: 'sales_ittihad', dateCol: '', label: 'مبيعات فيزا / الاتحاد' },
+  sales_ittihad_qr: { col: 'sales_ittihad_qr', dateCol: '', label: 'مبيعات الاتحاد / QR' },
+  sales_cliq: { col: 'sales_cliq', dateCol: '', label: 'مبيعات كليك' }
+};
+
+function getArabicDayName(dateStr) {
+  if (!dateStr) return '';
+  const dayNames = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+  const parts = String(dateStr).split('-');
+  if (parts.length === 3) {
+    const dt = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10), 12, 0, 0);
+    if (!isNaN(dt.getTime())) return dayNames[dt.getDay()];
+  }
+  const dt = new Date(dateStr);
+  return !isNaN(dt.getTime()) ? dayNames[dt.getDay()] : '';
+}
+
+function normalizeArabicText(str) {
+  return String(str || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670]/g, '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/\s+/g, ' ');
+}
+
+function matchBankDebitToExpense(debitDesc, expenseDefs, explicitType = '', explicitCategory = '') {
+  const cleanExplicitType = String(explicitType || '').trim();
+  const cleanExplicitCat = String(explicitCategory || '').trim();
+  if ((cleanExplicitType === 'fixed' || cleanExplicitType === 'operational') && cleanExplicitCat) {
+    return {
+      matched: true,
+      expense_type: cleanExplicitType,
+      category_name: cleanExplicitCat,
+      match_mode: 'manual'
+    };
+  }
+
+  const normDesc = normalizeArabicText(debitDesc);
+  if (!normDesc || normDesc.length < 2) {
+    return { matched: false, expense_type: '', category_name: '', match_mode: 'none' };
+  }
+
+  const candidates = [];
+  const collect = (arr, type) => {
+    (Array.isArray(arr) ? arr : []).forEach(item => {
+      if (typeof item === 'object' && item !== null) {
+        const mainCat = String(item.mainCategory || '').trim();
+        if (mainCat && mainCat.length >= 2) {
+          candidates.push({ type, label: mainCat, norm: normalizeArabicText(mainCat) });
+        }
+        const descSingle = String(item.description || '').trim();
+        if (descSingle && descSingle.length >= 2) {
+          candidates.push({ type, label: mainCat || descSingle, norm: normalizeArabicText(descSingle) });
+        }
+        if (Array.isArray(item.descriptions)) {
+          item.descriptions.forEach(d => {
+            const dClean = String(d || '').trim();
+            if (dClean && dClean.length >= 2) {
+              candidates.push({ type, label: mainCat || dClean, norm: normalizeArabicText(dClean) });
+            }
+          });
+        }
+      } else {
+        const s = String(item || '').trim();
+        if (s && s.length >= 2) {
+          candidates.push({ type, label: s, norm: normalizeArabicText(s) });
+        }
+      }
+    });
+  };
+
+  collect(expenseDefs?.fixed, 'fixed');
+  collect(expenseDefs?.operational, 'operational');
+
+  // Sort by longest candidate first for highest specificity
+  candidates.sort((a, b) => b.norm.length - a.norm.length);
+
+  for (const cand of candidates) {
+    if (!cand.norm) continue;
+    if (normDesc === cand.norm || normDesc.includes(cand.norm) || (cand.norm.includes(normDesc) && normDesc.length >= 4)) {
+      return {
+        matched: true,
+        expense_type: cand.type,
+        category_name: cand.label,
+        match_mode: 'auto'
+      };
+    }
+  }
+
+  return { matched: false, expense_type: '', category_name: '', match_mode: 'none' };
+}
+
+async function ensureDefaultBankAccounts() {
+  try {
+    const row = await get('SELECT COUNT(*) as count FROM bank_accounts');
+    if (row && parseInt(row.count, 10) > 0) return;
+    await run(
+      'INSERT INTO bank_accounts (name, bank_name, account_number, opening_balance, linked_deposit_field, notes) VALUES (?, ?, ?, ?, ?, ?)',
+      ['الحساب الشخصي', 'الحساب الشخصي', '', 0, 'deposit_personal', 'مرتبط تلقائياً بإيداعات الحساب الشخصي في دفتر اليومية']
+    );
+    await run(
+      'INSERT INTO bank_accounts (name, bank_name, account_number, opening_balance, linked_deposit_field, notes) VALUES (?, ?, ?, ?, ?, ?)',
+      ['حساب المؤسسة', 'حساب المؤسسة', '', 0, 'deposit_business', 'مرتبط تلقائياً بإيداعات حساب المؤسسة في دفتر اليومية']
+    );
+  } catch (err) {
+    console.warn('Bank accounts default seed note:', err.message);
+  }
+}
+
+async function getBankAccountMovements(accountId) {
+  await initSchema();
+  const account = await get('SELECT * FROM bank_accounts WHERE id = ?', [Number(accountId)]);
+  if (!account) return null;
+
+  const [manualTxs, expenseDefs] = await Promise.all([
+    all('SELECT * FROM bank_transactions WHERE account_id = ? ORDER BY tx_date ASC, id ASC', [account.id]),
+    getExpenseDefinitions()
+  ]);
+
+  const movements = [];
+  const openingBal = Number(account.opening_balance || 0);
+
+  if (openingBal !== 0) {
+    movements.push({
+      id: 'opening_' + account.id,
+      source: 'opening',
+      tx_date: '-',
+      day_name: 'رصيد افتتاحي',
+      credit: openingBal > 0 ? Math.round(openingBal * 100) / 100 : 0,
+      credit_description: openingBal > 0 ? 'رصيد افتتاحي للحساب البنكي' : '',
+      debit: openingBal < 0 ? Math.round(Math.abs(openingBal) * 100) / 100 : 0,
+      debit_description: openingBal < 0 ? 'رصيد افتتاحي مدين للحساب البنكي' : '',
+      running_balance: 0,
+      matched_expense: false,
+      matched_expense_type: '',
+      matched_expense_category: '',
+      sheet_date: '',
+      can_delete: false
+    });
+  }
+
+  // 1. نقل الإيداعات تلقائياً من دفتر اليومية بحسب الحساب المحدد
+  const linkedKey = String(account.linked_deposit_field || '').trim();
+  const linkMeta = BANK_LINKED_FIELDS[linkedKey];
+  if (linkMeta) {
+    const dateExpr = linkMeta.dateCol
+      ? `COALESCE(NULLIF(TRIM(${linkMeta.dateCol}), ''), sheet_date)`
+      : 'sheet_date';
+    const depositRows = await all(`
+      SELECT
+        id,
+        sheet_date,
+        day_name,
+        ${dateExpr} as effective_date,
+        COALESCE(${linkMeta.col}, 0) as amount
+      FROM daily_sheets
+      WHERE COALESCE(${linkMeta.col}, 0) > 0
+      ORDER BY ${dateExpr} ASC, id ASC
+    `);
+
+    for (const d of depositRows) {
+      const amt = Math.round(Number(d.amount || 0) * 100) / 100;
+      const effDate = d.effective_date || d.sheet_date;
+      movements.push({
+        id: 'daily_' + d.id + '_' + linkedKey,
+        source: 'daily_deposit',
+        tx_date: effDate,
+        day_name: getArabicDayName(effDate) || d.day_name || '',
+        credit: amt,
+        credit_description: `${linkMeta.label} من دفتر اليومية (يومية ${d.sheet_date})`,
+        debit: 0,
+        debit_description: '',
+        running_balance: 0,
+        matched_expense: false,
+        matched_expense_type: '',
+        matched_expense_category: '',
+        sheet_date: d.sheet_date,
+        can_delete: false
+      });
+    }
+  }
+
+  // 2. الحركات المسجلة مباشرة في صفحة البنوك
+  for (const tx of manualTxs) {
+    const c = Math.round(Number(tx.credit || 0) * 100) / 100;
+    const d = Math.round(Number(tx.debit || 0) * 100) / 100;
+    const expMatch = d > 0
+      ? matchBankDebitToExpense(tx.debit_description || '', expenseDefs, tx.linked_expense_type || '', tx.linked_expense_category || '')
+      : { matched: false, expense_type: '', category_name: '', match_mode: 'none' };
+
+    movements.push({
+      id: tx.id,
+      source: 'manual',
+      tx_date: tx.tx_date,
+      day_name: tx.day_name || getArabicDayName(tx.tx_date),
+      credit: c,
+      credit_description: tx.credit_description || '',
+      debit: d,
+      debit_description: tx.debit_description || '',
+      running_balance: 0,
+      matched_expense: expMatch.matched,
+      matched_expense_type: expMatch.expense_type,
+      matched_expense_category: expMatch.category_name,
+      matched_expense_mode: expMatch.match_mode,
+      sheet_date: '',
+      can_delete: true
+    });
+  }
+
+  // الترتيب الزمني التصاعدي (الرصيد الافتتاحي أولاً ثم حسب التاريخ)
+  movements.sort((a, b) => {
+    if (a.source === 'opening') return -1;
+    if (b.source === 'opening') return 1;
+    const cmp = String(a.tx_date || '').localeCompare(String(b.tx_date || ''));
+    if (cmp !== 0) return cmp;
+    if (a.source !== b.source) return a.source === 'daily_deposit' ? -1 : 1;
+    return String(a.id).localeCompare(String(b.id));
+  });
+
+  // حساب الرصيد التراكمي والمجاميع
+  let running = 0;
+  let totalCredit = 0;
+  let totalDebit = 0;
+  let totalDailyDeposits = 0;
+  let totalTransferredExpenses = 0;
+
+  for (const m of movements) {
+    totalCredit += m.credit;
+    totalDebit += m.debit;
+    if (m.source === 'daily_deposit') totalDailyDeposits += m.credit;
+    if (m.matched_expense) totalTransferredExpenses += m.debit;
+    running = Math.round((running + m.credit - m.debit) * 100) / 100;
+    m.running_balance = running;
+  }
+
+  return {
+    account: {
+      ...account,
+      opening_balance: Math.round(openingBal * 100) / 100,
+      linked_deposit_label: linkMeta ? linkMeta.label : ''
+    },
+    summary: {
+      opening_balance: Math.round(openingBal * 100) / 100,
+      total_credit: Math.round(totalCredit * 100) / 100,
+      total_debit: Math.round(totalDebit * 100) / 100,
+      current_balance: running,
+      daily_deposits_total: Math.round(totalDailyDeposits * 100) / 100,
+      transferred_expenses_total: Math.round(totalTransferredExpenses * 100) / 100,
+      movements_count: movements.length
+    },
+    movements
+  };
+}
+
+async function getBankAccounts() {
+  await initSchema();
+  await ensureDefaultBankAccounts();
+  const accounts = await all('SELECT * FROM bank_accounts ORDER BY id ASC');
+  const results = [];
+  for (const acc of accounts) {
+    const details = await getBankAccountMovements(acc.id);
+    results.push({
+      ...details.account,
+      ...details.summary
+    });
+  }
+  return results;
+}
+
+async function createBankAccount(data) {
+  await initSchema();
+  const name = String(data?.name || '').trim();
+  if (!name) throw new Error('اسم الحساب البنكي مطلوب');
+  const bankName = String(data?.bank_name || '').trim();
+  const accountNumber = String(data?.account_number || '').trim();
+  const openingBalance = Number(data?.opening_balance || 0);
+  const linkedField = BANK_LINKED_FIELDS[String(data?.linked_deposit_field || '').trim()]
+    ? String(data.linked_deposit_field).trim()
+    : '';
+  const notes = String(data?.notes || '').trim();
+
+  const res = await run(
+    'INSERT INTO bank_accounts (name, bank_name, account_number, opening_balance, linked_deposit_field, notes) VALUES (?, ?, ?, ?, ?, ?)',
+    [name, bankName, accountNumber, openingBalance, linkedField, notes]
+  );
+  return await getBankAccountMovements(res.lastInsertRowid);
+}
+
+async function updateBankAccount(id, data) {
+  await initSchema();
+  const existing = await get('SELECT * FROM bank_accounts WHERE id = ?', [Number(id)]);
+  if (!existing) throw new Error('الحساب البنكي غير موجود');
+
+  const name = data?.name !== undefined ? String(data.name).trim() : existing.name;
+  if (!name) throw new Error('اسم الحساب البنكي مطلوب');
+  const bankName = data?.bank_name !== undefined ? String(data.bank_name).trim() : (existing.bank_name || '');
+  const accountNumber = data?.account_number !== undefined ? String(data.account_number).trim() : (existing.account_number || '');
+  const openingBalance = data?.opening_balance !== undefined && data?.opening_balance !== ''
+    ? Number(data.opening_balance)
+    : Number(existing.opening_balance || 0);
+  const rawLinked = data?.linked_deposit_field !== undefined ? String(data.linked_deposit_field).trim() : (existing.linked_deposit_field || '');
+  const linkedField = BANK_LINKED_FIELDS[rawLinked] ? rawLinked : '';
+  const notes = data?.notes !== undefined ? String(data.notes).trim() : (existing.notes || '');
+
+  await run(
+    'UPDATE bank_accounts SET name = ?, bank_name = ?, account_number = ?, opening_balance = ?, linked_deposit_field = ?, notes = ? WHERE id = ?',
+    [name, bankName, accountNumber, openingBalance, linkedField, notes, Number(id)]
+  );
+  return await getBankAccountMovements(Number(id));
+}
+
+async function deleteBankAccount(id) {
+  await initSchema();
+  await run('DELETE FROM bank_accounts WHERE id = ?', [Number(id)]);
+  return { success: true, id: Number(id) };
+}
+
+async function addBankTransaction(accountId, data) {
+  await initSchema();
+  const acc = await get('SELECT * FROM bank_accounts WHERE id = ?', [Number(accountId)]);
+  if (!acc) throw new Error('الحساب البنكي غير موجود');
+
+  const txDate = String(data?.tx_date || '').trim() || new Date().toISOString().split('T')[0];
+  const dayName = String(data?.day_name || '').trim() || getArabicDayName(txDate);
+  const credit = Math.max(0, Number(data?.credit || 0));
+  const debit = Math.max(0, Number(data?.debit || 0));
+  const creditDesc = String(data?.credit_description || '').trim();
+  const debitDesc = String(data?.debit_description || '').trim();
+
+  if (credit <= 0 && debit <= 0) {
+    throw new Error('يرجى إدخال قيمة في خانة دائن أو خانة مدين');
+  }
+
+  let linkedExpType = String(data?.linked_expense_type || '').trim();
+  let linkedExpCat = String(data?.linked_expense_category || '').trim();
+
+  if (debit > 0 && (!linkedExpType || !linkedExpCat)) {
+    const expenseDefs = await getExpenseDefinitions();
+    const autoMatch = matchBankDebitToExpense(debitDesc, expenseDefs);
+    if (autoMatch.matched) {
+      linkedExpType = autoMatch.expense_type;
+      linkedExpCat = autoMatch.category_name;
+    }
+  }
+
+  const res = await run(
+    `INSERT INTO bank_transactions (
+      account_id, tx_date, day_name, credit, credit_description,
+      debit, debit_description, linked_expense_type, linked_expense_category
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [acc.id, txDate, dayName, credit, creditDesc, debit, debitDesc, linkedExpType, linkedExpCat]
+  );
+
+  const details = await getBankAccountMovements(acc.id);
+  return {
+    success: true,
+    id: res.lastInsertRowid,
+    transferred_to_expense: Boolean(debit > 0 && linkedExpType && linkedExpCat),
+    linked_expense_type: linkedExpType,
+    linked_expense_category: linkedExpCat,
+    ...details
+  };
+}
+
+async function deleteBankTransaction(txId) {
+  await initSchema();
+  const tx = await get('SELECT account_id FROM bank_transactions WHERE id = ?', [Number(txId)]);
+  await run('DELETE FROM bank_transactions WHERE id = ?', [Number(txId)]);
+  return { success: true, id: Number(txId), account_id: tx?.account_id || null };
+}
+
 const db = {
   pool,
   getAccounts,
@@ -3038,7 +3514,14 @@ const db = {
   getPerfumeOpeningSummary,
   getPerfumeOpeningMovements,
   addPerfumeOpeningMovement,
-  deletePerfumeOpeningMovement
+  deletePerfumeOpeningMovement,
+  getBankAccounts,
+  createBankAccount,
+  updateBankAccount,
+  deleteBankAccount,
+  getBankAccountMovements,
+  addBankTransaction,
+  deleteBankTransaction
 };
 
 export default db;

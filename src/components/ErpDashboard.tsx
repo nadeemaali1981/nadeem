@@ -5,6 +5,7 @@ import HeaderSection from './HeaderSection';
 import DailyJournalSection from './DailyJournalSection';
 import SalesModuleSection from './SalesModuleSection';
 import FinancialModulesSection from './FinancialModulesSection';
+import BanksSection from './BanksSection';
 import SettingsSection from './SettingsSection';
 import SystemCommandsSection from './SystemCommandsSection';
 import ModalsSection from './ModalsSection';
@@ -80,6 +81,7 @@ export default function ErpDashboard() {
         <DailyJournalSection />
         <SalesModuleSection />
         <FinancialModulesSection />
+        <BanksSection />
         <SettingsSection />
         <SystemCommandsSection />
       </main>

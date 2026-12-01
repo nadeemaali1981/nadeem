@@ -204,6 +204,37 @@ app.post('/api/modules/imports', async (c) => c.json(await db.createImport(await
 app.delete('/api/modules/imports/:id', async (c) => c.json(await db.deleteImport(parseInt(c.req.param('id'), 10))));
 app.get('/api/modules/profit-loss', async (c) => c.json(await db.getProfitLossStatement()));
 
+// 2.5 Banks Module (البنوك والحسابات البنكية وحركات دائن/مدين)
+app.get('/api/modules/banks', async (c) => c.json(await db.getBankAccounts()));
+app.post('/api/modules/banks', async (c) => {
+  try {
+    return c.json(await db.createBankAccount(await c.req.json()), 201);
+  } catch (err) {
+    return c.json({ error: err.message }, 400);
+  }
+});
+app.put('/api/modules/banks/:id', async (c) => {
+  try {
+    return c.json(await db.updateBankAccount(parseInt(c.req.param('id'), 10), await c.req.json()));
+  } catch (err) {
+    return c.json({ error: err.message }, 400);
+  }
+});
+app.delete('/api/modules/banks/:id', async (c) => c.json(await db.deleteBankAccount(parseInt(c.req.param('id'), 10))));
+app.get('/api/modules/banks/:id/movements', async (c) => {
+  const details = await db.getBankAccountMovements(parseInt(c.req.param('id'), 10));
+  if (!details) return c.json({ error: 'الحساب البنكي غير موجود' }, 404);
+  return c.json(details);
+});
+app.post('/api/modules/banks/:id/transactions', async (c) => {
+  try {
+    return c.json(await db.addBankTransaction(parseInt(c.req.param('id'), 10), await c.req.json()), 201);
+  } catch (err) {
+    return c.json({ error: err.message }, 400);
+  }
+});
+app.delete('/api/modules/banks/transactions/:txId', async (c) => c.json(await db.deleteBankTransaction(parseInt(c.req.param('txId'), 10))));
+
 // 3. Accounting Core
 app.get('/api/dashboard', async (c) => c.json(await db.getDashboardSummary()));
 app.get('/api/accounts', async (c) => c.json(await db.getAccounts()));

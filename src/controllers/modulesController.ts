@@ -316,7 +316,7 @@ async function loadExpensesTab() {
       const live = (window as any).getDailyJournalLiveExpenses();
       if (live && live.sheet_date && Array.isArray(live.items)) {
         // استبدال سجلات اليوم المفتوح حالياً بالنسخة الحية من شاشة دفتر اليومية
-        allItems = allItems.filter((it: any) => it.sheet_date !== live.sheet_date);
+        allItems = allItems.filter((it: any) => it.source_origin === 'bank' || it.sheet_date !== live.sheet_date);
         allItems = [...live.items, ...allItems];
       }
     }
@@ -383,14 +383,16 @@ function applyExpensesFilters() {
     if (fromDate && rDate < fromDate) return false;
     if (toDate && rDate > toDate) return false;
 
-    const isEmp = it.category === 'employee_advance' || it.category === 'employee_advances' || it.source_table === 'سحوبات موظفين';
+    const isBank = it.source_origin === 'bank';
+    const isEmp = !isBank && (it.category === 'employee_advance' || it.category === 'employee_advances' || it.source_table === 'سحوبات موظفين');
     const isFixed = it.expense_type === 'fixed' || it.category === 'fixed_expense' || it.category === 'fixed_expenses' || it.main_category === 'المصاريف الثابتة';
 
     if (expType === 'operational' && isFixed) return false;
     if (expType === 'fixed' && !isFixed) return false;
 
-    if (source === 'internal' && isEmp) return false;
+    if (source === 'internal' && (isEmp || isBank)) return false;
     if (source === 'advances' && !isEmp) return false;
+    if (source === 'banks' && !isBank) return false;
 
     if (catFilter !== 'all') {
       const mainCat = String(it.main_category || '').trim();
@@ -460,14 +462,17 @@ function applyExpensesFilters() {
       return;
     }
     tbody.innerHTML = list.map((it: any) => {
-      const isEmp = it.category === 'employee_advance' || it.category === 'employee_advances' || it.source_table === 'سحوبات موظفين';
-      const sourceBadge = isEmp
+      const isBank = it.source_origin === 'bank';
+    const isEmp = !isBank && (it.category === 'employee_advance' || it.category === 'employee_advances' || it.source_table === 'سحوبات موظفين');
+      const sourceBadge = isBank
+        ? `<span style="background:#e0e7ff; color:#3730a3; padding:2px 8px; border-radius:6px; font-size:0.76rem; font-weight:700;">🏦 ${escapeHtml(it.source_table || 'البنوك')}</span>`
+        : isEmp
         ? `<span style="background:#fef3c7; color:#b45309; padding:2px 8px; border-radius:6px; font-size:0.76rem; font-weight:700;">سحوبات موظفين</span>`
         : `<span style="background:#fee2e2; color:#b91c1c; padding:2px 8px; border-radius:6px; font-size:0.76rem; font-weight:700;">مصاريف داخلية</span>`;
       const mainCat = it.main_category || (it.expense_type === 'fixed' ? 'المصاريف الثابتة' : 'المصاريف التشغيلية');
       const subCat = it.sub_category || '-';
             const desc = it.description || '-';
-      const delBtn = it.id
+      const delBtn = (!isBank && it.id)
         ? `<button type="button" class="btn btn-danger btn-sm" style="padding:2px 7px; font-size:0.74rem;" onclick="deleteExpenseItem(${it.id})" title="حذف المصروف">✕</button>`
         : '';
       return `
@@ -479,7 +484,10 @@ function applyExpensesFilters() {
           <td style="text-align:center; font-weight:700;">${desc}</td>
           <td style="text-align:center; font-weight:800; color:#b91c1c;">${formatCurrency(it.amount)}</td>
           <td style="text-align:center; white-space:nowrap;">
-            <button type="button" class="btn btn-secondary btn-sm" style="padding:2px 7px; font-size:0.74rem;" onclick="selectHistoryDay('${it.sheet_date}'); switchTab('daily');" title="فتح دفتر اليومية">اليومية</button>
+            ${isBank
+              ? `<button type="button" class="btn btn-secondary btn-sm" style="padding:2px 7px; font-size:0.74rem; color:#1e40af; border-color:#bfdbfe; background:#eff6ff;" onclick="openBankAccountById(${Number(it.bank_account_id || 0)})" title="فتح الحساب البنكي">🏦 البنوك</button>`
+              : `<button type="button" class="btn btn-secondary btn-sm" style="padding:2px 7px; font-size:0.74rem;" onclick="selectHistoryDay('${it.sheet_date}'); switchTab('daily');" title="فتح دفتر اليومية">اليومية</button>`
+            }
             ${delBtn}
           </td>
         </tr>
@@ -1882,7 +1890,7 @@ window.switchTab = function(targetTab) {
     'tabDailyView', 'tabSalesView', 'tabExpensesView', 'tabSuppliersView',
     'tabEmployeesView', 'tabReceivablesView', 'tabChecksView', 'tabPartnersView',
     'tabInvestmentsView', 'tabImportsView', 'tabProfitLossView', 'tabAccountsView',
-    'tabSettingsView', 'tabSystemCommandsView'
+    'tabSettingsView', 'tabSystemCommandsView', 'tabBanksView'
   ];
 
   const viewIdMap = {
@@ -1893,6 +1901,7 @@ window.switchTab = function(targetTab) {
     employees: 'tabEmployeesView',
     receivables: 'tabReceivablesView',
     checks: 'tabChecksView',
+    banks: 'tabBanksView',
     partners: 'tabPartnersView',
     investments: 'tabInvestmentsView',
     imports: 'tabImportsView',
@@ -1916,6 +1925,7 @@ window.switchTab = function(targetTab) {
   if (targetTab === 'employees') loadEmployeesTab();
   if (targetTab === 'receivables') loadReceivablesTab();
   if (targetTab === 'checks') loadChecksTab();
+  if (targetTab === 'banks' && typeof (window as any).loadBanksTab === 'function') (window as any).loadBanksTab();
   if (targetTab === 'partners') loadPartnersTab();
   if (targetTab === 'investments') loadInvestmentsTab();
   if (targetTab === 'imports') loadImportsTab();

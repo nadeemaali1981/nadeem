@@ -2311,6 +2311,9 @@ async function saveSheet(isManual = true) {
     if (typeof (window as any).loadImportsTab === 'function') {
       (window as any).loadImportsTab();
     }
+    if (typeof (window as any).loadBanksTab === 'function') {
+      (window as any).loadBanksTab();
+    }
 
     showToast('تم حفظ اليومية بنجاح!');
     return true;
