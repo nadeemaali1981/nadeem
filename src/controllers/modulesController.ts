@@ -1882,7 +1882,7 @@ window.switchTab = function(targetTab) {
     'tabDailyView', 'tabSalesView', 'tabExpensesView', 'tabSuppliersView',
     'tabEmployeesView', 'tabReceivablesView', 'tabChecksView', 'tabPartnersView',
     'tabInvestmentsView', 'tabImportsView', 'tabProfitLossView', 'tabAccountsView',
-    'tabSettingsView'
+    'tabSettingsView', 'tabSystemCommandsView'
   ];
 
   const viewIdMap = {
@@ -1898,7 +1898,8 @@ window.switchTab = function(targetTab) {
     imports: 'tabImportsView',
     'profit-loss': 'tabProfitLossView',
     accounts: 'tabAccountsView',
-    settings: 'tabSettingsView'
+    settings: 'tabSettingsView',
+    'system-commands': 'tabSystemCommandsView'
   };
 
   const targetViewId = viewIdMap[targetTab] || 'tabDailyView';

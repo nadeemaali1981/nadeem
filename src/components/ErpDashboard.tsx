@@ -6,6 +6,7 @@ import DailyJournalSection from './DailyJournalSection';
 import SalesModuleSection from './SalesModuleSection';
 import FinancialModulesSection from './FinancialModulesSection';
 import SettingsSection from './SettingsSection';
+import SystemCommandsSection from './SystemCommandsSection';
 import ModalsSection from './ModalsSection';
 import { mountImageCompressor } from '@/lib/imageCompressor';
 import { mountModulesController } from '@/controllers/modulesController';
@@ -80,6 +81,7 @@ export default function ErpDashboard() {
         <SalesModuleSection />
         <FinancialModulesSection />
         <SettingsSection />
+        <SystemCommandsSection />
       </main>
       <ModalsSection />
     </div>
