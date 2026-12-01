@@ -272,7 +272,7 @@ body {
 /* KPI Summary Cards - Strictly 1 Line - Equal Columns (لا ينزل على السطر الثاني أبداً) */
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(10, minmax(0, 1fr));
+  grid-template-columns: repeat(12, minmax(0, 1fr));
   gap: 0.35rem;
   margin-bottom: 0.55rem;
   width: 100%;
@@ -303,6 +303,10 @@ body {
 .kpi-card.perfumes { border-right-color: #d946ef; }
 .kpi-card.perfumes-total { border-right-color: #a21caf; background: #fdf4ff; }
 .kpi-card.perfumes-total .kpi-value { color: #701a75; }
+.kpi-card.extra-rev { border-right-color: #0d9488; }
+.kpi-card.extra-rev .kpi-value { color: #0f766e; }
+.kpi-card.extra-rev-total { border-right-color: #047857; background: #ecfdf5; }
+.kpi-card.extra-rev-total .kpi-value { color: #065f46; }
 .kpi-card.balance { border-right-color: #10b981; }
 .kpi-card.total-safe { border-right-color: #059669; background: #f0fdf4; }
 .kpi-card.total-safe .kpi-value { color: #047857; }
@@ -341,7 +345,7 @@ body {
 
 @media (max-width: 1100px) {
   .kpi-grid {
-    grid-template-columns: repeat(10, minmax(100px, 1fr));
+    grid-template-columns: repeat(12, minmax(100px, 1fr));
     overflow-x: auto;
     padding-bottom: 4px;
     scrollbar-width: thin;

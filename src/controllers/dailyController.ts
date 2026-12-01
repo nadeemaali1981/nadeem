@@ -65,6 +65,7 @@ let state = {
     ittihad: 0,
     ittihad_qr: 0,
     cliq: 0,
+    other: 0,
     items_count: 0
   },
   deposits: {
@@ -85,6 +86,8 @@ let state = {
   cashOpeningBalance: 0,
   perfumeOpeningBalance: 0,
   priorPerfumeSales: 0,
+  extraRevOpeningBalance: 0,
+  priorExtraRevenues: 0,
   items: {
     internal_expenses: [],
     employee_advances: [],
@@ -414,6 +417,8 @@ async function loadSheet(dateStr) {
       state.cashOpeningBalance = Number(data.cash_opening_balance || 0);
     state.perfumeOpeningBalance = Number(data.perfume_opening_balance || 0);
     state.priorPerfumeSales = Number(data.prior_perfume_sales || 0);
+    state.extraRevOpeningBalance = Number(data.extra_revenue_opening_balance || 0);
+    state.priorExtraRevenues = Number(data.prior_extra_revenues || 0);
     state.cum_stats = data.cum_stats || { cum_sales: 0, cum_items: 0, year_sales: 0, year_items: 0 };
     state.perfume = {
       desc: data.perfume_desc || '',
@@ -467,6 +472,7 @@ async function loadSheet(dateStr) {
       (Number(data.sales_ittihad || 0) > 0) ||
       (Number(data.sales_ittihad_qr || 0) > 0) ||
       (Number(data.sales_cliq || 0) > 0) ||
+      (Number(data.sales_other || 0) > 0) ||
       (Number(data.sales_items_count || 0) > 0) ||
       (Number(data.deposit_personal || 0) > 0) ||
       (Number(data.deposit_business || 0) > 0) ||
@@ -2007,6 +2013,11 @@ function recalculateAll() {
   const totalPerfumes = (state.priorPerfumeSales || 0) + (state.perfumeOpeningBalance || 0) + (sumPerfumeCredit - sumPerfumeDebit);
   setText('kpiTotalPerfumeSales', formatMoney(totalPerfumes));
 
+  // إيرادات أخرى KPI (اليوم الحالي + التراكمي مع الرصيد الافتتاحي في الإعدادات)
+  setText('kpiExtraRevenues', formatMoney(sumExtraRevenues));
+  const totalExtraRevenues = (state.priorExtraRevenues || 0) + (state.extraRevOpeningBalance || 0) + sumExtraRevenues;
+  setText('kpiTotalExtraRevenues', formatMoney(totalExtraRevenues));
+
   // 1. معادلة الصندوق الحالي لليوم:
   // يخصم من المصاريف الداخلية وسحوبات الموظفين ما كانت جهة الدفع فيه "صندوق" أو غير محددة
   const sumCashInternalExpenses = (state.items.internal_expenses || []).reduce((acc, r) => {
@@ -2043,7 +2054,7 @@ function recalculateAll() {
 
   const salesCash = state.sales.cash || 0;
   const salesDelivery = state.sales.delivery || 0;
-  const netCashRemaining = (salesCash + salesDelivery + sumExtraRevenues) - (sumCashInternalExpenses + sumCashEmployeeAdvances + sumCashSupplierPayments + sumCashFromPurchases + sumPerfumeCredit);
+  const netCashRemaining = (salesCash + salesDelivery) - (sumCashInternalExpenses + sumCashEmployeeAdvances + sumCashSupplierPayments + sumCashFromPurchases + sumPerfumeCredit + sumExtraRevenues);
 
   setText('kpiNetCash', formatMoney(netCashRemaining));
   const kpiNetCard = document.getElementById('kpiNetCashCard');
@@ -2261,6 +2272,18 @@ async function saveSheet(isManual = true) {
     if (savedData && savedData.prior_perfume_sales !== undefined) {
       state.priorPerfumeSales = Number(savedData.prior_perfume_sales || 0);
     }
+    if (savedData && savedData.cash_opening_balance !== undefined) {
+      state.cashOpeningBalance = Number(savedData.cash_opening_balance || 0);
+    }
+    if (savedData && savedData.perfume_opening_balance !== undefined) {
+      state.perfumeOpeningBalance = Number(savedData.perfume_opening_balance || 0);
+    }
+    if (savedData && savedData.prior_extra_revenues !== undefined) {
+      state.priorExtraRevenues = Number(savedData.prior_extra_revenues || 0);
+    }
+    if (savedData && savedData.extra_revenue_opening_balance !== undefined) {
+      state.extraRevOpeningBalance = Number(savedData.extra_revenue_opening_balance || 0);
+    }
     if (savedData && savedData.cum_stats !== undefined) {
       state.cum_stats = savedData.cum_stats;
     }
@@ -2313,6 +2336,9 @@ async function saveSheet(isManual = true) {
     }
     if (typeof (window as any).loadBanksTab === 'function') {
       (window as any).loadBanksTab();
+    }
+    if (typeof (window as any).loadExtraRevMovements === 'function') {
+      (window as any).loadExtraRevMovements();
     }
 
     showToast('تم حفظ اليومية بنجاح!');
@@ -2547,6 +2573,10 @@ function showToast(msg) {
     };
     (window as any).updateCashOpeningBalanceInDaily = function(newBalance) {
       state.cashOpeningBalance = Number(newBalance || 0);
+      recalculateAll();
+    };
+    (window as any).updateExtraRevOpeningBalanceInDaily = function(newBalance) {
+      state.extraRevOpeningBalance = Number(newBalance || 0);
       recalculateAll();
     };
   (window as any).reSeedHistoricalData = reSeedHistoricalData;

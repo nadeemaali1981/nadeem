@@ -375,6 +375,17 @@ async function initSchema() {
       );
       CREATE INDEX IF NOT EXISTS idx_cash_movements_date ON cash_opening_movements(movement_date);
 
+      CREATE TABLE IF NOT EXISTS extra_revenue_opening_movements (
+        id SERIAL PRIMARY KEY,
+        movement_date TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        credit NUMERIC DEFAULT 0,
+        debit NUMERIC DEFAULT 0,
+        balance_after NUMERIC DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_extra_rev_movements_date ON extra_revenue_opening_movements(movement_date);
+
       CREATE TABLE IF NOT EXISTS media_assets (
         id SERIAL PRIMARY KEY,
         entity_type TEXT NOT NULL DEFAULT 'product',
@@ -1289,13 +1300,30 @@ async function getPriorPerfumeSales(sheetDate) {
   return Math.round(Number(row?.total || 0) * 100) / 100;
 }
 
+async function getPriorExtraRevenues(sheetDate) {
+  await initSchema();
+  const row = await get(`
+    SELECT COALESCE(SUM(COALESCE(i.amount1, 0)), 0) as total
+    FROM daily_sheet_items i
+    JOIN daily_sheets s ON s.id = i.sheet_id
+    WHERE i.category IN ('extra_revenue', 'extra_revenues')
+      AND s.sheet_date < ?
+  `, [sheetDate]);
+
+  return Math.round(Number(row?.total || 0) * 100) / 100;
+}
+
 async function getPriorUndepositedCash(sheetDate) {
   await initSchema();
   const row = await get(`
     SELECT 
       COALESCE(SUM(
-        (COALESCE(s.sales_cash, 0) + COALESCE(s.sales_delivery, 0) + COALESCE(item_agg.extra_rev, 0))
-        - (COALESCE(item_agg.total_expenses, 0) + CASE WHEN item_agg.perfume_credit > 0 THEN item_agg.perfume_credit ELSE COALESCE(s.perfume_credit, 0) END)
+        (COALESCE(s.sales_cash, 0) + COALESCE(s.sales_delivery, 0))
+        - (
+            COALESCE(item_agg.total_expenses, 0)
+            + CASE WHEN item_agg.perfume_credit > 0 THEN item_agg.perfume_credit ELSE COALESCE(s.perfume_credit, 0) END
+            + COALESCE(item_agg.extra_rev, 0)
+          )
         - (COALESCE(s.deposit_personal, 0) + COALESCE(s.deposit_business, 0) + COALESCE(s.deposit_owner_hand, 0))
       ), 0) as total_undeposited
     FROM daily_sheets s
@@ -1303,9 +1331,8 @@ async function getPriorUndepositedCash(sheetDate) {
       SELECT 
         sheet_id,
         COALESCE(SUM(CASE
-          WHEN category IN ('internal_expense', 'internal_expenses', 'employee_advance', 'employee_advances', 'supplier_payment', 'supplier_payments') THEN
-            CASE WHEN COALESCE(col4, '') LIKE '%صندوق%' THEN amount1 ELSE 0 END
-          WHEN category IN ('cash_purchase', 'cash_purchases') THEN amount1
+          WHEN category IN ('internal_expense', 'internal_expenses', 'employee_advance', 'employee_advances', 'supplier_payment', 'supplier_payments', 'cash_purchase', 'cash_purchases') THEN
+            CASE WHEN COALESCE(TRIM(col4), '') = '' OR COALESCE(col4, '') LIKE '%صندوق%' OR COALESCE(col4, '') LIKE '%نقد%' THEN amount1 ELSE 0 END
           ELSE 0
         END), 0) as total_expenses,
         COALESCE(SUM(CASE WHEN category IN ('extra_revenue', 'extra_revenues') THEN amount1 ELSE 0 END), 0) as extra_rev,
@@ -1340,13 +1367,15 @@ async function getCumulativeStats(sheetDate) {
 
 async function getDailySheet(sheetDate) {
   await initSchema();
-  const [sheet, priorUndeposited, priorPerfume, cumStats, cashSummary, perfumeSummary] = await Promise.all([
+  const [sheet, priorUndeposited, priorPerfume, priorExtraRev, cumStats, cashSummary, perfumeSummary, extraRevSummary] = await Promise.all([
     get('SELECT * FROM daily_sheets WHERE sheet_date = ?', [sheetDate]),
     getPriorUndepositedCash(sheetDate),
     getPriorPerfumeSales(sheetDate),
+    getPriorExtraRevenues(sheetDate),
     getCumulativeStats(sheetDate),
     getCashOpeningSummary(),
-    getPerfumeOpeningSummary()
+    getPerfumeOpeningSummary(),
+    getExtraRevenueOpeningSummary()
   ]);
 
   if (!sheet) {
@@ -1361,6 +1390,8 @@ async function getDailySheet(sheetDate) {
       cash_opening_balance: Number(cashSummary?.net_balance || 0),
       perfume_opening_balance: Number(perfumeSummary?.net_balance || 0),
       prior_perfume_sales: priorPerfume,
+      extra_revenue_opening_balance: Number(extraRevSummary?.net_balance || 0),
+      prior_extra_revenues: priorExtraRev,
       cum_stats: cumStats,
       sales_cash: 0,
       sales_delivery: 0,
@@ -1368,6 +1399,7 @@ async function getDailySheet(sheetDate) {
       sales_ittihad: 0,
       sales_ittihad_qr: 0,
       sales_cliq: 0,
+      sales_other: 0,
       sales_items_count: 0,
       deposit_personal: 0,
       deposit_business: 0,
@@ -1436,6 +1468,8 @@ async function getDailySheet(sheetDate) {
     cash_opening_balance: Number(cashSummary?.net_balance || 0),
     perfume_opening_balance: Number(perfumeSummary?.net_balance || 0),
     prior_perfume_sales: priorPerfume,
+    extra_revenue_opening_balance: Number(extraRevSummary?.net_balance || 0),
+    prior_extra_revenues: priorExtraRev,
     cum_stats: cumStats,
     items: categorizedItems
   };
@@ -3062,6 +3096,140 @@ async function deletePerfumeOpeningMovement(id) {
 }
 
 // ----------------------------------------------------
+// Extra Revenue Opening Movements (رصيد وحركات إيرادات أخرى)
+// ----------------------------------------------------
+async function getExtraRevenueOpeningSummary() {
+  await initSchema();
+  const row = await get(`
+    SELECT
+      COALESCE(SUM(credit), 0) as total_credit,
+      COALESCE(SUM(debit), 0) as total_debit,
+      COALESCE(SUM(credit - debit), 0) as net_balance,
+      COUNT(*) as count
+    FROM extra_revenue_opening_movements
+  `);
+  return {
+    total_credit: Math.round(Number(row?.total_credit || 0) * 100) / 100,
+    total_debit: Math.round(Number(row?.total_debit || 0) * 100) / 100,
+    net_balance: Math.round(Number(row?.net_balance || 0) * 100) / 100,
+    count: parseInt(row?.count || 0, 10)
+  };
+}
+
+async function getExtraRevenueOpeningMovements(includeDaily = true) {
+  await initSchema();
+  const directMovements = await all('SELECT * FROM extra_revenue_opening_movements ORDER BY movement_date ASC, id ASC');
+
+  const allMovements = directMovements.map(r => ({
+    id: r.id,
+    source: 'settings',
+    movement_date: r.movement_date,
+    day_name: getArabicDayName(r.movement_date),
+    description: r.description || '',
+    credit: Number(r.credit || 0),
+    debit: Number(r.debit || 0),
+    balance_after: 0,
+    created_at: r.created_at
+  }));
+
+  if (includeDaily) {
+    try {
+      const dailyItems = await all(`
+        SELECT
+          i.id as item_id,
+          s.sheet_date,
+          s.day_name,
+          COALESCE(i.col1, '') as desc,
+          COALESCE(i.amount1, 0) as amount,
+          i.created_at
+        FROM daily_sheet_items i
+        JOIN daily_sheets s ON s.id = i.sheet_id
+        WHERE i.category IN ('extra_revenue', 'extra_revenues')
+          AND COALESCE(i.amount1, 0) > 0
+        ORDER BY s.sheet_date ASC, i.id ASC
+      `);
+
+      dailyItems.forEach(item => {
+        allMovements.push({
+          id: 'daily_' + item.item_id,
+          source: 'daily_sheet',
+          movement_date: item.sheet_date,
+          day_name: item.day_name || getArabicDayName(item.sheet_date),
+          description: (item.desc ? item.desc : 'إيرادات أخرى') + ' (يومية ' + item.sheet_date + ')',
+          credit: Number(item.amount || 0),
+          debit: 0,
+          balance_after: 0,
+          created_at: item.created_at
+        });
+      });
+    } catch (e) {
+      console.warn('Warning loading daily extra revenue items:', e.message);
+    }
+  }
+
+  allMovements.sort((a, b) => {
+    const cmp = String(a.movement_date || '').localeCompare(String(b.movement_date || ''));
+    if (cmp !== 0) return cmp;
+    if (a.source !== b.source) return a.source === 'settings' ? -1 : 1;
+    return String(a.id).localeCompare(String(b.id));
+  });
+
+  let running = 0;
+  return allMovements.map(m => {
+    running = Math.round((running + m.credit - m.debit) * 100) / 100;
+    return {
+      ...m,
+      balance_after: running
+    };
+  });
+}
+
+async function addExtraRevenueOpeningMovement(data) {
+  await initSchema();
+  const dateStr = data.date || data.movement_date || new Date().toISOString().split('T')[0];
+  let credit = Number(data.credit || 0);
+  let debit = Number(data.debit || 0);
+  const initialBal = Number(data.initial_balance || 0);
+  let desc = String(data.description || '').trim();
+
+  if (initialBal > 0 && credit === 0 && debit === 0) {
+    credit = initialBal;
+    if (!desc) desc = 'رصيد إيرادات أخرى الافتتاحي';
+  } else if (!desc) {
+    desc = credit > 0 ? 'إضافة رصيد إيرادات أخرى (دائن)' : 'صرف/خصم من رصيد إيرادات أخرى (مدين)';
+  }
+
+  const prevSummary = await getExtraRevenueOpeningSummary();
+  const newBalance = Math.round((prevSummary.net_balance + credit - debit) * 100) / 100;
+
+  const res = await run(
+    'INSERT INTO extra_revenue_opening_movements (movement_date, description, credit, debit, balance_after) VALUES (?, ?, ?, ?, ?)',
+    [dateStr, desc, credit, debit, newBalance]
+  );
+
+  const summary = await getExtraRevenueOpeningSummary();
+  return {
+    success: true,
+    movement: {
+      id: res.lastInsertRowid,
+      movement_date: dateStr,
+      description: desc,
+      credit,
+      debit,
+      balance_after: newBalance
+    },
+    summary
+  };
+}
+
+async function deleteExtraRevenueOpeningMovement(id) {
+  await initSchema();
+  await run('DELETE FROM extra_revenue_opening_movements WHERE id = ?', [id]);
+  const summary = await getExtraRevenueOpeningSummary();
+  return { success: true, summary };
+}
+
+// ----------------------------------------------------
 // Banks Module (إدارة البنوك والحسابات البنكية وحركات دائن/مدين)
 // ----------------------------------------------------
 const BANK_LINKED_FIELDS = {
@@ -3515,6 +3683,11 @@ const db = {
   getPerfumeOpeningMovements,
   addPerfumeOpeningMovement,
   deletePerfumeOpeningMovement,
+  getExtraRevenueOpeningSummary,
+  getExtraRevenueOpeningMovements,
+  addExtraRevenueOpeningMovement,
+  deleteExtraRevenueOpeningMovement,
+  getPriorExtraRevenues,
   getBankAccounts,
   createBankAccount,
   updateBankAccount,

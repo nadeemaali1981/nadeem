@@ -97,6 +97,31 @@ app.delete('/api/settings/perfume-movements/:id', async (c) => {
   return c.json(res);
 });
 
+// Extra Revenue Opening Movements (رصيد وحركات إيرادات أخرى)
+app.get('/api/settings/extra-revenue-movements', async (c) => {
+  const [movements, summary] = await Promise.all([
+    db.getExtraRevenueOpeningMovements(true),
+    db.getExtraRevenueOpeningSummary()
+  ]);
+  return c.json({ success: true, movements, summary });
+});
+
+app.post('/api/settings/extra-revenue-movements', async (c) => {
+  try {
+    const body = await c.req.json();
+    const res = await db.addExtraRevenueOpeningMovement(body);
+    return c.json(res);
+  } catch (err) {
+    return c.json({ success: false, error: err.message }, 400);
+  }
+});
+
+app.delete('/api/settings/extra-revenue-movements/:id', async (c) => {
+  const id = parseInt(c.req.param('id'), 10);
+  const res = await db.deleteExtraRevenueOpeningMovement(id);
+  return c.json(res);
+});
+
 
 app.get('/api/backup', async (c) => {
   const [sales, expenses, suppliers, employees, checks, partners, investments, imports, accounts] = await Promise.all([
