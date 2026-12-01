@@ -211,11 +211,38 @@ app.patch('/api/modules/employees/:id', async (c) => c.json(await db.updateEmplo
 app.delete('/api/modules/employees/:id', async (c) => c.json(await db.deleteEmployee(parseInt(c.req.param('id'), 10))));
 app.get('/api/modules/receivables', async (c) => c.json(await db.getReceivablesSummary()));
 app.get('/api/modules/checks', async (c) => c.json(await db.getChecksList()));
-app.post('/api/modules/checks', async (c) => c.json(await db.createCheck(await c.req.json()), 201));
+app.post('/api/modules/checks', async (c) => {
+  try {
+    return c.json(await db.createCheck(await c.req.json()), 201);
+  } catch (err) {
+    return c.json({ error: err.message || 'تعذر حفظ الشيك' }, 400);
+  }
+});
+app.put('/api/modules/checks/:id', async (c) => {
+  try {
+    return c.json(await db.updateCheck(parseInt(c.req.param('id'), 10), await c.req.json()));
+  } catch (err) {
+    return c.json({ error: err.message || 'تعذر تعديل الشيك' }, 400);
+  }
+});
 app.patch('/api/modules/checks/:id/status', async (c) => {
   const id = parseInt(c.req.param('id'), 10);
   const body = await c.req.json();
   return c.json(await db.updateCheckStatus(id, body.status));
+});
+app.post('/api/modules/checks/:id/payments', async (c) => {
+  try {
+    return c.json(await db.addCheckPayment(parseInt(c.req.param('id'), 10), await c.req.json()), 201);
+  } catch (err) {
+    return c.json({ error: err.message || 'تعذر إضافة الدفعة للشيك' }, 400);
+  }
+});
+app.delete('/api/modules/checks/payments/:paymentId', async (c) => {
+  try {
+    return c.json(await db.deleteCheckPayment(parseInt(c.req.param('paymentId'), 10)));
+  } catch (err) {
+    return c.json({ error: err.message || 'تعذر حذف الدفعة' }, 400);
+  }
 });
 app.delete('/api/modules/checks/:id', async (c) => c.json(await db.deleteCheck(parseInt(c.req.param('id'), 10))));
 app.get('/api/modules/partners', async (c) => c.json(await db.getPartnersList()));

@@ -285,15 +285,28 @@ async function initSchema() {
       CREATE TABLE IF NOT EXISTS checks (
         id SERIAL PRIMARY KEY,
         check_number TEXT UNIQUE NOT NULL,
-        type TEXT NOT NULL DEFAULT 'incoming',
+        section TEXT NOT NULL DEFAULT 'suppliers',
+        type TEXT NOT NULL DEFAULT 'outgoing',
         party_name TEXT NOT NULL,
         bank_name TEXT NOT NULL,
         due_date TEXT NOT NULL,
+        day_name TEXT DEFAULT '',
         amount REAL NOT NULL,
+        paid_amount NUMERIC DEFAULT 0,
         status TEXT DEFAULT 'pending',
         notes TEXT,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
+
+      CREATE TABLE IF NOT EXISTS check_payments (
+        id SERIAL PRIMARY KEY,
+        check_id INTEGER NOT NULL REFERENCES checks(id) ON DELETE CASCADE,
+        payment_date TEXT NOT NULL,
+        amount NUMERIC NOT NULL DEFAULT 0,
+        notes TEXT DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_check_payments_check_id ON check_payments(check_id);
 
       CREATE TABLE IF NOT EXISTS partners (
         id SERIAL PRIMARY KEY,
@@ -458,6 +471,11 @@ async function initSchema() {
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS overtime_purpose_hours TEXT DEFAULT '';
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS social_security_salary NUMERIC DEFAULT 0;
         UPDATE employees SET current_year_start_date = hire_date WHERE (current_year_start_date IS NULL OR current_year_start_date = '') AND hire_date IS NOT NULL AND hire_date != '';
+        ALTER TABLE checks ADD COLUMN IF NOT EXISTS section TEXT DEFAULT 'suppliers';
+        ALTER TABLE checks ADD COLUMN IF NOT EXISTS paid_amount NUMERIC DEFAULT 0;
+        ALTER TABLE checks ADD COLUMN IF NOT EXISTS day_name TEXT DEFAULT '';
+        UPDATE checks SET section = 'suppliers' WHERE section IS NULL OR section = '';
+        UPDATE checks SET paid_amount = 0 WHERE paid_amount IS NULL;
       `);
     } catch (migErr) {
       console.warn('PostgreSQL column migration note:', migErr.message);
@@ -2462,39 +2480,220 @@ async function getReceivablesSummary() {
   }));
 }
 
+const CHECK_ARABIC_DAYS = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+
+function getCheckArabicDayName(dateStr) {
+  if (!dateStr) return '';
+  const parts = String(dateStr).split('-');
+  if (parts.length === 3) {
+    const dt = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10), 12, 0, 0);
+    if (!isNaN(dt.getTime())) return CHECK_ARABIC_DAYS[dt.getDay()];
+  }
+  return '';
+}
+
+function normalizeCheckSection(section) {
+  const val = String(section || '').trim();
+  if (val === 'obligations' || val === 'شيكات الالتزامات') return 'obligations';
+  if (val === 'other' || val === 'شيكات أخرى') return 'other';
+  return 'suppliers';
+}
+
+function normalizeCheckStatus(status) {
+  const val = String(status || '').trim();
+  if (val === 'collected' || val === 'cashed' || val === 'صرف') return 'collected';
+  if (val === 'bounced' || val === 'returned' || val === 'مرتجع') return 'bounced';
+  return 'pending';
+}
+
+function formatCheckRow(row, paymentsMap = {}) {
+  const amount = Math.round((Number(row.amount || 0)) * 100) / 100;
+  const paidAmount = Math.round((Number(row.paid_amount || 0)) * 100) / 100;
+  const remainingAmount = Math.round((amount - paidAmount) * 100) / 100;
+  const dueDate = String(row.due_date || '');
+  return {
+    ...row,
+    section: normalizeCheckSection(row.section),
+    status: normalizeCheckStatus(row.status),
+    due_date: dueDate,
+    day_name: getCheckArabicDayName(dueDate) || row.day_name || '',
+    amount,
+    paid_amount: paidAmount,
+    remaining_amount: remainingAmount,
+    notes: row.notes || '',
+    payments: paymentsMap[row.id] || []
+  };
+}
+
 async function getChecksList() {
   await initSchema();
-  return await all('SELECT * FROM checks ORDER BY due_date ASC, id ASC');
+  const [rows, payments] = await Promise.all([
+    all('SELECT * FROM checks ORDER BY due_date ASC, id ASC'),
+    all('SELECT * FROM check_payments ORDER BY payment_date ASC, id ASC')
+  ]);
+
+  const paymentsMap = {};
+  for (const p of payments) {
+    const cid = p.check_id;
+    if (!paymentsMap[cid]) paymentsMap[cid] = [];
+    paymentsMap[cid].push({
+      ...p,
+      amount: Math.round((Number(p.amount || 0)) * 100) / 100
+    });
+  }
+
+  return rows.map(r => formatCheckRow(r, paymentsMap));
 }
 
 async function createCheck(data) {
   await initSchema();
-  const chkNum = data.check_number || await generateNextNumber('CHK', 'checks', 'check_number');
-  const res = await run(
-    'INSERT INTO checks (check_number, type, party_name, bank_name, due_date, amount, status, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-    [
-      chkNum,
-      data.type || 'incoming',
-      data.party_name,
-      data.bank_name || '',
-      data.due_date,
-      Number(data.amount || 0),
-      data.status || 'pending',
-      data.notes || ''
-    ]
+  const chkNum = String(data.check_number || '').trim() || await generateNextNumber('CHK', 'checks', 'check_number');
+  const section = normalizeCheckSection(data.section);
+  const status = normalizeCheckStatus(data.status);
+  const partyName = String(data.party_name || '').trim();
+  const bankName = String(data.bank_name || '').trim();
+  const dueDate = String(data.due_date || '').trim();
+  const dayName = getCheckArabicDayName(dueDate) || String(data.day_name || '').trim();
+  const amount = Math.round((Number(data.amount || 0)) * 100) / 100;
+  const paidAmount = Math.round((Number(data.paid_amount || 0)) * 100) / 100;
+  const notes = String(data.notes || '').trim();
+
+  if (!partyName) throw new Error('يرجى إدخال اسم المستفيد');
+  if (!dueDate) throw new Error('يرجى تحديد تاريخ الشيك');
+
+  try {
+    const res = await run(
+      'INSERT INTO checks (check_number, section, type, party_name, bank_name, due_date, day_name, amount, paid_amount, status, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [
+        chkNum,
+        section,
+        data.type || 'outgoing',
+        partyName,
+        bankName,
+        dueDate,
+        dayName,
+        amount,
+        paidAmount,
+        status,
+        notes
+      ]
+    );
+
+    const newId = res.lastInsertRowid;
+    if (newId && paidAmount > 0) {
+      const todayStr = new Date().toISOString().split('T')[0];
+      await run(
+        'INSERT INTO check_payments (check_id, payment_date, amount, notes) VALUES (?, ?, ?, ?)',
+        [newId, todayStr, paidAmount, 'دفعة مسجلة عند إدخال الشيك']
+      );
+    }
+
+    const saved = await get('SELECT * FROM checks WHERE id = ?', [newId]);
+    const savedPayments = await all('SELECT * FROM check_payments WHERE check_id = ? ORDER BY payment_date ASC, id ASC', [newId]);
+    return formatCheckRow(saved, { [newId]: savedPayments });
+  } catch (err) {
+    if (err && (err.code === '23505' || String(err.message || '').includes('duplicate key'))) {
+      throw new Error(`رقم الشيك (${chkNum}) مسجل مسبقاً، يرجى إدخال رقم آخر`);
+    }
+    throw err;
+  }
+}
+
+async function updateCheck(id, data) {
+  await initSchema();
+  const existing = await get('SELECT * FROM checks WHERE id = ?', [Number(id)]);
+  if (!existing) throw new Error('الشيك غير موجود');
+
+  const chkNum = String(data.check_number !== undefined ? data.check_number : existing.check_number).trim();
+  const section = normalizeCheckSection(data.section !== undefined ? data.section : existing.section);
+  const status = normalizeCheckStatus(data.status !== undefined ? data.status : existing.status);
+  const partyName = String(data.party_name !== undefined ? data.party_name : existing.party_name).trim();
+  const bankName = String(data.bank_name !== undefined ? data.bank_name : existing.bank_name).trim();
+  const dueDate = String(data.due_date !== undefined ? data.due_date : existing.due_date).trim();
+  const dayName = getCheckArabicDayName(dueDate) || String(data.day_name || existing.day_name || '').trim();
+  const amount = Math.round((Number(data.amount !== undefined ? data.amount : existing.amount)) * 100) / 100;
+  const paidAmount = Math.round((Number(data.paid_amount !== undefined ? data.paid_amount : existing.paid_amount)) * 100) / 100;
+  const notes = String(data.notes !== undefined ? data.notes : (existing.notes || '')).trim();
+
+  if (!chkNum) throw new Error('يرجى إدخال رقم الشيك');
+  if (!partyName) throw new Error('يرجى إدخال اسم المستفيد');
+  if (!dueDate) throw new Error('يرجى تحديد تاريخ الشيك');
+
+  try {
+    await run(
+      'UPDATE checks SET check_number = ?, section = ?, party_name = ?, bank_name = ?, due_date = ?, day_name = ?, amount = ?, paid_amount = ?, status = ?, notes = ? WHERE id = ?',
+      [chkNum, section, partyName, bankName, dueDate, dayName, amount, paidAmount, status, notes, Number(id)]
+    );
+    const updated = await get('SELECT * FROM checks WHERE id = ?', [Number(id)]);
+    const payments = await all('SELECT * FROM check_payments WHERE check_id = ? ORDER BY payment_date ASC, id ASC', [Number(id)]);
+    return formatCheckRow(updated, { [Number(id)]: payments });
+  } catch (err) {
+    if (err && (err.code === '23505' || String(err.message || '').includes('duplicate key'))) {
+      throw new Error(`رقم الشيك (${chkNum}) مسجل مسبقاً لشيك آخر`);
+    }
+    throw err;
+  }
+}
+
+async function addCheckPayment(checkId, data) {
+  await initSchema();
+  const cid = Number(checkId);
+  const check = await get('SELECT * FROM checks WHERE id = ?', [cid]);
+  if (!check) throw new Error('الشيك غير موجود');
+
+  const payAmount = Math.round((Number(data.amount || 0)) * 100) / 100;
+  if (!(payAmount > 0)) throw new Error('يرجى إدخال قيمة دفعة أكبر من صفر');
+
+  const paymentDate = String(data.payment_date || '').trim() || new Date().toISOString().split('T')[0];
+  const notes = String(data.notes || '').trim();
+
+  const newPaid = Math.round((Number(check.paid_amount || 0) + payAmount) * 100) / 100;
+  const remaining = Math.round((Number(check.amount || 0) - newPaid) * 100) / 100;
+  const nextStatus = (data.mark_cashed_if_paid && remaining <= 0) ? 'collected' : normalizeCheckStatus(check.status);
+
+  await run(
+    'INSERT INTO check_payments (check_id, payment_date, amount, notes) VALUES (?, ?, ?, ?)',
+    [cid, paymentDate, payAmount, notes]
   );
-  return { id: res.lastInsertRowid, check_number: chkNum, ...data };
+  await run(
+    'UPDATE checks SET paid_amount = ?, status = ? WHERE id = ?',
+    [newPaid, nextStatus, cid]
+  );
+
+  const updated = await get('SELECT * FROM checks WHERE id = ?', [cid]);
+  const payments = await all('SELECT * FROM check_payments WHERE check_id = ? ORDER BY payment_date ASC, id ASC', [cid]);
+  return formatCheckRow(updated, { [cid]: payments });
+}
+
+async function deleteCheckPayment(paymentId) {
+  await initSchema();
+  const pid = Number(paymentId);
+  const payment = await get('SELECT * FROM check_payments WHERE id = ?', [pid]);
+  if (!payment) throw new Error('الدفعة غير موجودة');
+
+  const cid = Number(payment.check_id);
+  const check = await get('SELECT * FROM checks WHERE id = ?', [cid]);
+  await run('DELETE FROM check_payments WHERE id = ?', [pid]);
+
+  if (check) {
+    const nextPaid = Math.max(0, Math.round((Number(check.paid_amount || 0) - Number(payment.amount || 0)) * 100) / 100);
+    await run('UPDATE checks SET paid_amount = ? WHERE id = ?', [nextPaid, cid]);
+  }
+
+  const updated = await get('SELECT * FROM checks WHERE id = ?', [cid]);
+  const payments = await all('SELECT * FROM check_payments WHERE check_id = ? ORDER BY payment_date ASC, id ASC', [cid]);
+  return updated ? formatCheckRow(updated, { [cid]: payments }) : { success: true };
 }
 
 async function updateCheckStatus(id, status) {
   await initSchema();
-  await run('UPDATE checks SET status = ? WHERE id = ?', [status, id]);
+  await run('UPDATE checks SET status = ? WHERE id = ?', [normalizeCheckStatus(status), Number(id)]);
   return { success: true };
 }
 
 async function deleteCheck(id) {
   await initSchema();
-  await run('DELETE FROM checks WHERE id = ?', [id]);
+  await run('DELETE FROM checks WHERE id = ?', [Number(id)]);
   return { success: true };
 }
 
@@ -3805,6 +4004,9 @@ const db = {
   getReceivablesSummary,
   getChecksList,
   createCheck,
+  updateCheck,
+  addCheckPayment,
+  deleteCheckPayment,
   updateCheckStatus,
   deleteCheck,
   getPartnersList,

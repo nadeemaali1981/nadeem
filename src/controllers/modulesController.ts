@@ -1534,90 +1534,7 @@ async function loadReceivablesTab() {
   }
 }
 
-// 6. Checks Module (الشيكات)
-async function loadChecksTab() {
-  try {
-    const res = await fetch('/api/modules/checks');
-    const checks = await res.json();
-
-    let incTotal = 0;
-    let outTotal = 0;
-    let pendingTotal = 0;
-    let collectedTotal = 0;
-
-    checks.forEach(c => {
-      const amt = Number(c.amount) || 0;
-      if (c.type === 'incoming') incTotal += amt;
-      if (c.type === 'outgoing') outTotal += amt;
-      if (c.status === 'pending') pendingTotal += amt;
-      if (c.status === 'collected') collectedTotal += amt;
-    });
-
-    document.getElementById('chkKpiIncoming').textContent = formatCurrency(incTotal);
-    document.getElementById('chkKpiOutgoing').textContent = formatCurrency(outTotal);
-    document.getElementById('chkKpiPending').textContent = formatCurrency(pendingTotal);
-    document.getElementById('chkKpiCollected').textContent = formatCurrency(collectedTotal);
-
-    const tbody = document.getElementById('checksTableBody');
-    if (!tbody) return;
-    if (checks.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="7" style="text-align:center; padding:1.5rem;">لا توجد شيكات مسجلة. انقر فوق (+ إضافة شيك جديد)</td></tr>';
-      return;
-    }
-
-    const statusBadges = {
-      pending: '<span class="badge-status badge-pending">تحت التحصيل</span>',
-      collected: '<span class="badge-status badge-collected">تم التحصيل</span>',
-      bounced: '<span class="badge-status badge-bounced">مرتجع</span>',
-      cancelled: '<span class="badge-status badge-bounced">ملغى</span>'
-    };
-
-    tbody.innerHTML = '';
-    checks.forEach(c => {
-      const tr = document.createElement('tr');
-      tr.innerHTML = `
-        <td style="font-weight:700; color:#1e40af;">${c.check_number}</td>
-        <td><span class="badge-status ${c.type === 'incoming' ? 'badge-completed' : 'badge-customs'}">${c.type === 'incoming' ? 'وارد (قبض)' : 'صادر (صرف)'}</span></td>
-        <td style="font-weight:600;">${c.party_name}</td>
-        <td>${c.bank_name || '-'}</td>
-        <td style="text-align:center;">${c.due_date}</td>
-        <td style="text-align:center; font-weight:700;">${formatCurrency(c.amount)}</td>
-        <td style="text-align:center;">
-          <select class="form-input" style="height:26px; padding:0 4px; font-size:0.75rem;" onchange="updateCheckStatus(${c.id}, this.value)">
-            <option value="pending" ${c.status === 'pending' ? 'selected' : ''}>تحت التحصيل</option>
-            <option value="collected" ${c.status === 'collected' ? 'selected' : ''}>تم التحصيل</option>
-            <option value="bounced" ${c.status === 'bounced' ? 'selected' : ''}>مرتجع</option>
-            <option value="cancelled" ${c.status === 'cancelled' ? 'selected' : ''}>ملغى</option>
-          </select>
-        </td>
-        <td style="text-align:center;">
-          <button class="btn-del-row" title="حذف الشيك" onclick="deleteModuleItem('/api/modules/checks/${c.id}', loadChecksTab)">
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18m-2 0v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6m3 0V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
-          </button>
-        </td>
-      `;
-      tbody.appendChild(tr);
-    });
-  } catch (err) {
-    console.error('Error loading checks:', err);
-  }
-}
-
-async function updateCheckStatus(id, newStatus) {
-  try {
-    const res = await fetch(`/api/modules/checks/${id}/status`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status: newStatus })
-    });
-    if (res.ok) {
-      showToast('تم تحديث حالة الشيك بنجاح');
-      loadChecksTab();
-    }
-  } catch (err) {
-    console.error(err);
-  }
-}
+// 6. Checks Module (الشيكات - Managed by React ChecksSection component)
 
 // 7. Partners Module (الشركاء)
 async function loadPartnersTab() {
@@ -1924,7 +1841,7 @@ window.switchTab = function(targetTab) {
   if (targetTab === 'suppliers') loadSuppliersTab();
   if (targetTab === 'employees') loadEmployeesTab();
   if (targetTab === 'receivables') loadReceivablesTab();
-  if (targetTab === 'checks') loadChecksTab();
+  if (targetTab === 'checks' && typeof (window as any).loadChecksTab === 'function') (window as any).loadChecksTab();
   if (targetTab === 'banks' && typeof (window as any).loadBanksTab === 'function') (window as any).loadBanksTab();
   if (targetTab === 'partners') loadPartnersTab();
   if (targetTab === 'investments') loadInvestmentsTab();
@@ -2887,11 +2804,6 @@ window.submitAddEmployee = async function(e) {
   }
 };
 
-window.submitAddCheck = function(e) {
-  e.preventDefault();
-  submitForm('/api/modules/checks', 'formAddCheck', 'modalAddCheck', loadChecksTab);
-};
-
 window.submitAddPartner = function(e) {
   e.preventDefault();
   submitForm('/api/modules/partners', 'formAddPartner', 'modalAddPartner', loadPartnersTab);
@@ -3096,8 +3008,6 @@ async function deleteCashMovement(id) {
   (window as any).loadSuppliersTab = loadSuppliersTab;
   (window as any).loadEmployeesTab = loadEmployeesTab;
   (window as any).loadReceivablesTab = loadReceivablesTab;
-  (window as any).loadChecksTab = loadChecksTab;
-  (window as any).updateCheckStatus = updateCheckStatus;
   (window as any).loadPartnersTab = loadPartnersTab;
   (window as any).loadInvestmentsTab = loadInvestmentsTab;
   (window as any).loadImportsTab = loadImportsTab;
