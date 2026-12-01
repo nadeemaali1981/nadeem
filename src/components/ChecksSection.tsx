@@ -156,6 +156,23 @@ function ChecksContent() {
   const [statusFilter, setStatusFilter] = useState<'all' | CheckStatusKey>('all');
   const [bankFilter, setBankFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [sectionDateFilters, setSectionDateFilters] = useState<
+    Record<CheckSectionKey, { from: string; to: string }>
+  >({
+    suppliers: { from: '', to: '' },
+    obligations: { from: '', to: '' },
+    other: { from: '', to: '' },
+  });
+
+  const updateSectionDate = (secKey: CheckSectionKey, field: 'from' | 'to', value: string) => {
+    setSectionDateFilters((prev) => ({
+      ...prev,
+      [secKey]: {
+        ...prev[secKey],
+        [field]: value,
+      },
+    }));
+  };
 
   // Add / Edit Check Modal State
   const [checkModalOpen, setCheckModalOpen] = useState<boolean>(false);
@@ -288,17 +305,31 @@ function ChecksContent() {
     });
   }, [checks, statusFilter, bankFilter, searchQuery]);
 
+  const filterBySectionDate = useCallback(
+    (list: CheckRecord[], secKey: CheckSectionKey) => {
+      const { from, to } = sectionDateFilters[secKey];
+      return list.filter((c) => {
+        if (c.section !== secKey) return false;
+        const d = c.due_date || '';
+        if (from && (!d || d < from)) return false;
+        if (to && (!d || d > to)) return false;
+        return true;
+      });
+    },
+    [sectionDateFilters]
+  );
+
   const supplierChecks = useMemo(
-    () => filteredChecks.filter((c) => c.section === 'suppliers'),
-    [filteredChecks]
+    () => filterBySectionDate(filteredChecks, 'suppliers'),
+    [filteredChecks, filterBySectionDate]
   );
   const obligationChecks = useMemo(
-    () => filteredChecks.filter((c) => c.section === 'obligations'),
-    [filteredChecks]
+    () => filterBySectionDate(filteredChecks, 'obligations'),
+    [filteredChecks, filterBySectionDate]
   );
   const otherChecks = useMemo(
-    () => filteredChecks.filter((c) => c.section === 'other'),
-    [filteredChecks]
+    () => filterBySectionDate(filteredChecks, 'other'),
+    [filteredChecks, filterBySectionDate]
   );
 
   // Totals for KPI cards
@@ -310,7 +341,7 @@ function ChecksContent() {
     let obligationsTotal = 0;
     let otherTotal = 0;
 
-    filteredChecks.forEach((c) => {
+    [...supplierChecks, ...obligationChecks, ...otherChecks].forEach((c) => {
       const amt = round2(c.amount);
       const paid = round2(c.paid_amount);
       const rem = round2(amt - paid);
@@ -330,7 +361,7 @@ function ChecksContent() {
       obligationsTotal: round2(obligationsTotal),
       otherTotal: round2(otherTotal),
     };
-  }, [filteredChecks]);
+  }, [supplierChecks, obligationChecks, otherChecks]);
 
   // Counts across all checks (for tab badges)
   const sectionCounts = useMemo(() => {
@@ -656,6 +687,8 @@ function ChecksContent() {
 
   const renderSectionTable = (secKey: CheckSectionKey, rows: CheckRecord[]) => {
     const meta = SECTION_META[secKey];
+    const dateRange = sectionDateFilters[secKey];
+    const hasDateFilter = Boolean(dateRange.from || dateRange.to);
     let sumAmount = 0;
     let sumPaid = 0;
     let sumRemaining = 0;
@@ -735,6 +768,84 @@ function ChecksContent() {
               + إضافة شيك هنا
             </button>
           </div>
+        </div>
+
+        {/* Per-Section Date Range Filter (من تاريخ / إلى تاريخ) */}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '0.5rem',
+            padding: '0.5rem 0.9rem',
+            background: '#f8fafc',
+            borderBottom: '1px solid #e2e8f0',
+          }}
+        >
+          <div
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '0.5rem',
+              flexWrap: 'wrap',
+              fontSize: '0.82rem',
+              fontWeight: 700,
+            }}
+          >
+            <label style={{ color: '#475569', fontWeight: 700 }}>من تاريخ:</label>
+            <input
+              type="date"
+              className="form-input"
+              style={{
+                height: '32px',
+                padding: '2px 10px',
+                fontSize: '0.84rem',
+                width: 'auto',
+                borderRadius: '8px',
+                background: '#ffffff',
+                border: '1px solid #cbd5e1',
+              }}
+              value={dateRange.from}
+              onChange={(e) => updateSectionDate(secKey, 'from', e.target.value)}
+            />
+            <label style={{ color: '#475569', fontWeight: 700, marginRight: '0.35rem' }}>إلى تاريخ:</label>
+            <input
+              type="date"
+              className="form-input"
+              style={{
+                height: '32px',
+                padding: '2px 10px',
+                fontSize: '0.84rem',
+                width: 'auto',
+                borderRadius: '8px',
+                background: '#ffffff',
+                border: '1px solid #cbd5e1',
+              }}
+              value={dateRange.to}
+              onChange={(e) => updateSectionDate(secKey, 'to', e.target.value)}
+            />
+            {hasDateFilter && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                style={{ height: '30px', padding: '0 10px', fontSize: '0.76rem' }}
+                onClick={() =>
+                  setSectionDateFilters((prev) => ({
+                    ...prev,
+                    [secKey]: { from: '', to: '' },
+                  }))
+                }
+              >
+                ✕ مسح التاريخ
+              </button>
+            )}
+          </div>
+          {hasDateFilter && (
+            <span style={{ fontSize: '0.76rem', fontWeight: 700, color: meta.accent }}>
+              عرض الشيكات المفلترة بالتاريخ ({rows.length} شيك)
+            </span>
+          )}
         </div>
 
         <div className="table-responsive">
@@ -974,12 +1085,20 @@ function ChecksContent() {
     setStatusFilter('all');
     setBankFilter('all');
     setSearchQuery('');
+    setSectionDateFilters({
+      suppliers: { from: '', to: '' },
+      obligations: { from: '', to: '' },
+      other: { from: '', to: '' },
+    });
   };
 
   const showSuppliersSection = sectionFilter === 'all' || sectionFilter === 'suppliers';
   const showObligationsSection = sectionFilter === 'all' || sectionFilter === 'obligations';
   const showOtherSection =
-    sectionFilter === 'other' || (sectionFilter === 'all' && otherChecks.length > 0);
+    sectionFilter === 'other' ||
+    (sectionFilter === 'all' &&
+      (sectionCounts.other > 0 ||
+        Boolean(sectionDateFilters.other.from || sectionDateFilters.other.to)));
 
   return (
     <>
