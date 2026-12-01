@@ -312,7 +312,7 @@ function setSheetLockedState(locked) {
     btnAddDeposit.style.cursor = locked ? 'not-allowed' : 'pointer';
   }
 
-  document.querySelectorAll('.btn-del-row').forEach(btn => {
+  document.querySelectorAll('.btn-del-row, .btn-pay-from').forEach(btn => {
     btn.disabled = locked;
     btn.style.opacity = locked ? '0.4' : '1';
     btn.style.cursor = locked ? 'not-allowed' : 'pointer';
@@ -1279,6 +1279,240 @@ function getConfiguredSuppliers() {
   return [];
 }
 
+let activeSuppPayTargetRowIdx = -1;
+
+window.handleSupplierPaymentNameChange = function(idx, newName) {
+  if (!state.items.supplier_payments || !state.items.supplier_payments[idx]) return;
+  const row = state.items.supplier_payments[idx];
+  const prevName = String(row.col1 || '').trim();
+  const nextName = String(newName || '').trim();
+  row.col1 = nextName;
+  if (prevName !== nextName) {
+    row.col2 = '';
+    row.col3 = '';
+    row.col5 = '';
+    renderSupplierPaymentsTable();
+  }
+  markUnsaved();
+};
+
+function renderSupplierPaymentTargetBadge(row, idx) {
+  const targetType = String(row.col2 || '').trim();
+  const targetLabel = String(row.col5 || '').trim();
+
+  let badgeText = '+ دفعة من';
+  let badgeStyle = 'background:#eff6ff; color:#1d4ed8; border:1px dashed #60a5fa;';
+  let badgeTitle = 'انقر لاختيار جهة الدفع المراد الخصم منها (شيكات، كمبيالات، أو حساب الفواتير)';
+
+  if (targetType === 'check') {
+    badgeText = `🏦 ${targetLabel || 'شيك'}`;
+    badgeStyle = 'background:#ede9fe; color:#5b21b6; border:1px solid #c4b5fd;';
+    badgeTitle = `مرتبط بـ ${targetLabel || 'شيك'} (سيُخصم من الشيك) — انقر للتغيير`;
+  } else if (targetType === 'promissory') {
+    badgeText = `📜 ${targetLabel || 'كمبيالة'}`;
+    badgeStyle = 'background:#fef3c7; color:#92400e; border:1px solid #fcd34d;';
+    badgeTitle = `مرتبط بـ ${targetLabel || 'كمبيالة'} (سيُخصم من الكمبيالة) — انقر للتغيير`;
+  } else if (targetType === 'invoices') {
+    badgeText = '🧾 الفواتير';
+    badgeStyle = 'background:#dbeafe; color:#1e40af; border:1px solid #93c5fd;';
+    badgeTitle = 'مرتبط بحساب الفواتير للمورد — انقر للتغيير';
+  }
+
+  return `<button type="button" class="btn-pay-from" title="${escapeHtml(badgeTitle)}" onclick="openSupplierPaymentTargetModal(${idx})" style="display:inline-flex; align-items:center; justify-content:center; gap:3px; padding:3px 8px; border-radius:999px; font-size:0.74rem; font-weight:800; cursor:pointer; white-space:nowrap; max-width:118px; overflow:hidden; text-overflow:ellipsis; transition:all 0.15s; ${badgeStyle}">${escapeHtml(badgeText)}</button>`;
+}
+
+window.openSupplierPaymentTargetModal = async function(idx) {
+  if (state.isLocked) {
+    showToast('الدفتر مقفل حالياً — انقر على [تعديل الأرقام الآن] أولاً');
+    return;
+  }
+  const row = state.items.supplier_payments && state.items.supplier_payments[idx];
+  if (!row) return;
+
+  const supplierName = String(row.col1 || '').trim();
+  if (!supplierName) {
+    alert('يرجى اختيار اسم المورد في السطر أولاً قبل تحديد جهة الدفع.');
+    return;
+  }
+
+  activeSuppPayTargetRowIdx = idx;
+
+  const modal = document.getElementById('modalSupplierPaymentTarget');
+  const titleEl = document.getElementById('modalSuppPayTargetTitle');
+  const subEl = document.getElementById('modalSuppPayTargetSub');
+  const bodyEl = document.getElementById('modalSuppPayTargetBody');
+
+  if (titleEl) titleEl.textContent = `💳 دفعة من — حسابات المورد: ${supplierName}`;
+  const enteredAmt = Number(row.amount1 || 0);
+  if (subEl) {
+    subEl.textContent = enteredAmt > 0
+      ? `قيمة الدفعة المدخلة في السطر: ${formatMoney(enteredAmt)} — اختر الجهة المراد الخصم منها`
+      : 'اختر الحساب المراد الخصم منه (حساب الفواتير، شيك، أو كمبيالة)';
+  }
+  if (bodyEl) {
+    bodyEl.innerHTML = '<div style="text-align:center; padding:2rem; color:#64748b; font-weight:700;">جاري تحميل حسابات وشيكات وكمبيالات المورد...</div>';
+  }
+  if (modal) modal.classList.add('open');
+
+  try {
+    const res = await fetch(`/api/modules/suppliers/payment-targets?name=${encodeURIComponent(supplierName)}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data?.error || 'تعذر تحميل حسابات المورد');
+
+    const currentType = String(row.col2 || '').trim();
+    const currentId = String(row.col3 || '').trim();
+
+    const invAcc = data.invoices_account || {
+      opening_balance: 0, total_invoices: 0, total_discounts: 0, total_returns: 0, total_paid: 0, net_balance: 0, invoice_count: 0
+    };
+    const checksList = Array.isArray(data.checks) ? data.checks : [];
+    const promList = Array.isArray(data.promissory_notes) ? data.promissory_notes : [];
+    const otherList = Array.isArray(data.other_instruments) ? data.other_instruments : [];
+
+    const fmtNum = (n) => (Number(n) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const statusBadgeHtml = (st) => {
+      if (st === 'collected') return '<span style="background:#ecfdf5; color:#047857; border:1px solid #6ee7b7; padding:1px 7px; border-radius:999px; font-size:0.7rem; font-weight:800;">صرف</span>';
+      if (st === 'bounced') return '<span style="background:#fef2f2; color:#b91c1c; border:1px solid #fca5a5; padding:1px 7px; border-radius:999px; font-size:0.7rem; font-weight:800;">مرتجع</span>';
+      return '<span style="background:#fffbeb; color:#b45309; border:1px solid #fcd34d; padding:1px 7px; border-radius:999px; font-size:0.7rem; font-weight:800;">قيد التحصيل</span>';
+    };
+
+    const isInvSelected = currentType === 'invoices';
+    const invNetColor = invAcc.net_balance > 0 ? '#b91c1c' : (invAcc.net_balance < 0 ? '#059669' : '#475569');
+
+    const renderInstrumentCard = (item, kind) => {
+      const isSelected = currentType === kind && currentId === String(item.id);
+      const isProm = kind === 'promissory';
+      const accent = isProm ? '#d97706' : '#7c3aed';
+      const softBg = isSelected ? (isProm ? '#fef3c7' : '#ede9fe') : '#ffffff';
+      const borderStyle = isSelected ? `2px solid ${accent}` : '1px solid #e2e8f0';
+      const icon = isProm ? '📜' : '🏦';
+      const shortLabel = isProm ? `كمبيالة #${item.check_number}` : `شيك #${item.check_number}`;
+      const safeLabelAttr = escapeHtml(shortLabel).replace(/'/g, '&#39;');
+      const remColor = item.remaining_amount > 0 ? '#b91c1c' : '#059669';
+
+      return `
+        <div onclick="selectSupplierPaymentTarget('${kind}', '${item.id}', '${safeLabelAttr}')"
+             style="cursor:pointer; border:${borderStyle}; border-right:4px solid ${accent}; background:${softBg}; border-radius:8px; padding:0.65rem 0.8rem; margin-bottom:0.5rem; transition:all 0.15s; display:flex; justify-content:space-between; align-items:center; gap:0.65rem; flex-wrap:wrap;">
+          <div style="min-width:190px; flex:1;">
+            <div style="display:flex; align-items:center; gap:0.45rem; flex-wrap:wrap; margin-bottom:3px;">
+              <span style="font-weight:900; color:#1e293b; font-size:0.9rem;">${icon} ${escapeHtml(shortLabel)}</span>
+              ${statusBadgeHtml(item.status)}
+              ${isSelected ? `<span style="background:${accent}; color:#fff; padding:1px 7px; border-radius:999px; font-size:0.7rem; font-weight:800;">✓ محدد حالياً</span>` : ''}
+            </div>
+            <div style="font-size:0.76rem; color:#475569; font-weight:600;">
+              ${!isProm ? `البنك: <b>${escapeHtml(item.bank_name || '-')}</b> • ` : ''}تاريخ الاستحقاق: <b>${escapeHtml(item.due_date || '-')}</b>${item.day_name ? ` (${escapeHtml(item.day_name)})` : ''}
+              ${item.party_name ? ` • المستفيد: <b>${escapeHtml(item.party_name)}</b>` : ''}
+            </div>
+            ${item.notes ? `<div style="font-size:0.74rem; color:#64748b; margin-top:2px;">ملاحظة: ${escapeHtml(item.notes)}</div>` : ''}
+          </div>
+          <div style="display:flex; gap:0.75rem; align-items:center; flex-wrap:wrap; text-align:center;">
+            <div>
+              <div style="font-size:0.68rem; color:#64748b; font-weight:700;">القيمة</div>
+              <div style="font-size:0.86rem; font-weight:800; color:#1e293b; direction:ltr;">${fmtNum(item.amount)}</div>
+            </div>
+            <div>
+              <div style="font-size:0.68rem; color:#64748b; font-weight:700;">المدفوع</div>
+              <div style="font-size:0.86rem; font-weight:800; color:#0891b2; direction:ltr;">${fmtNum(item.paid_amount)}</div>
+            </div>
+            <div>
+              <div style="font-size:0.68rem; color:#64748b; font-weight:700;">المتبقي</div>
+              <div style="font-size:0.92rem; font-weight:900; color:${remColor}; direction:ltr;">${fmtNum(item.remaining_amount)}</div>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" style="background:${accent}; border-color:${accent}; font-weight:800;">اختيار</button>
+          </div>
+        </div>
+      `;
+    };
+
+    let html = `
+      <!-- 1. حساب الفواتير -->
+      <div style="margin-bottom:1rem;">
+        <div style="font-size:0.86rem; font-weight:900; color:#1e40af; margin-bottom:0.45rem; display:flex; align-items:center; gap:0.35rem;">
+          🧾 حساب الفواتير (كشف حساب المورد)
+        </div>
+        <div onclick="selectSupplierPaymentTarget('invoices', '', 'حساب الفواتير')"
+             style="cursor:pointer; border:${isInvSelected ? '2px solid #2563eb' : '1px solid #bfdbfe'}; border-right:4px solid #2563eb; background:${isInvSelected ? '#dbeafe' : '#eff6ff'}; border-radius:8px; padding:0.7rem 0.85rem; display:flex; justify-content:space-between; align-items:center; gap:0.75rem; flex-wrap:wrap;">
+          <div style="flex:1; min-width:200px;">
+            <div style="display:flex; align-items:center; gap:0.45rem; margin-bottom:4px;">
+              <span style="font-weight:900; color:#1e3a8a; font-size:0.92rem;">🧾 الخصم من حساب الفواتير — ${escapeHtml(invAcc.name)}</span>
+              ${isInvSelected ? '<span style="background:#2563eb; color:#fff; padding:1px 7px; border-radius:999px; font-size:0.7rem; font-weight:800;">✓ محدد حالياً</span>' : ''}
+            </div>
+            <div style="font-size:0.76rem; color:#334155; font-weight:600;">
+              رصيد مدور: <b>${fmtNum(invAcc.opening_balance)}</b> • فواتير (${invAcc.invoice_count}): <b>${fmtNum(invAcc.total_invoices)}</b> • مسدد: <b>${fmtNum(invAcc.total_paid)}</b>
+            </div>
+          </div>
+          <div style="display:flex; gap:0.75rem; align-items:center;">
+            <div style="text-align:center;">
+              <div style="font-size:0.7rem; color:#475569; font-weight:700;">صافي الرصيد المستحق</div>
+              <div style="font-size:1rem; font-weight:900; color:${invNetColor}; direction:ltr;">${fmtNum(invAcc.net_balance)}</div>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" style="font-weight:800;">اختيار</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 2. الشيكات -->
+      <div style="margin-bottom:1rem;">
+        <div style="font-size:0.86rem; font-weight:900; color:#5b21b6; margin-bottom:0.45rem; display:flex; align-items:center; justify-content:space-between;">
+          <span>🏦 الشيكات المسجلة لهذا المورد (${checksList.length})</span>
+        </div>
+        ${checksList.length > 0
+          ? checksList.map(c => renderInstrumentCard(c, 'check')).join('')
+          : '<div style="padding:0.65rem 0.85rem; background:#f8fafc; border:1px dashed #cbd5e1; border-radius:8px; color:#64748b; font-size:0.8rem; font-weight:600;">لا توجد شيكات مسجلة باسم هذا المورد حالياً.</div>'
+        }
+      </div>
+
+      <!-- 3. الكمبيالات -->
+      <div style="margin-bottom:0.5rem;">
+        <div style="font-size:0.86rem; font-weight:900; color:#92400e; margin-bottom:0.45rem; display:flex; align-items:center; justify-content:space-between;">
+          <span>📜 الكمبيالات المسجلة لهذا المورد (${promList.length})</span>
+        </div>
+        ${promList.length > 0
+          ? promList.map(p => renderInstrumentCard(p, 'promissory')).join('')
+          : '<div style="padding:0.65rem 0.85rem; background:#f8fafc; border:1px dashed #cbd5e1; border-radius:8px; color:#64748b; font-size:0.8rem; font-weight:600;">لا توجد كمبيالات مسجلة باسم هذا المورد حالياً.</div>'
+        }
+      </div>
+    `;
+
+    if (otherList.length > 0) {
+      html += `
+        <div style="margin-top:0.85rem; border-top:1px solid #e2e8f0; padding-top:0.65rem;">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="const box=document.getElementById('otherSuppInstrumentsBox'); if(box) box.style.display = box.style.display === 'none' ? 'block' : 'none';" style="font-weight:700; font-size:0.78rem;">
+            🔎 عرض شيكات / كمبيالات موردين أخرى قيد التحصيل (${otherList.length})
+          </button>
+          <div id="otherSuppInstrumentsBox" style="display:none; margin-top:0.55rem;">
+            ${otherList.map(item => renderInstrumentCard(item, item.instrument_type === 'promissory' ? 'promissory' : 'check')).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    if (bodyEl) bodyEl.innerHTML = html;
+  } catch (err) {
+    console.error('Error loading supplier payment targets:', err);
+    if (bodyEl) {
+      bodyEl.innerHTML = `<div style="text-align:center; padding:1.5rem; color:#dc2626; font-weight:700;">${escapeHtml(err.message || 'تعذر تحميل حسابات المورد')}</div>`;
+    }
+  }
+};
+
+window.selectSupplierPaymentTarget = function(targetType, targetId, targetLabel) {
+  if (activeSuppPayTargetRowIdx < 0 || !state.items.supplier_payments || !state.items.supplier_payments[activeSuppPayTargetRowIdx]) {
+    return;
+  }
+  const row = state.items.supplier_payments[activeSuppPayTargetRowIdx];
+  row.col2 = String(targetType || 'invoices');
+  row.col3 = String(targetId || '');
+  row.col5 = String(targetLabel || (targetType === 'invoices' ? 'حساب الفواتير' : ''));
+
+  const modal = document.getElementById('modalSupplierPaymentTarget');
+  if (modal) modal.classList.remove('open');
+
+  renderSupplierPaymentsTable();
+  markUnsaved();
+  showToast(`تم اختيار الخصم من: ${row.col5 || 'حساب الفواتير'}`);
+};
+
 function renderSupplierPaymentsTable() {
   const tbody = document.getElementById('supplierPaymentsBody');
   if (!tbody) return;
@@ -1294,11 +1528,9 @@ function renderSupplierPaymentsTable() {
   }
 
   const configuredSuppliers = getConfiguredSuppliers();
-  const configuredChannels = getConfiguredPaymentChannels();
 
   state.items.supplier_payments.forEach((row, idx) => {
     const currentSupplier = (row.col1 || '').trim();
-    const currentPaymentSource = (row.col4 || '').trim();
 
     let supplierOptionsHtml = `<option value="">-- اختر اسم المورد --</option>`;
     if (currentSupplier && !configuredSuppliers.includes(currentSupplier)) {
@@ -1309,20 +1541,11 @@ function renderSupplierPaymentsTable() {
       supplierOptionsHtml += `<option value="${escapeHtml(supp)}" ${isSelected}>${escapeHtml(supp)}</option>`;
     });
 
-    let paymentOptionsHtml = `<option value="">-- اختر جهة الدفع (إجباري *) --</option>`;
-    if (currentPaymentSource && !configuredChannels.includes(currentPaymentSource)) {
-      paymentOptionsHtml += `<option value="${escapeHtml(currentPaymentSource)}" selected>${escapeHtml(currentPaymentSource)}</option>`;
-    }
-    configuredChannels.forEach(ch => {
-      const isSelected = currentPaymentSource === ch ? 'selected' : '';
-      paymentOptionsHtml += `<option value="${escapeHtml(ch)}" ${isSelected}>${escapeHtml(ch)}</option>`;
-    });
-
     const tr = document.createElement('tr');
     tr.innerHTML = `
       <td>
         <select class="table-input" style="font-weight: 600; text-align: center;"
-                onchange="updateRowCol('supplier_payments', ${idx}, 'col1', this.value)">
+                onchange="handleSupplierPaymentNameChange(${idx}, this.value)">
           ${supplierOptionsHtml}
         </select>
       </td>
@@ -1334,10 +1557,13 @@ function renderSupplierPaymentsTable() {
                oninput="handleRowAmountInput('supplier_payments', ${idx}, 'amount1', this)"
                onblur="this.value = parseMoney(this.value) > 0 ? formatMoney(parseMoney(this.value)) : ''">
       </td>
-      <td style="width: 40px; text-align: center;">
-        <button type="button" class="btn-del-row" title="حذف السطر" onclick="deleteRow('supplier_payments', ${idx})">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18m-2 0v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6m3 0V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
-        </button>
+      <td style="width: 160px; text-align: center; white-space: nowrap;">
+        <div style="display:inline-flex; align-items:center; justify-content:center; gap:6px;">
+          ${renderSupplierPaymentTargetBadge(row, idx)}
+          <button type="button" class="btn-del-row" title="حذف السطر" onclick="deleteRow('supplier_payments', ${idx})">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18m-2 0v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6m3 0V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+          </button>
+        </div>
       </td>
     `;
     tbody.appendChild(tr);
@@ -2482,6 +2708,9 @@ async function saveSheet(isManual = true) {
     }
     if (typeof (window as any).loadSuppliersTab === 'function') {
       (window as any).loadSuppliersTab();
+    }
+    if (typeof (window as any).loadChecksTab === 'function') {
+      (window as any).loadChecksTab();
     }
     if (typeof (window as any).loadEmployeesTab === 'function') {
       (window as any).loadEmployeesTab();

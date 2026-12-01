@@ -189,6 +189,14 @@ app.get('/api/modules/expenses-summary', async (c) => c.json(await db.getExpense
 app.post('/api/modules/expenses', async (c) => c.json(await db.createExpenseRecord(await c.req.json()), 201));
 app.delete('/api/modules/expenses/:id', async (c) => c.json(await db.deleteExpenseRecord(parseInt(c.req.param('id'), 10))));
 app.get('/api/modules/suppliers', async (c) => c.json(await db.getSuppliersList()));
+app.get('/api/modules/suppliers/payment-targets', async (c) => {
+  try {
+    const name = c.req.query('name') || '';
+    return c.json(await db.getSupplierPaymentTargets(name));
+  } catch (err) {
+    return c.json({ error: err.message || 'تعذر جلب حسابات المورد' }, 400);
+  }
+});
 app.post('/api/modules/suppliers', async (c) => {
   try {
     return c.json(await db.createSupplier(await c.req.json()), 201);

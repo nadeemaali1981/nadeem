@@ -476,6 +476,8 @@ async function initSchema() {
         ALTER TABLE checks ADD COLUMN IF NOT EXISTS day_name TEXT DEFAULT '';
         UPDATE checks SET section = 'suppliers' WHERE section IS NULL OR section = '';
         UPDATE checks SET paid_amount = 0 WHERE paid_amount IS NULL;
+        ALTER TABLE check_payments ADD COLUMN IF NOT EXISTS daily_sheet_id INTEGER;
+        CREATE INDEX IF NOT EXISTS idx_check_payments_daily_sheet_id ON check_payments(daily_sheet_id);
       `);
     } catch (migErr) {
       console.warn('PostgreSQL column migration note:', migErr.message);
@@ -1678,6 +1680,26 @@ async function saveDailySheet(data) {
       bank_deposits: 'bank_deposit'
     };
 
+    // Track previously linked check/promissory payments for this daily sheet so edits/deletes stay 100% synced
+    const prevCheckPayRows = await tx.all(
+      'SELECT check_id, COALESCE(SUM(amount), 0) as total_amt FROM check_payments WHERE daily_sheet_id = ? GROUP BY check_id',
+      [sheetId]
+    );
+    const oldDailyByCheck = new Map();
+    const affectedCheckIds = new Set();
+    for (const row of prevCheckPayRows) {
+      const cid = Number(row.check_id);
+      if (cid > 0) {
+        oldDailyByCheck.set(cid, roundSupplierMoney(row.total_amt));
+        affectedCheckIds.add(cid);
+      }
+    }
+    if (prevCheckPayRows.length > 0) {
+      await tx.run('DELETE FROM check_payments WHERE daily_sheet_id = ?', [sheetId]);
+    }
+
+    const newDailyByCheck = new Map();
+
     if (data.items) {
       for (const cat of categories) {
         const rows = data.items[cat] || [];
@@ -1696,9 +1718,57 @@ async function saveDailySheet(data) {
               'INSERT INTO daily_sheet_items (sheet_id, category, col1, col2, col3, col4, col5, amount1, amount2) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
               [sheetId, singular, col1, col2, col3, col4, col5, amount1, amount2]
             );
+
+            // Sync supplier_payment linked to a specific Check (شيك) or Promissory Note (كمبيالة)
+            if (
+              cat === 'supplier_payments' &&
+              (col2 === 'check' || col2 === 'promissory') &&
+              amount1 > 0
+            ) {
+              const targetCheckId = parseInt(String(col3 || ''), 10);
+              if (Number.isInteger(targetCheckId) && targetCheckId > 0) {
+                const targetCheck = await tx.get('SELECT id FROM checks WHERE id = ?', [targetCheckId]);
+                if (targetCheck) {
+                  const payAmt = roundSupplierMoney(amount1);
+                  const noteLabel = `دفعة من دفتر اليومية (${data.sheet_date}${data.day_name ? ' - ' + data.day_name : ''})${col1 ? ' — ' + String(col1).trim() : ''}`;
+                  await tx.run(
+                    'INSERT INTO check_payments (check_id, payment_date, amount, notes, daily_sheet_id) VALUES (?, ?, ?, ?, ?)',
+                    [targetCheckId, data.sheet_date, payAmt, noteLabel, sheetId]
+                  );
+                  newDailyByCheck.set(
+                    targetCheckId,
+                    roundSupplierMoney((newDailyByCheck.get(targetCheckId) || 0) + payAmt)
+                  );
+                  affectedCheckIds.add(targetCheckId);
+                }
+              }
+            }
           }
         }
       }
+    }
+
+    // Update paid_amount & status on all checks affected by this daily sheet
+    for (const cid of affectedCheckIds) {
+      const chk = await tx.get('SELECT id, amount, paid_amount, status FROM checks WHERE id = ?', [cid]);
+      if (!chk) continue;
+      const oldAmt = oldDailyByCheck.get(cid) || 0;
+      const newAmt = newDailyByCheck.get(cid) || 0;
+      const delta = roundSupplierMoney(newAmt - oldAmt);
+      if (delta === 0) continue;
+
+      const totalCheckAmt = roundSupplierMoney(chk.amount);
+      const nextPaid = Math.max(0, roundSupplierMoney(Number(chk.paid_amount || 0) + delta));
+      let nextStatus = normalizeCheckStatus(chk.status);
+      if (totalCheckAmt > 0 && nextPaid >= totalCheckAmt && nextStatus === 'pending') {
+        nextStatus = 'collected';
+      } else if (delta < 0 && nextPaid < totalCheckAmt && nextStatus === 'collected') {
+        nextStatus = 'pending';
+      }
+      await tx.run(
+        'UPDATE checks SET paid_amount = ?, status = ? WHERE id = ?',
+        [nextPaid, nextStatus, cid]
+      );
     }
 
     return await getDailySheet(data.sheet_date);
@@ -1745,6 +1815,22 @@ async function getDailySheetsHistory(limit = 500) {
 async function clearAllDailySheets() {
   await initSchema();
   return await withTransaction(async (tx) => {
+    const linkedPayRows = await tx.all(
+      'SELECT check_id, COALESCE(SUM(amount), 0) as total_amt FROM check_payments WHERE daily_sheet_id IS NOT NULL GROUP BY check_id'
+    );
+    if (linkedPayRows.length > 0) {
+      await tx.run('DELETE FROM check_payments WHERE daily_sheet_id IS NOT NULL');
+      for (const row of linkedPayRows) {
+        const cid = Number(row.check_id);
+        const chk = await tx.get('SELECT id, amount, paid_amount, status FROM checks WHERE id = ?', [cid]);
+        if (!chk) continue;
+        const nextPaid = Math.max(0, roundSupplierMoney(Number(chk.paid_amount || 0) - Number(row.total_amt || 0)));
+        const nextStatus = (nextPaid < roundSupplierMoney(chk.amount) && normalizeCheckStatus(chk.status) === 'collected')
+          ? 'pending'
+          : normalizeCheckStatus(chk.status);
+        await tx.run('UPDATE checks SET paid_amount = ?, status = ? WHERE id = ?', [nextPaid, nextStatus, cid]);
+      }
+    }
     await tx.run('DELETE FROM daily_sheet_items');
     await tx.run('DELETE FROM daily_sheets');
     return { success: true, message: 'تم تصفير جميع دفاتر اليومية بنجاح' };
@@ -2031,6 +2117,7 @@ async function getSuppliersList() {
       FROM daily_sheet_items i
       JOIN daily_sheets s ON s.id = i.sheet_id
       WHERE i.category IN ('supplier_payment', 'supplier_payments')
+        AND COALESCE(i.col2, '') IN ('', 'invoices')
         AND COALESCE(i.amount1, 0) > 0
       ORDER BY s.sheet_date ASC, i.id ASC
     `)
@@ -2273,6 +2360,7 @@ async function getSupplierStatement(id, name) {
     JOIN daily_sheets s ON s.id = i.sheet_id
     WHERE i.category IN ('supplier_payment', 'supplier_payments')
       AND TRIM(LOWER(i.col1)) = TRIM(LOWER(?))
+      AND COALESCE(i.col2, '') IN ('', 'invoices')
       AND COALESCE(i.amount1, 0) > 0
     ORDER BY s.sheet_date ASC, i.id ASC
   `, [supplierName]) : [];
@@ -2467,6 +2555,136 @@ async function deleteSupplierInvoice(id) {
   }
   await run("DELETE FROM supplier_invoices WHERE id = ?", [numericId]);
   return { success: true };
+}
+
+function normalizeArabicMatchKey(val) {
+  return String(val || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/\s+/g, ' ');
+}
+
+async function getSupplierPaymentTargets(supplierName) {
+  await initSchema();
+  const cleanName = String(supplierName || '').trim();
+  if (!cleanName) {
+    throw new Error('يرجى تحديد اسم المورد');
+  }
+  const targetNorm = normalizeArabicMatchKey(cleanName);
+
+  // 1. Invoices account summary (read-only lookup without creating unwanted contacts)
+  const contacts = await all("SELECT * FROM contacts WHERE type = 'supplier'");
+  const contact = contacts.find(c => normalizeArabicMatchKey(c.name) === targetNorm) || null;
+  const supplierId = contact?.id ? Number(contact.id) : null;
+  const canonicalName = String(contact?.name || cleanName).trim();
+  const openingBalance = roundSupplierMoney(contact?.opening_balance || 0);
+
+  const [allInvoices, allDailyPayments, allChecks] = await Promise.all([
+    all("SELECT * FROM supplier_invoices ORDER BY invoice_date ASC, id ASC"),
+    all(`
+      SELECT i.col1 as supplier_name, i.col2 as target_type, i.amount1 as amount
+      FROM daily_sheet_items i
+      WHERE i.category IN ('supplier_payment', 'supplier_payments')
+        AND COALESCE(i.col2, '') IN ('', 'invoices')
+        AND COALESCE(i.amount1, 0) > 0
+    `),
+    all("SELECT * FROM checks ORDER BY due_date ASC, id ASC")
+  ]);
+
+  let totalInvoices = 0;
+  let totalDiscounts = 0;
+  let totalReturns = 0;
+  let totalPaidInvoices = 0;
+  let invoiceCount = 0;
+
+  for (const inv of allInvoices) {
+    const matchById = supplierId && Number(inv.supplier_id) === supplierId;
+    const matchByName = normalizeArabicMatchKey(inv.supplier_name) === targetNorm;
+    if (!matchById && !matchByName) continue;
+    const invAmt = roundSupplierMoney(inv.invoice_amount);
+    const invNum = String(inv.invoice_number || '').trim();
+    if (invAmt > 0 || invNum !== '') invoiceCount++;
+    totalInvoices = roundSupplierMoney(totalInvoices + invAmt);
+    totalDiscounts = roundSupplierMoney(totalDiscounts + roundSupplierMoney(inv.discount_amount));
+    totalReturns = roundSupplierMoney(totalReturns + roundSupplierMoney(inv.return_amount));
+    totalPaidInvoices = roundSupplierMoney(totalPaidInvoices + roundSupplierMoney(inv.paid_amount));
+  }
+
+  let totalPaidDaily = 0;
+  for (const p of allDailyPayments) {
+    if (normalizeArabicMatchKey(p.supplier_name) === targetNorm) {
+      totalPaidDaily = roundSupplierMoney(totalPaidDaily + roundSupplierMoney(p.amount));
+    }
+  }
+
+  const totalPaid = roundSupplierMoney(totalPaidInvoices + totalPaidDaily);
+  const netBalance = roundSupplierMoney(openingBalance + totalInvoices - totalDiscounts - totalReturns - totalPaid);
+
+  // 2. Split matching checks vs promissory notes (كمبيالات), plus optional other supplier checks/promissory notes
+  const checksList = [];
+  const promissoryNotes = [];
+  const otherSupplierInstruments = [];
+
+  for (const raw of allChecks) {
+    const formatted = formatCheckRow(raw);
+    const isPromissory = String(formatted.bank_name || '').includes('كمبيال');
+    const item = {
+      id: Number(formatted.id),
+      check_number: formatted.check_number,
+      bank_name: formatted.bank_name,
+      party_name: formatted.party_name,
+      section: formatted.section,
+      due_date: formatted.due_date,
+      day_name: formatted.day_name,
+      amount: formatted.amount,
+      paid_amount: formatted.paid_amount,
+      remaining_amount: formatted.remaining_amount,
+      status: formatted.status,
+      notes: formatted.notes,
+      instrument_type: isPromissory ? 'promissory' : 'check'
+    };
+
+    const partyNorm = normalizeArabicMatchKey(formatted.party_name);
+    const isExactMatch = partyNorm === targetNorm || (partyNorm && targetNorm && (partyNorm.includes(targetNorm) || targetNorm.includes(partyNorm)));
+
+    if (isExactMatch) {
+      if (isPromissory) promissoryNotes.push(item);
+      else checksList.push(item);
+    } else if (formatted.section === 'suppliers' && formatted.status !== 'collected') {
+      otherSupplierInstruments.push(item);
+    }
+  }
+
+  const sortInstruments = (a, b) => {
+    const aDone = a.status === 'collected' ? 1 : 0;
+    const bDone = b.status === 'collected' ? 1 : 0;
+    if (aDone !== bDone) return aDone - bDone;
+    return String(a.due_date || '').localeCompare(String(b.due_date || ''));
+  };
+  checksList.sort(sortInstruments);
+  promissoryNotes.sort(sortInstruments);
+  otherSupplierInstruments.sort(sortInstruments);
+
+  return {
+    supplier_name: canonicalName,
+    invoices_account: {
+      id: supplierId,
+      name: canonicalName,
+      opening_balance: openingBalance,
+      total_invoices: totalInvoices,
+      total_discounts: totalDiscounts,
+      total_returns: totalReturns,
+      total_paid: totalPaid,
+      net_balance: netBalance,
+      invoice_count: invoiceCount
+    },
+    checks: checksList,
+    promissory_notes: promissoryNotes,
+    other_instruments: otherSupplierInstruments
+  };
 }
 
 async function deleteSupplier(id, supplierName = '') {
@@ -4323,12 +4541,12 @@ const db = {
   createExpenseRecord,
   deleteExpenseRecord,
   getSuppliersList,
+  getSupplierPaymentTargets,
   createSupplier,
   updateSupplier,
   getSupplierStatement,
   createSupplierInvoice,
   deleteSupplierInvoice,
-  updateSupplier,
   deleteSupplier,
   getEmployeesList,
   createEmployee,
