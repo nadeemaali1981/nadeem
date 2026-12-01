@@ -428,6 +428,19 @@ async function initSchema() {
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
       CREATE INDEX IF NOT EXISTS idx_bank_tx_account_date ON bank_transactions(account_id, tx_date);
+
+      CREATE TABLE IF NOT EXISTS sold_items_movements (
+        id SERIAL PRIMARY KEY,
+        movement_date TEXT NOT NULL,
+        day_name TEXT DEFAULT '',
+        opening_balance NUMERIC DEFAULT 0,
+        credit NUMERIC DEFAULT 0,
+        credit_description TEXT DEFAULT '',
+        debit NUMERIC DEFAULT 0,
+        debit_description TEXT DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_sold_items_movements_date ON sold_items_movements(movement_date);
     `);
 
     try {
@@ -3611,6 +3624,143 @@ async function deleteBankTransaction(txId) {
   return { success: true, id: Number(txId), account_id: tx?.account_id || null };
 }
 
+// ----------------------------------------------------
+// Sold Items Ledger (جدول عدد القطع المباعة - فرع المصاريف الثابتة)
+// ----------------------------------------------------
+async function getSoldItemsLedger() {
+  await initSchema();
+  const [manualRows, dailyRows] = await Promise.all([
+    all('SELECT * FROM sold_items_movements ORDER BY movement_date ASC, id ASC'),
+    all(`
+      SELECT id, sheet_date, day_name, COALESCE(sales_items_count, 0) as items_count
+      FROM daily_sheets
+      WHERE COALESCE(sales_items_count, 0) > 0
+      ORDER BY sheet_date ASC, id ASC
+    `)
+  ]);
+
+  const rows = [];
+
+  for (const r of manualRows) {
+    const op = Math.round(Number(r.opening_balance || 0) * 100) / 100;
+    const cr = Math.round(Number(r.credit || 0) * 100) / 100;
+    const dbAmt = Math.round(Number(r.debit || 0) * 100) / 100;
+    rows.push({
+      id: r.id,
+      source: op !== 0 && cr === 0 && dbAmt === 0 ? 'opening' : 'manual',
+      movement_date: r.movement_date || '',
+      day_name: r.day_name || getArabicDayName(r.movement_date),
+      opening_balance: op,
+      items_count: 0,
+      credit: cr,
+      credit_description: r.credit_description || '',
+      debit: dbAmt,
+      debit_description: r.debit_description || '',
+      available_balance: 0,
+      sheet_date: '',
+      can_delete: true
+    });
+  }
+
+  for (const s of dailyRows) {
+    const count = Number(s.items_count || 0);
+    if (!(count > 0)) continue;
+    const autoCredit = Math.round(count * 0.1 * 100) / 100;
+    rows.push({
+      id: 'daily_' + s.id,
+      source: 'daily_sheet',
+      movement_date: s.sheet_date,
+      day_name: s.day_name || getArabicDayName(s.sheet_date),
+      opening_balance: 0,
+      items_count: count,
+      credit: autoCredit,
+      credit_description: 'عدد قطع مباعة',
+      debit: 0,
+      debit_description: '',
+      available_balance: 0,
+      sheet_date: s.sheet_date,
+      can_delete: false
+    });
+  }
+
+  // الترتيب: الرصيد الافتتاحي أولاً، ثم تصاعدياً حسب التاريخ (حركة اليومية قبل الحركات اليدوية في نفس اليوم)
+  rows.sort((a, b) => {
+    const aIsOpening = a.source === 'opening' ? 0 : 1;
+    const bIsOpening = b.source === 'opening' ? 0 : 1;
+    if (aIsOpening !== bIsOpening) return aIsOpening - bIsOpening;
+    const dCmp = String(a.movement_date || '').localeCompare(String(b.movement_date || ''));
+    if (dCmp !== 0) return dCmp;
+    if (a.source !== b.source) return a.source === 'daily_sheet' ? -1 : 1;
+    return String(a.id).localeCompare(String(b.id));
+  });
+
+  let running = 0;
+  let totalOpening = 0;
+  let totalItems = 0;
+  let totalCredit = 0;
+  let totalDebit = 0;
+
+  for (const row of rows) {
+    totalOpening += row.opening_balance;
+    totalItems += row.items_count;
+    totalCredit += row.credit;
+    totalDebit += row.debit;
+    running = Math.round((running + row.opening_balance + row.credit - row.debit) * 100) / 100;
+    row.available_balance = running;
+  }
+
+  return {
+    summary: {
+      total_opening: Math.round(totalOpening * 100) / 100,
+      total_items: totalItems,
+      total_credit: Math.round(totalCredit * 100) / 100,
+      total_debit: Math.round(totalDebit * 100) / 100,
+      total_available: running,
+      count: rows.length
+    },
+    rows
+  };
+}
+
+async function addSoldItemsMovement(data) {
+  await initSchema();
+  const dateStr = String(data?.movement_date || '').trim() || new Date().toISOString().split('T')[0];
+  const dayName = String(data?.day_name || '').trim() || getArabicDayName(dateStr);
+  const openingBal = Number(data?.opening_balance || 0);
+  const credit = Math.max(0, Number(data?.credit || 0));
+  const debit = Math.max(0, Number(data?.debit || 0));
+  let creditDesc = String(data?.credit_description || '').trim();
+  let debitDesc = String(data?.debit_description || '').trim();
+
+  if (openingBal === 0 && credit <= 0 && debit <= 0) {
+    throw new Error('يرجى إدخال قيمة في خانة الرصيد الافتتاحي أو الدائن أو المدين');
+  }
+
+  if (openingBal !== 0 && !creditDesc && credit === 0 && debit === 0) {
+    creditDesc = 'رصيد افتتاحي';
+  }
+  if (debit > 0 && !debitDesc) {
+    debitDesc = 'سحب / صرف من رصيد القطع المباعة';
+  }
+
+  const res = await run(
+    `INSERT INTO sold_items_movements (
+      movement_date, day_name, opening_balance, credit, credit_description, debit, debit_description
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [dateStr, dayName, openingBal, credit, creditDesc, debit, debitDesc]
+  );
+
+  const ledger = await getSoldItemsLedger();
+  return { success: true, id: res.lastInsertRowid, ...ledger };
+}
+
+async function deleteSoldItemsMovement(id) {
+  await initSchema();
+  await run('DELETE FROM sold_items_movements WHERE id = ?', [Number(id)]);
+  const ledger = await getSoldItemsLedger();
+  return { success: true, id: Number(id), ...ledger };
+}
+
 const db = {
   pool,
   getAccounts,
@@ -3694,7 +3844,10 @@ const db = {
   deleteBankAccount,
   getBankAccountMovements,
   addBankTransaction,
-  deleteBankTransaction
+  deleteBankTransaction,
+  getSoldItemsLedger,
+  addSoldItemsMovement,
+  deleteSoldItemsMovement
 };
 
 export default db;

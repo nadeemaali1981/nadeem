@@ -1890,7 +1890,7 @@ window.switchTab = function(targetTab) {
     'tabDailyView', 'tabSalesView', 'tabExpensesView', 'tabSuppliersView',
     'tabEmployeesView', 'tabReceivablesView', 'tabChecksView', 'tabPartnersView',
     'tabInvestmentsView', 'tabImportsView', 'tabProfitLossView', 'tabAccountsView',
-    'tabSettingsView', 'tabSystemCommandsView', 'tabBanksView'
+    'tabSettingsView', 'tabSystemCommandsView', 'tabBanksView', 'tabSoldItemsLedgerView'
   ];
 
   const viewIdMap = {
@@ -1932,6 +1932,30 @@ window.switchTab = function(targetTab) {
   if (targetTab === 'profit-loss') loadProfitLossTab();
   if (targetTab === 'accounts' && typeof window.loadAccountsTab === 'function') window.loadAccountsTab();
   if (targetTab === 'settings' && typeof window.loadSettingsTab === 'function') window.loadSettingsTab();
+};
+
+(window as any).openSoldItemsLedgerPage = function() {
+  const expEl = document.getElementById('tabExpensesView');
+  const soldEl = document.getElementById('tabSoldItemsLedgerView');
+  if (expEl) expEl.style.display = 'none';
+  if (soldEl) soldEl.style.display = 'block';
+  document.querySelectorAll('.nav-tab').forEach(t => {
+    if ((t as HTMLElement).dataset.tab === 'expenses') t.classList.add('active');
+    else t.classList.remove('active');
+  });
+  if (typeof (window as any).loadSoldItemsLedger === 'function') {
+    (window as any).loadSoldItemsLedger();
+  }
+};
+
+(window as any).openExpensesMainPage = function() {
+  const soldEl = document.getElementById('tabSoldItemsLedgerView');
+  const expEl = document.getElementById('tabExpensesView');
+  if (soldEl) soldEl.style.display = 'none';
+  if (expEl) expEl.style.display = 'block';
+  if (typeof loadExpensesTab === 'function') {
+    loadExpensesTab();
+  }
 };
 
 // 12. Settings Module (الإعدادات)

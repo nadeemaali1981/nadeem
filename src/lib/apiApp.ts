@@ -260,6 +260,17 @@ app.post('/api/modules/banks/:id/transactions', async (c) => {
 });
 app.delete('/api/modules/banks/transactions/:txId', async (c) => c.json(await db.deleteBankTransaction(parseInt(c.req.param('txId'), 10))));
 
+// 2.6 Sold Items Ledger (جدول عدد القطع المباعة - فرع المصاريف الثابتة)
+app.get('/api/modules/sold-items-ledger', async (c) => c.json(await db.getSoldItemsLedger()));
+app.post('/api/modules/sold-items-ledger', async (c) => {
+  try {
+    return c.json(await db.addSoldItemsMovement(await c.req.json()), 201);
+  } catch (err) {
+    return c.json({ error: err.message }, 400);
+  }
+});
+app.delete('/api/modules/sold-items-ledger/:id', async (c) => c.json(await db.deleteSoldItemsMovement(parseInt(c.req.param('id'), 10))));
+
 // 3. Accounting Core
 app.get('/api/dashboard', async (c) => c.json(await db.getDashboardSummary()));
 app.get('/api/accounts', async (c) => c.json(await db.getAccounts()));

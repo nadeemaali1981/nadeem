@@ -2340,6 +2340,9 @@ async function saveSheet(isManual = true) {
     if (typeof (window as any).loadExtraRevMovements === 'function') {
       (window as any).loadExtraRevMovements();
     }
+    if (typeof (window as any).loadSoldItemsLedger === 'function') {
+      (window as any).loadSoldItemsLedger();
+    }
 
     showToast('تم حفظ اليومية بنجاح!');
     return true;
