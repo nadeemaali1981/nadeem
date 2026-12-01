@@ -2006,84 +2006,170 @@ async function deleteExpenseRecord(id) {
   return { deleted: true, id: Number(id) };
 }
 
+function roundSupplierMoney(val) {
+  const num = Math.round((Number(val) || 0) * 100) / 100;
+  return Math.abs(num) < 0.005 ? 0 : num;
+}
+
+function normalizeSupplierKey(name) {
+  return String(name || '').trim().toLowerCase();
+}
+
 async function getSuppliersList() {
   await initSchema();
-  const contacts = await all("SELECT * FROM contacts WHERE type = 'supplier' ORDER BY name ASC");
-  const allPayments = await all(`
-    SELECT
-      i.id as payment_id,
-      i.col1 as supplier_name,
-      i.col4 as payment_channel,
-      i.amount1 as amount,
-      s.sheet_date,
-      s.day_name
-    FROM daily_sheet_items i
-    JOIN daily_sheets s ON s.id = i.sheet_id
-    WHERE i.category IN ('supplier_payment', 'supplier_payments')
-      AND COALESCE(i.amount1, 0) > 0
-    ORDER BY s.sheet_date DESC, i.id DESC
-  `);
+  const [contacts, allInvoices, allPayments] = await Promise.all([
+    all("SELECT * FROM contacts WHERE type = 'supplier' ORDER BY name ASC"),
+    all("SELECT * FROM supplier_invoices ORDER BY invoice_date ASC, id ASC"),
+    all(`
+      SELECT
+        i.id as payment_id,
+        i.col1 as supplier_name,
+        i.col4 as payment_channel,
+        i.amount1 as amount,
+        s.sheet_date,
+        s.day_name
+      FROM daily_sheet_items i
+      JOIN daily_sheets s ON s.id = i.sheet_id
+      WHERE i.category IN ('supplier_payment', 'supplier_payments')
+        AND COALESCE(i.amount1, 0) > 0
+      ORDER BY s.sheet_date ASC, i.id ASC
+    `)
+  ]);
 
-  const suppliersWithTotals = [];
-  const handledSupplierNames = new Set();
+  const byKey = new Map();
+  const byId = new Map();
 
-  for (const c of contacts) {
-    const trimmedName = String(c.name || '').trim();
-    handledSupplierNames.add(trimmedName);
-    const suppOpeningBalance = Number(c.opening_balance || 0);
-    const matchingPayments = allPayments.filter(p => String(p.supplier_name || '').trim() === trimmedName);
-
-    if (matchingPayments.length > 0) {
-      for (const p of matchingPayments) {
-        suppliersWithTotals.push({
-          id: c.id,
-          payment_id: p.payment_id,
-          name: c.name,
-          opening_balance: suppOpeningBalance,
-          payment_date: p.sheet_date || '-',
-          day_name: p.day_name || '',
-          payment_channel: p.payment_channel || '-',
-          total_paid: Math.round(Number(p.amount || 0) * 100) / 100
-        });
-      }
-    } else {
-      suppliersWithTotals.push({
-        id: c.id,
-        payment_id: null,
-        name: c.name,
-        opening_balance: suppOpeningBalance,
+  const ensureEntry = (id, rawName, openingBalance = 0) => {
+    const cleanName = String(rawName || '').trim();
+    const key = normalizeSupplierKey(cleanName);
+    if (!key) return null;
+    if (!byKey.has(key)) {
+      const entry = {
+        id: id ? Number(id) : null,
+        name: cleanName,
+        opening_balance: roundSupplierMoney(openingBalance),
+        total_invoices: 0,
+        invoice_count: 0,
+        total_discounts: 0,
+        total_returns: 0,
+        total_paid_invoices: 0,
+        total_paid_daily: 0,
+        total_paid: 0,
+        payments_count: 0,
+        net_balance: 0,
         payment_date: '-',
         day_name: '',
-        payment_channel: '-',
-        total_paid: 0
-      });
+        movements: []
+      };
+      byKey.set(key, entry);
+      if (entry.id) byId.set(entry.id, entry);
+      return entry;
     }
+    const existing = byKey.get(key);
+    if (!existing.id && id) {
+      existing.id = Number(id);
+      byId.set(existing.id, existing);
+    }
+    return existing;
+  };
+
+  for (const c of contacts) {
+    ensureEntry(c.id, c.name, Number(c.opening_balance || 0));
+  }
+
+  for (const inv of allInvoices) {
+    const invSuppId = inv.supplier_id ? Number(inv.supplier_id) : null;
+    let entry = (invSuppId && byId.has(invSuppId)) ? byId.get(invSuppId) : null;
+    if (!entry) {
+      entry = ensureEntry(invSuppId, inv.supplier_name, 0);
+    }
+    if (!entry) continue;
+
+    const invAmt = roundSupplierMoney(inv.invoice_amount);
+    const discAmt = roundSupplierMoney(inv.discount_amount);
+    const retAmt = roundSupplierMoney(inv.return_amount);
+    const paidAmt = roundSupplierMoney(inv.paid_amount);
+    const invNum = String(inv.invoice_number || '').trim();
+    const invDate = String(inv.invoice_date || '').trim();
+    const hasInvoice = invAmt > 0 || invNum !== '';
+
+    entry.total_invoices = roundSupplierMoney(entry.total_invoices + invAmt);
+    entry.total_discounts = roundSupplierMoney(entry.total_discounts + discAmt);
+    entry.total_returns = roundSupplierMoney(entry.total_returns + retAmt);
+    entry.total_paid_invoices = roundSupplierMoney(entry.total_paid_invoices + paidAmt);
+    if (hasInvoice) entry.invoice_count += 1;
+    if (paidAmt > 0) {
+      entry.payments_count += 1;
+      if (invDate && (entry.payment_date === '-' || invDate >= entry.payment_date)) {
+        entry.payment_date = invDate;
+        entry.day_name = '';
+      }
+    }
+
+    entry.movements.push({
+      id: `inv_${inv.id}`,
+      type: 'invoice',
+      date: invDate,
+      day_name: '',
+      invoice_amount: invAmt,
+      discount_amount: discAmt,
+      return_amount: retAmt,
+      paid_amount: paidAmt,
+      has_invoice: hasInvoice
+    });
   }
 
   for (const p of allPayments) {
-    const sName = String(p.supplier_name || '').trim();
-    if (sName && !handledSupplierNames.has(sName)) {
-      suppliersWithTotals.push({
-        id: null,
-        payment_id: p.payment_id,
-        name: sName,
-        opening_balance: 0,
-        payment_date: p.sheet_date || '-',
-        day_name: p.day_name || '',
-        payment_channel: p.payment_channel || '-',
-        total_paid: Math.round(Number(p.amount || 0) * 100) / 100
-      });
+    const entry = ensureEntry(null, p.supplier_name, 0);
+    if (!entry) continue;
+
+    const paidAmt = roundSupplierMoney(p.amount);
+    const payDate = String(p.sheet_date || '').trim();
+    const dayName = String(p.day_name || '').trim();
+
+    entry.total_paid_daily = roundSupplierMoney(entry.total_paid_daily + paidAmt);
+    entry.payments_count += 1;
+    if (payDate && (entry.payment_date === '-' || payDate >= entry.payment_date)) {
+      entry.payment_date = payDate;
+      entry.day_name = dayName;
     }
+
+    entry.movements.push({
+      id: `pay_${p.payment_id}`,
+      type: 'payment',
+      date: payDate,
+      day_name: dayName,
+      invoice_amount: 0,
+      discount_amount: 0,
+      return_amount: 0,
+      paid_amount: paidAmt,
+      has_invoice: false
+    });
   }
 
-  return suppliersWithTotals;
+  const suppliersList = Array.from(byKey.values()).map(entry => {
+    entry.movements.sort((a, b) => {
+      const cmp = (a.date || '').localeCompare(b.date || '');
+      if (cmp !== 0) return cmp;
+      if (a.type !== b.type) return a.type === 'invoice' ? -1 : 1;
+      return String(a.id).localeCompare(String(b.id));
+    });
+    entry.total_paid = roundSupplierMoney(entry.total_paid_invoices + entry.total_paid_daily);
+    entry.net_balance = roundSupplierMoney(
+      entry.opening_balance + entry.total_invoices - entry.total_discounts - entry.total_returns - entry.total_paid
+    );
+    return entry;
+  });
+
+  suppliersList.sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+  return suppliersList;
 }
 
 async function createSupplier(data) {
   await initSchema();
   const name = String(data?.name || '').trim();
-  if (!name) throw new Error('Supplier name is required');
-  const opening_balance = Number(data?.opening_balance || 0);
+  if (!name) throw new Error('اسم المورد مطلوب');
+  const opening_balance = roundSupplierMoney(data?.opening_balance || 0);
   const existing = await get("SELECT * FROM contacts WHERE type = 'supplier' AND LOWER(TRIM(name)) = LOWER(?)", [name]);
   if (existing) {
     if (data?.opening_balance !== undefined) {
@@ -2096,11 +2182,36 @@ async function createSupplier(data) {
 
 async function updateSupplier(id, data) {
   await initSchema();
+  const numericId = Number(id);
+  if (!Number.isInteger(numericId) || numericId <= 0) {
+    throw new Error('معرف المورد غير صالح');
+  }
+  const existing = await get("SELECT * FROM contacts WHERE id = ? AND type = 'supplier'", [numericId]);
+  if (!existing) {
+    throw new Error('المورد غير موجود');
+  }
+
   if (data.opening_balance !== undefined) {
-    await run('UPDATE contacts SET opening_balance = ? WHERE id = ? AND type = ?', [Number(data.opening_balance || 0), id, 'supplier']);
+    await run(
+      'UPDATE contacts SET opening_balance = ? WHERE id = ? AND type = ?',
+      [roundSupplierMoney(data.opening_balance), numericId, 'supplier']
+    );
   }
   if (data.name) {
-    await run('UPDATE contacts SET name = ? WHERE id = ? AND type = ?', [String(data.name).trim(), id, 'supplier']);
+    const newName = String(data.name).trim();
+    if (!newName) throw new Error('اسم المورد مطلوب');
+    const oldName = String(existing.name || '').trim();
+    await run('UPDATE contacts SET name = ? WHERE id = ? AND type = ?', [newName, numericId, 'supplier']);
+    if (oldName && oldName !== newName) {
+      await run(
+        'UPDATE supplier_invoices SET supplier_name = ? WHERE supplier_id = ? OR TRIM(LOWER(supplier_name)) = TRIM(LOWER(?))',
+        [newName, numericId, oldName]
+      );
+      await run(
+        "UPDATE daily_sheet_items SET col1 = ? WHERE category IN ('supplier_payment', 'supplier_payments') AND TRIM(LOWER(col1)) = TRIM(LOWER(?))",
+        [newName, oldName]
+      );
+    }
   }
   return { success: true };
 }
@@ -2111,29 +2222,46 @@ async function updateSupplier(id, data) {
 // ----------------------------------------------------
 async function getSupplierStatement(id, name) {
   await initSchema();
+  const parsedId = parseInt(id, 10);
+  const validId = Number.isInteger(parsedId) && parsedId > 0 ? parsedId : null;
+  const cleanName = String(name || '').trim();
+
   let contact = null;
-  if (id && Number(id) > 0) {
-    contact = await get("SELECT * FROM contacts WHERE id = ? AND type = 'supplier'", [id]);
+  if (validId) {
+    contact = await get("SELECT * FROM contacts WHERE id = ? AND type = 'supplier'", [validId]);
   }
-  if (!contact && name) {
-    contact = await get("SELECT * FROM contacts WHERE TRIM(LOWER(name)) = TRIM(LOWER(?)) AND type = 'supplier'", [name]);
+  if (!contact && cleanName) {
+    contact = await get("SELECT * FROM contacts WHERE TRIM(LOWER(name)) = TRIM(LOWER(?)) AND type = 'supplier'", [cleanName]);
   }
-  if (!contact && name) {
-    contact = await createSupplier({ name });
+  if (!contact && cleanName) {
+    contact = await createSupplier({ name: cleanName });
   }
 
-  const supplierId = contact?.id || id;
-  const supplierName = contact?.name || name || '';
-  const openingBalance = Number(contact?.opening_balance || 0);
+  const supplierId = contact?.id ? Number(contact.id) : validId;
+  const supplierName = String(contact?.name || cleanName || '').trim();
+  const openingBalance = roundSupplierMoney(contact?.opening_balance || 0);
 
-  // Invoices & manual entries
-  const invoices = await all(
-    "SELECT * FROM supplier_invoices WHERE (supplier_id = ? OR supplier_name = ?) ORDER BY invoice_date ASC, id ASC",
-    [supplierId, supplierName]
-  );
+  // Invoices & manual entries (match by valid supplier_id OR case/space-insensitive supplier_name)
+  let invoices = [];
+  if (supplierId && supplierName) {
+    invoices = await all(
+      "SELECT * FROM supplier_invoices WHERE (supplier_id = ? OR TRIM(LOWER(supplier_name)) = TRIM(LOWER(?))) ORDER BY invoice_date ASC, id ASC",
+      [supplierId, supplierName]
+    );
+  } else if (supplierId) {
+    invoices = await all(
+      "SELECT * FROM supplier_invoices WHERE supplier_id = ? ORDER BY invoice_date ASC, id ASC",
+      [supplierId]
+    );
+  } else if (supplierName) {
+    invoices = await all(
+      "SELECT * FROM supplier_invoices WHERE TRIM(LOWER(supplier_name)) = TRIM(LOWER(?)) ORDER BY invoice_date ASC, id ASC",
+      [supplierName]
+    );
+  }
 
   // Daily sheet payments
-  const payments = await all(`
+  const payments = supplierName ? await all(`
     SELECT
       i.id as payment_id,
       i.col1 as supplier_name,
@@ -2147,14 +2275,15 @@ async function getSupplierStatement(id, name) {
       AND TRIM(LOWER(i.col1)) = TRIM(LOWER(?))
       AND COALESCE(i.amount1, 0) > 0
     ORDER BY s.sheet_date ASC, i.id ASC
-  `, [supplierName]);
+  `, [supplierName]) : [];
 
   const transactions = [];
 
-  // 1. Initial Opening balance entry
+  // 1. Initial Opening balance entry (supports positive or negative carried balance)
   if (openingBalance !== 0) {
     transactions.push({
-      id: 'op_' + supplierId,
+      id: 'op_' + (supplierId || 0),
+      raw_id: 0,
       date: '-',
       type: 'opening',
       invoice_number: '-',
@@ -2172,15 +2301,16 @@ async function getSupplierStatement(id, name) {
   for (const inv of invoices) {
     transactions.push({
       id: inv.id,
+      raw_id: Number(inv.id) || 0,
       date: inv.invoice_date || '-',
       type: 'invoice',
-      invoice_number: inv.invoice_number || '-',
+      invoice_number: String(inv.invoice_number || '').trim() || '-',
       opening_balance: 0,
-      invoice_amount: Number(inv.invoice_amount || 0),
-      discount_amount: Number(inv.discount_amount || 0),
-      return_amount: Number(inv.return_amount || 0),
-      paid_amount: Number(inv.paid_amount || 0),
-      notes: inv.notes || '',
+      invoice_amount: roundSupplierMoney(inv.invoice_amount),
+      discount_amount: roundSupplierMoney(inv.discount_amount),
+      return_amount: roundSupplierMoney(inv.return_amount),
+      paid_amount: roundSupplierMoney(inv.paid_amount),
+      notes: String(inv.notes || '').trim(),
       can_delete: true
     });
   }
@@ -2189,27 +2319,32 @@ async function getSupplierStatement(id, name) {
   for (const p of payments) {
     transactions.push({
       id: 'pay_' + p.payment_id,
+      raw_id: Number(p.payment_id) || 0,
       date: p.date || '-',
+      sheet_date: p.date || '',
       type: 'payment',
       invoice_number: '-',
       opening_balance: 0,
       invoice_amount: 0,
       discount_amount: 0,
       return_amount: 0,
-      paid_amount: Number(p.amount || 0),
+      paid_amount: roundSupplierMoney(p.amount),
       notes: `دفعة مسددة من دفتر اليومية (${p.payment_channel || 'صندوق'}${p.day_name ? ` - ${p.day_name}` : ''})`,
       can_delete: false
     });
   }
 
-  // Sort transactions chronologically
+  // Sort transactions chronologically with deterministic tie-breaking (opening -> date -> invoice before payment -> id)
   transactions.sort((a, b) => {
     if (a.type === 'opening') return -1;
     if (b.type === 'opening') return 1;
-    return (a.date || '').localeCompare(b.date || '');
+    const dateCmp = String(a.date || '').localeCompare(String(b.date || ''));
+    if (dateCmp !== 0) return dateCmp;
+    if (a.type !== b.type) return a.type === 'invoice' ? -1 : 1;
+    return (a.raw_id || 0) - (b.raw_id || 0);
   });
 
-  // Calculate running balance and totals
+  // Calculate running balance and totals with exact 2-decimal rounding
   let running = 0;
   let totalInvoices = 0;
   let totalDiscounts = 0;
@@ -2219,23 +2354,25 @@ async function getSupplierStatement(id, name) {
 
   for (const tx of transactions) {
     if (tx.type === 'opening') {
-      running += tx.opening_balance;
+      running = roundSupplierMoney(running + tx.opening_balance);
     } else {
-      if (tx.invoice_amount > 0 || (tx.invoice_number && tx.invoice_number !== '-')) {
+      if (tx.type === 'invoice' && (tx.invoice_amount > 0 || (tx.invoice_number && tx.invoice_number !== '-'))) {
         invoiceCount++;
       }
-      totalInvoices += tx.invoice_amount;
-      totalDiscounts += tx.discount_amount;
-      totalReturns += tx.return_amount;
-      totalPaid += tx.paid_amount;
-      running += (tx.invoice_amount - tx.discount_amount - tx.return_amount - tx.paid_amount);
+      totalInvoices = roundSupplierMoney(totalInvoices + tx.invoice_amount);
+      totalDiscounts = roundSupplierMoney(totalDiscounts + tx.discount_amount);
+      totalReturns = roundSupplierMoney(totalReturns + tx.return_amount);
+      totalPaid = roundSupplierMoney(totalPaid + tx.paid_amount);
+      running = roundSupplierMoney(
+        running + tx.invoice_amount - tx.discount_amount - tx.return_amount - tx.paid_amount
+      );
     }
-    tx.running_balance = Math.round(running * 100) / 100;
+    tx.running_balance = running;
   }
 
-  const netBalance = Math.round((openingBalance + totalInvoices - totalDiscounts - totalReturns - totalPaid) * 100) / 100;
+  const netBalance = roundSupplierMoney(openingBalance + totalInvoices - totalDiscounts - totalReturns - totalPaid);
 
-  return {
+  const statementPayload = {
     supplier: {
       id: supplierId,
       name: supplierName,
@@ -2243,59 +2380,133 @@ async function getSupplierStatement(id, name) {
     },
     kpis: {
       opening_balance: openingBalance,
-      total_invoices: Math.round(totalInvoices * 100) / 100,
+      total_invoices: totalInvoices,
       invoice_count: invoiceCount,
-      total_discounts: Math.round(totalDiscounts * 100) / 100,
-      total_returns: Math.round(totalReturns * 100) / 100,
-      total_paid: Math.round(totalPaid * 100) / 100,
+      total_discounts: totalDiscounts,
+      total_returns: totalReturns,
+      total_paid: totalPaid,
       net_balance: netBalance
     },
     transactions
+  };
+
+  return {
+    ...statementPayload,
+    statement: statementPayload
   };
 }
 
 async function createSupplierInvoice(data) {
   await initSchema();
-  const supplierId = data.supplier_id ? parseInt(data.supplier_id, 10) : null;
-  const supplierName = String(data.supplier_name || '').trim();
-  const invoiceDate = String(data.invoice_date || '').trim() || new Date().toISOString().split('T')[0];
-  const invoiceNumber = String(data.invoice_number || '').trim();
-  const invoiceAmount = Number(data.invoice_amount || 0);
-  const discountAmount = Number(data.discount_amount || 0);
-  const returnAmount = Number(data.return_amount || 0);
-  const paidAmount = Number(data.paid_amount || 0);
-  const notes = String(data.notes || '').trim();
+  const parsedId = data?.supplier_id !== undefined && data?.supplier_id !== '' ? parseInt(data.supplier_id, 10) : NaN;
+  let supplierId = Number.isInteger(parsedId) && parsedId > 0 ? parsedId : null;
+  let supplierName = String(data?.supplier_name || '').trim();
+
+  // Resolve supplier contact so supplier_id & supplier_name are always synced
+  let contact = null;
+  if (supplierId) {
+    contact = await get("SELECT * FROM contacts WHERE id = ? AND type = 'supplier'", [supplierId]);
+  }
+  if (!contact && supplierName) {
+    contact = await get("SELECT * FROM contacts WHERE TRIM(LOWER(name)) = TRIM(LOWER(?)) AND type = 'supplier'", [supplierName]);
+  }
+  if (!contact && supplierName) {
+    contact = await createSupplier({ name: supplierName });
+  }
+  if (!contact) {
+    throw new Error('يرجى تحديد المورد قبل إضافة الفاتورة');
+  }
+  supplierId = Number(contact.id);
+  supplierName = String(contact.name || supplierName).trim();
+
+  const invoiceDate = String(data?.invoice_date || '').trim() || new Date().toISOString().split('T')[0];
+  const invoiceNumber = String(data?.invoice_number || '').trim();
+  const rawInvoice = Number(data?.invoice_amount || 0);
+  const rawDiscount = Number(data?.discount_amount || 0);
+  const rawReturn = Number(data?.return_amount || 0);
+  const rawPaid = Number(data?.paid_amount || 0);
+
+  if ([rawInvoice, rawDiscount, rawReturn, rawPaid].some(v => Number.isNaN(v) || v < 0)) {
+    throw new Error('يجب أن تكون القيم المالية أرقاماً غير سالبة');
+  }
+
+  const invoiceAmount = roundSupplierMoney(rawInvoice);
+  const discountAmount = roundSupplierMoney(rawDiscount);
+  const returnAmount = roundSupplierMoney(rawReturn);
+  const paidAmount = roundSupplierMoney(rawPaid);
+  const notes = String(data?.notes || '').trim();
+
+  if (invoiceAmount === 0 && discountAmount === 0 && returnAmount === 0 && paidAmount === 0) {
+    throw new Error('يرجى إدخال قيمة واحدة على الأقل (قيمة الفاتورة، الخصم، المرتجعات، أو المبلغ المسدد)');
+  }
 
   const res = await run(
     `INSERT INTO supplier_invoices (supplier_id, supplier_name, invoice_date, invoice_number, invoice_amount, discount_amount, return_amount, paid_amount, notes)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [supplierId, supplierName, invoiceDate, invoiceNumber, invoiceAmount, discountAmount, returnAmount, paidAmount, notes]
   );
-  return { id: res.lastInsertRowid, ...data };
+  return {
+    id: res.lastInsertRowid,
+    supplier_id: supplierId,
+    supplier_name: supplierName,
+    invoice_date: invoiceDate,
+    invoice_number: invoiceNumber,
+    invoice_amount: invoiceAmount,
+    discount_amount: discountAmount,
+    return_amount: returnAmount,
+    paid_amount: paidAmount,
+    notes
+  };
 }
 
 async function deleteSupplierInvoice(id) {
   await initSchema();
-  await run("DELETE FROM supplier_invoices WHERE id = ?", [id]);
+  const numericId = parseInt(id, 10);
+  if (!Number.isInteger(numericId) || numericId <= 0) {
+    throw new Error('معرف الفاتورة غير صالح');
+  }
+  await run("DELETE FROM supplier_invoices WHERE id = ?", [numericId]);
   return { success: true };
 }
 
-async function deleteSupplier(id) {
+async function deleteSupplier(id, supplierName = '') {
   await initSchema();
-  // Check if it's a contact
-  const contact = await get("SELECT * FROM contacts WHERE id = ? AND type = 'supplier'", [id]);
-  if (contact) {
-    const trimmed = String(contact.name || '').trim();
-    if (trimmed) {
-      await run("DELETE FROM daily_sheet_items WHERE category IN ('supplier_payment', 'supplier_payments') AND col1 = ?", [trimmed]);
+  const parsedId = parseInt(id, 10);
+  const validId = Number.isInteger(parsedId) && parsedId > 0 ? parsedId : null;
+  const cleanName = String(supplierName || '').trim();
+
+  if (validId) {
+    const contact = await get("SELECT * FROM contacts WHERE id = ? AND type = 'supplier'", [validId]);
+    if (contact) {
+      const trimmed = String(contact.name || '').trim();
+      if (trimmed) {
+        await run(
+          "DELETE FROM supplier_invoices WHERE supplier_id = ? OR TRIM(LOWER(supplier_name)) = TRIM(LOWER(?))",
+          [validId, trimmed]
+        );
+        await run(
+          "DELETE FROM daily_sheet_items WHERE category IN ('supplier_payment', 'supplier_payments') AND TRIM(LOWER(col1)) = TRIM(LOWER(?))",
+          [trimmed]
+        );
+      } else {
+        await run("DELETE FROM supplier_invoices WHERE supplier_id = ?", [validId]);
+      }
+      await run("DELETE FROM contacts WHERE id = ? AND type = 'supplier'", [validId]);
+      return { success: true };
     }
-    await run("DELETE FROM contacts WHERE id = ? AND type = 'supplier'", [id]);
+  }
+
+  if (cleanName) {
+    await run("DELETE FROM supplier_invoices WHERE TRIM(LOWER(supplier_name)) = TRIM(LOWER(?))", [cleanName]);
+    await run(
+      "DELETE FROM daily_sheet_items WHERE category IN ('supplier_payment', 'supplier_payments') AND TRIM(LOWER(col1)) = TRIM(LOWER(?))",
+      [cleanName]
+    );
+    await run("DELETE FROM contacts WHERE type = 'supplier' AND TRIM(LOWER(name)) = TRIM(LOWER(?))", [cleanName]);
     return { success: true };
   }
-  // If it's a daily sheet payment item
-  await run("DELETE FROM daily_sheet_items WHERE id = ? AND category IN ('supplier_payment', 'supplier_payments')", [id]);
-  await run("DELETE FROM contacts WHERE id = ? AND type = 'supplier'", [id]);
-  return { success: true };
+
+  return { success: false };
 }
 
 async function getEmployeesList() {

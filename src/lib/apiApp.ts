@@ -189,16 +189,48 @@ app.get('/api/modules/expenses-summary', async (c) => c.json(await db.getExpense
 app.post('/api/modules/expenses', async (c) => c.json(await db.createExpenseRecord(await c.req.json()), 201));
 app.delete('/api/modules/expenses/:id', async (c) => c.json(await db.deleteExpenseRecord(parseInt(c.req.param('id'), 10))));
 app.get('/api/modules/suppliers', async (c) => c.json(await db.getSuppliersList()));
-app.post('/api/modules/suppliers', async (c) => c.json(await db.createSupplier(await c.req.json()), 201));
-app.put('/api/modules/suppliers/:id', async (c) => c.json(await db.updateSupplier(parseInt(c.req.param('id'), 10), await c.req.json())));
+app.post('/api/modules/suppliers', async (c) => {
+  try {
+    return c.json(await db.createSupplier(await c.req.json()), 201);
+  } catch (err) {
+    return c.json({ error: err.message || 'تعذر إضافة المورد' }, 400);
+  }
+});
+app.put('/api/modules/suppliers/:id', async (c) => {
+  try {
+    return c.json(await db.updateSupplier(parseInt(c.req.param('id'), 10), await c.req.json()));
+  } catch (err) {
+    return c.json({ error: err.message || 'تعذر تحديث بيانات المورد' }, 400);
+  }
+});
 app.get('/api/modules/suppliers/:id/statement', async (c) => {
   const id = parseInt(c.req.param('id'), 10);
   const name = c.req.query('name') || '';
   return c.json(await db.getSupplierStatement(id, name));
 });
-app.post('/api/modules/suppliers/invoices', async (c) => c.json(await db.createSupplierInvoice(await c.req.json()), 201));
-app.delete('/api/modules/suppliers/invoices/:id', async (c) => c.json(await db.deleteSupplierInvoice(parseInt(c.req.param('id'), 10))));
-app.delete('/api/modules/suppliers/:id', async (c) => c.json(await db.deleteSupplier(parseInt(c.req.param('id'), 10))));
+app.post('/api/modules/suppliers/invoices', async (c) => {
+  try {
+    return c.json(await db.createSupplierInvoice(await c.req.json()), 201);
+  } catch (err) {
+    return c.json({ error: err.message || 'تعذر حفظ الفاتورة' }, 400);
+  }
+});
+app.delete('/api/modules/suppliers/invoices/:id', async (c) => {
+  try {
+    return c.json(await db.deleteSupplierInvoice(parseInt(c.req.param('id'), 10)));
+  } catch (err) {
+    return c.json({ error: err.message || 'تعذر حذف الفاتورة' }, 400);
+  }
+});
+app.delete('/api/modules/suppliers/:id', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    const name = c.req.query('name') || '';
+    return c.json(await db.deleteSupplier(id, name));
+  } catch (err) {
+    return c.json({ error: err.message || 'تعذر حذف المورد' }, 400);
+  }
+});
 app.get('/api/modules/employees', async (c) => c.json(await db.getEmployeesList()));
 app.get('/api/modules/employees/:id/statement', async (c) => {
   const id = parseInt(c.req.param('id'), 10);

@@ -622,6 +622,42 @@ window.deleteExpenseItem = async function(id: number) {
 let rawSuppliersData: any[] = [];
 let suppliersFilterPeriod: string = 'all';
 
+function roundSupplier2(val: any): number {
+  const num = Math.round((Number(val) || 0) * 100) / 100;
+  return Math.abs(num) < 0.005 ? 0 : num;
+}
+
+function formatLocalDateSafe(dt: Date): string {
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function notifyToastSafe(msg: string) {
+  if (typeof (window as any).showToast === 'function') {
+    (window as any).showToast(msg);
+  }
+}
+
+function openModalSafe(modalId: string) {
+  if (typeof (window as any).openModal === 'function') {
+    (window as any).openModal(modalId);
+  } else {
+    const m = document.getElementById(modalId);
+    if (m) m.classList.add('open');
+  }
+}
+
+function closeModalSafe(modalId: string) {
+  if (typeof (window as any).closeModal === 'function') {
+    (window as any).closeModal(modalId);
+  } else {
+    const m = document.getElementById(modalId);
+    if (m) m.classList.remove('open');
+  }
+}
+
 async function loadSuppliersTab() {
   try {
     const res = await fetch('/api/modules/suppliers');
@@ -632,13 +668,38 @@ async function loadSuppliersTab() {
     populateSuppliersFilterDropdowns(rawSuppliersData);
     renderSuppliersNavTabs(rawSuppliersData);
     applySuppliersFilters();
+
+    const detailEl = document.getElementById('supplierDetailView');
+    if (detailEl && detailEl.style.display !== 'none' && (activeSupplierStatementId || activeSupplierStatementName)) {
+      await loadSupplierStatement(activeSupplierStatementId, activeSupplierStatementName);
+    }
   } catch (err) {
     console.error('Error loading suppliers:', err);
   }
 }
 
 function populateSuppliersFilterDropdowns(list: any[]) {
-  const suppSelect = document.getElementById('suppFilterSupplier') as HTMLSelectElement;
+  const suppSelect = document.getElementById('suppFilterSupplier') as HTMLSelectElement | null;
+  if (!suppSelect) return;
+
+  const currentVal = suppSelect.value || 'all';
+  const uniqueNames = Array.from(
+    new Set(
+      (Array.isArray(list) ? list : [])
+        .map((s: any) => String(s?.name || '').trim())
+        .filter(Boolean)
+    )
+  ).sort((a, b) => a.localeCompare(b, 'ar'));
+
+  let html = '<option value="all">كل الموردين والشركات</option>';
+  uniqueNames.forEach(name => {
+    const selected = name === currentVal ? ' selected' : '';
+    html += `<option value="${escapeHtml(name)}"${selected}>${escapeHtml(name)}</option>`;
+  });
+  suppSelect.innerHTML = html;
+  if (currentVal !== 'all' && uniqueNames.includes(currentVal)) {
+    suppSelect.value = currentVal;
+  }
 }
 
 function setSuppliersQuickDate(period: string, btnEl?: HTMLElement) {
@@ -672,8 +733,8 @@ function setSuppliersQuickDate(period: string, btnEl?: HTMLElement) {
   } else if (period === 'last_30') {
     const past = new Date();
     past.setDate(past.getDate() - 30);
-    fromInput.value = formatLocalDate(past);
-    toInput.value = formatLocalDate(now);
+    fromInput.value = formatLocalDateSafe(past);
+    toInput.value = formatLocalDateSafe(now);
   } else if (period === 'this_year') {
     fromInput.value = `${y}-01-01`;
     toInput.value = `${y}-12-31`;
@@ -709,120 +770,279 @@ function applySuppliersFilters() {
   const toVal = (document.getElementById('suppFilterTo') as HTMLInputElement)?.value || '';
   const suppVal = (document.getElementById('suppFilterSupplier') as HTMLSelectElement)?.value || 'all';
   const searchVal = ((document.getElementById('suppFilterSearch') as HTMLInputElement)?.value || '').trim().toLowerCase();
+  const hasDateFilter = Boolean(fromVal || toVal);
 
-  const filtered = rawSuppliersData.filter(s => {
+  const filtered: any[] = [];
+
+  (Array.isArray(rawSuppliersData) ? rawSuppliersData : []).forEach((s: any) => {
+    const cleanName = String(s?.name || '').trim();
+    if (!cleanName) return;
+
     // Search query
-    if (searchVal) {
-      const name = String(s.name || '').toLowerCase();
-      if (!name.includes(searchVal)) return false;
-    }
+    if (searchVal && !cleanName.toLowerCase().includes(searchVal)) return;
 
     // Supplier dropdown
-    if (suppVal !== 'all') {
-      if (String(s.name || '').trim() !== suppVal) return false;
+    if (suppVal !== 'all' && cleanName !== suppVal) return;
+
+    const opening = roundSupplier2(s.opening_balance);
+    const movements = Array.isArray(s.movements) ? s.movements : [];
+
+    if (!hasDateFilter) {
+      const totalInvoices = roundSupplier2(s.total_invoices);
+      const totalDiscounts = roundSupplier2(s.total_discounts);
+      const totalReturns = roundSupplier2(s.total_returns);
+      const totalPaid = roundSupplier2(s.total_paid);
+      const netBalance = roundSupplier2(opening + totalInvoices - totalDiscounts - totalReturns - totalPaid);
+
+      filtered.push({
+        ...s,
+        name: cleanName,
+        opening_balance: opening,
+        total_invoices: totalInvoices,
+        total_discounts: totalDiscounts,
+        total_returns: totalReturns,
+        total_paid: totalPaid,
+        payments_count: Number(s.payments_count || 0),
+        net_balance: netBalance,
+        payment_date: s.payment_date || '-',
+        day_name: s.day_name || ''
+      });
+      return;
     }
 
-    // Date range
-    const payDate = s.payment_date && s.payment_date !== '-' ? s.payment_date : '';
-    if (fromVal && payDate && payDate < fromVal) return false;
-    if (toVal && payDate && payDate > toVal) return false;
+    // With date range filter: calculate exact prior delta + in-range period totals
+    let priorDelta = 0;
+    let periodInvoices = 0;
+    let periodDiscounts = 0;
+    let periodReturns = 0;
+    let periodPaid = 0;
+    let periodPaymentsCount = 0;
+    let lastPayDate = '-';
+    let lastPayDay = '';
+    let matchedCount = 0;
 
-    return true;
+    movements.forEach((m: any) => {
+      const mDate = String(m?.date || '').trim();
+      const invAmt = roundSupplier2(m?.invoice_amount);
+      const discAmt = roundSupplier2(m?.discount_amount);
+      const retAmt = roundSupplier2(m?.return_amount);
+      const paidAmt = roundSupplier2(m?.paid_amount);
+
+      if (fromVal && mDate && mDate < fromVal) {
+        priorDelta = roundSupplier2(priorDelta + invAmt - discAmt - retAmt - paidAmt);
+        return;
+      }
+      if (toVal && mDate && mDate > toVal) {
+        return;
+      }
+      if (!mDate) return;
+
+      matchedCount++;
+      periodInvoices = roundSupplier2(periodInvoices + invAmt);
+      periodDiscounts = roundSupplier2(periodDiscounts + discAmt);
+      periodReturns = roundSupplier2(periodReturns + retAmt);
+      periodPaid = roundSupplier2(periodPaid + paidAmt);
+      if (paidAmt > 0) {
+        periodPaymentsCount++;
+        if (lastPayDate === '-' || mDate >= lastPayDate) {
+          lastPayDate = mDate;
+          lastPayDay = String(m?.day_name || '').trim();
+        }
+      }
+    });
+
+    if (matchedCount === 0) return;
+
+    const closingBalance = roundSupplier2(
+      opening + priorDelta + periodInvoices - periodDiscounts - periodReturns - periodPaid
+    );
+
+    filtered.push({
+      ...s,
+      name: cleanName,
+      opening_balance: opening,
+      total_invoices: periodInvoices,
+      total_discounts: periodDiscounts,
+      total_returns: periodReturns,
+      total_paid: periodPaid,
+      payments_count: periodPaymentsCount,
+      net_balance: closingBalance,
+      payment_date: lastPayDate,
+      day_name: lastPayDay
+    });
   });
 
   renderSuppliersFilteredView(filtered);
 }
 (window as any).applySuppliersFilters = applySuppliersFilters;
 
-window.updateSupplierOpeningBalance = async function(id, val) {
-  if (!id) return;
-  const num = parseFloat(val) || 0;
+window.updateSupplierOpeningBalance = async function(id, val, supplierName = '') {
+  const num = roundSupplier2(parseFloat(val));
   try {
-    const res = await fetch(`/api/modules/suppliers/${id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ opening_balance: num })
-    });
-    if (res.ok) {
-      showToast('تم حفظ الرصيد المدور للمورد بنجاح');
-      loadSuppliersTab();
+    let res;
+    if (id && Number(id) > 0) {
+      res = await fetch(`/api/modules/suppliers/${id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ opening_balance: num })
+      });
+    } else if (supplierName) {
+      res = await fetch('/api/modules/suppliers', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: supplierName, opening_balance: num })
+      });
     } else {
-      alert('فشل حفظ الرصيد المدور');
+      return;
+    }
+
+    if (res.ok) {
+      notifyToastSafe('تم حفظ الرصيد المدور للمورد بنجاح');
+      await loadSuppliersTab();
+    } else {
+      const errData = await res.json().catch(() => ({}));
+      alert(errData.error || 'فشل حفظ الرصيد المدور');
     }
   } catch (e) {
     console.error('Error updating supplier opening balance:', e);
+    alert('تعذر حفظ الرصيد المدور');
+  }
+};
+
+window.deleteSupplierRecord = async function(id, supplierName = '') {
+  const label = supplierName ? `المورد "${supplierName}"` : 'هذا المورد';
+  if (!confirm(`هل أنت متأكد من حذف ${label} مع كافة فواتيره ودفعاته المسجلة؟`)) return;
+  try {
+    const query = supplierName ? `?name=${encodeURIComponent(supplierName)}` : '';
+    const res = await fetch(`/api/modules/suppliers/${id || 0}${query}`, { method: 'DELETE' });
+    if (res.ok) {
+      notifyToastSafe('تم حذف المورد بنجاح');
+      if (
+        (id && Number(activeSupplierStatementId) === Number(id)) ||
+        (supplierName && activeSupplierStatementName.trim().toLowerCase() === String(supplierName).trim().toLowerCase())
+      ) {
+        showSuppliersOverview();
+      }
+      await loadSuppliersTab();
+    } else {
+      const errData = await res.json().catch(() => ({}));
+      alert(errData.error || 'تعذر حذف المورد');
+    }
+  } catch (err) {
+    console.error('Error deleting supplier:', err);
+    alert('حدث خطأ أثناء حذف المورد');
   }
 };
 
 function renderSuppliersFilteredView(filtered: any[]) {
-  const uniqueSuppliers = new Set(filtered.map((s: any) => String(s.name || '').trim()).filter(Boolean));
+  let totalOpening = 0;
+  let totalInvoices = 0;
+  let totalDiscounts = 0;
+  let totalReturns = 0;
   let totalPaid = 0;
   let paymentsCount = 0;
-  const seenSuppliersForOpening = new Set();
-  let totalOpening = 0;
+  let totalNetBalance = 0;
 
   filtered.forEach(s => {
-    const paid = Number(s.total_paid || 0);
-    totalPaid += paid;
-    if (paid > 0 || (s.payment_date && s.payment_date !== '-')) {
-      paymentsCount++;
-    }
-    const suppName = String(s.name || '').trim();
-    if (suppName && !seenSuppliersForOpening.has(suppName)) {
-      seenSuppliersForOpening.add(suppName);
-      totalOpening += Number(s.opening_balance || 0);
-    }
+    totalOpening = roundSupplier2(totalOpening + (Number(s.opening_balance) || 0));
+    totalInvoices = roundSupplier2(totalInvoices + (Number(s.total_invoices) || 0));
+    totalDiscounts = roundSupplier2(totalDiscounts + (Number(s.total_discounts) || 0));
+    totalReturns = roundSupplier2(totalReturns + (Number(s.total_returns) || 0));
+    totalPaid = roundSupplier2(totalPaid + (Number(s.total_paid) || 0));
+    paymentsCount += Number(s.payments_count || 0);
+    totalNetBalance = roundSupplier2(totalNetBalance + (Number(s.net_balance) || 0));
   });
 
   const kpiTotalEl = document.getElementById('suppKpiTotal');
   const kpiOpeningEl = document.getElementById('suppKpiTotalOpening');
+  const kpiInvoicesEl = document.getElementById('suppKpiTotalInvoices');
   const kpiCountEl = document.getElementById('suppKpiCount');
   const kpiPaidEl = document.getElementById('suppKpiTotalPaid');
+  const kpiNetEl = document.getElementById('suppKpiNetBalance');
 
-  if (kpiTotalEl) kpiTotalEl.textContent = String(uniqueSuppliers.size);
+  if (kpiTotalEl) kpiTotalEl.textContent = String(filtered.length);
   if (kpiOpeningEl) kpiOpeningEl.textContent = formatCurrency(totalOpening);
+  if (kpiInvoicesEl) kpiInvoicesEl.textContent = formatCurrency(totalInvoices);
   if (kpiCountEl) kpiCountEl.textContent = String(paymentsCount);
   if (kpiPaidEl) kpiPaidEl.textContent = formatCurrency(totalPaid);
+  if (kpiNetEl) {
+    kpiNetEl.textContent = formatCurrency(totalNetBalance);
+    kpiNetEl.style.color = totalNetBalance > 0 ? '#b91c1c' : (totalNetBalance < 0 ? '#059669' : '#475569');
+  }
 
   const tbody = document.getElementById('suppliersTableBody');
+  const tfoot = document.getElementById('suppliersTableFoot');
   if (!tbody) return;
 
   if (filtered.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; padding:2rem; color:#64748b; font-weight:700;">لا توجد سجلات موردين مطابقة للفلاتر الحالية. (<span style="color:#2563eb; cursor:pointer;" onclick="resetSuppliersFilters()">إلغاء الفلاتر</span>)</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; padding:2rem; color:#64748b; font-weight:700;">لا توجد سجلات موردين مطابقة للفلاتر الحالية. (<span style="color:#2563eb; cursor:pointer;" onclick="resetSuppliersFilters()">إلغاء الفلاتر</span>)</td></tr>';
+    if (tfoot) tfoot.innerHTML = '';
     return;
   }
 
   tbody.innerHTML = '';
   filtered.forEach(s => {
     const tr = document.createElement('tr');
-    const deleteId = s.payment_id || s.id;
+    const safeNameAttr = escapeHtml(s.name).replace(/'/g, '&#39;');
     const dateDisplay = s.payment_date && s.payment_date !== '-'
-      ? `${s.payment_date}${s.day_name ? ` <span style="color:#64748b; font-size:0.78rem;">(${s.day_name})</span>` : ''}`
+      ? `${s.payment_date}${s.day_name ? ` <span style="color:#64748b; font-size:0.78rem;">(${escapeHtml(s.day_name)})</span>` : ''}`
       : '<span style="color:#94a3b8;">-</span>';
-    
-    const openingInputHtml = s.id ? `
+
+    const discRetTotal = roundSupplier2((Number(s.total_discounts) || 0) + (Number(s.total_returns) || 0));
+    const discRetTitle = discRetTotal > 0
+      ? `title="خصم: ${formatCurrency(s.total_discounts)} | مرتجعات: ${formatCurrency(s.total_returns)}"`
+      : '';
+    const netBal = roundSupplier2(s.net_balance);
+    const netColor = netBal > 0 ? '#b91c1c' : (netBal < 0 ? '#059669' : '#475569');
+
+    const openingInputHtml = `
       <input type="number" step="any" class="table-input" style="width: 120px; text-align: center; font-weight: 800; color: #b45309; background: #fffbeb; border: 1px solid #fde68a; border-radius: 6px; padding: 3px 6px;"
-             value="${s.opening_balance || 0}"
+             value="${Number(s.opening_balance || 0)}"
              placeholder="0.00"
              title="انقر لتعديل الرصيد المدور من سنوات سابقة"
-             onchange="updateSupplierOpeningBalance(${s.id}, this.value)" />
-    ` : `
-      <span style="font-weight:700; color:#b45309;">${formatCurrency(s.opening_balance || 0)}</span>
+             onchange="updateSupplierOpeningBalance(${s.id || 0}, this.value, '${safeNameAttr}')" />
     `;
 
     tr.innerHTML = `
-      <td style="text-align:center; font-weight:800; color:#1e293b; font-size:0.92rem;">${s.name}</td>
+      <td style="text-align:center; font-weight:800; color:#1e3a8a; font-size:0.92rem;">
+        <a href="javascript:void(0)" onclick="openSupplierStatementPage(${s.id || 0}, '${safeNameAttr}')" style="color:#1d4ed8; text-decoration:underline; cursor:pointer;" title="فتح كشف حساب المورد">
+          ${escapeHtml(s.name)}
+        </a>
+      </td>
       <td style="text-align:center;">${openingInputHtml}</td>
+      <td style="text-align:center; font-weight:700; color:${Number(s.total_invoices) > 0 ? '#1d4ed8' : '#94a3b8'};">${formatCurrency(s.total_invoices)}</td>
+      <td style="text-align:center; font-weight:700; color:${discRetTotal > 0 ? '#059669' : '#94a3b8'};" ${discRetTitle}>${formatCurrency(discRetTotal)}</td>
       <td style="text-align:center; font-weight:600; white-space:nowrap;">${dateDisplay}</td>
-      <td style="text-align:center; font-weight:800; color:#2563eb; font-size:0.95rem;">${formatCurrency(s.total_paid)}</td>
-      <td style="text-align:center;">
-        <button class="btn-del-row" title="حذف" onclick="deleteModuleItem('/api/modules/suppliers/${deleteId}', loadSuppliersTab)">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18m-2 0v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6m3 0V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
-        </button>
+      <td style="text-align:center; font-weight:800; color:${Number(s.total_paid) > 0 ? '#0891b2' : '#94a3b8'}; font-size:0.92rem;">${formatCurrency(s.total_paid)}</td>
+      <td style="text-align:center; font-weight:900; color:${netColor}; direction:ltr; font-size:0.95rem;">${formatCurrency(netBal)}</td>
+      <td style="text-align:center; white-space:nowrap;">
+        <div style="display:inline-flex; align-items:center; justify-content:center; gap:6px;">
+          <button type="button" class="btn btn-secondary btn-sm" style="padding:2px 7px; font-size:0.74rem; color:#1d4ed8; border-color:#bfdbfe; background:#eff6ff;" title="فتح كشف الحساب" onclick="openSupplierStatementPage(${s.id || 0}, '${safeNameAttr}')">كشف</button>
+          <button type="button" class="btn-del-row" title="حذف المورد" onclick="deleteSupplierRecord(${s.id || 0}, '${safeNameAttr}')">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18m-2 0v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6m3 0V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+          </button>
+        </div>
       </td>
     `;
     tbody.appendChild(tr);
   });
+
+  if (tfoot) {
+    const totalDiscRet = roundSupplier2(totalDiscounts + totalReturns);
+    const footNetColor = totalNetBalance > 0 ? '#b91c1c' : (totalNetBalance < 0 ? '#059669' : '#1e293b');
+    tfoot.innerHTML = `
+      <tr style="background:#f1f5f9; font-weight:900; border-top:2px solid #cbd5e1;">
+        <td style="text-align:center; color:#0f172a;">الإجمالي (${filtered.length} مورد)</td>
+        <td style="text-align:center; color:#b45309; direction:ltr;">${formatCurrency(totalOpening)}</td>
+        <td style="text-align:center; color:#1d4ed8; direction:ltr;">${formatCurrency(totalInvoices)}</td>
+        <td style="text-align:center; color:#059669; direction:ltr;" title="خصم: ${formatCurrency(totalDiscounts)} | مرتجعات: ${formatCurrency(totalReturns)}">${formatCurrency(totalDiscRet)}</td>
+        <td style="text-align:center; color:#64748b;">${paymentsCount} دفعة</td>
+        <td style="text-align:center; color:#0891b2; direction:ltr;">${formatCurrency(totalPaid)}</td>
+        <td style="text-align:center; color:${footNetColor}; direction:ltr; font-size:0.98rem;">${formatCurrency(totalNetBalance)}</td>
+        <td></td>
+      </tr>
+    `;
+  }
 }
 
 function syncSuppliersPageToDailyDropdown(suppliersList: any[]) {
@@ -857,12 +1077,12 @@ fetch('/api/modules/suppliers')
         if (rawLegacy) {
           const parsed = JSON.parse(rawLegacy);
           if (Array.isArray(parsed?.suppliers) && parsed.suppliers.length > 0) {
-            const currentNames = new Set(sups.map((s: any) => String(s?.name || '').trim()));
+            const currentNames = new Set(sups.map((s: any) => String(s?.name || '').trim().toLowerCase()));
             let newlyAdded = false;
             for (const leg of parsed.suppliers) {
               const name = String(leg || '').trim();
-              if (name && !currentNames.has(name)) {
-                currentNames.add(name);
+              if (name && !currentNames.has(name.toLowerCase())) {
+                currentNames.add(name.toLowerCase());
                 try {
                   await fetch('/api/modules/suppliers', {
                     method: 'POST',
@@ -896,7 +1116,20 @@ function renderSuppliersNavTabs(suppliers: any[]) {
   if (!tabsContainer) return;
   tabsContainer.innerHTML = '';
 
-  const list = Array.isArray(suppliers) ? suppliers : [];
+  // Deduplicate defensively by normalized supplier name
+  const uniqueMap = new Map<string, any>();
+  (Array.isArray(suppliers) ? suppliers : []).forEach((s: any) => {
+    const cleanName = String(s?.name || '').trim();
+    if (!cleanName) return;
+    const key = cleanName.toLowerCase();
+    if (!uniqueMap.has(key)) {
+      uniqueMap.set(key, { id: s.id || 0, name: cleanName });
+    } else if (!uniqueMap.get(key).id && s.id) {
+      uniqueMap.get(key).id = s.id;
+    }
+  });
+  const list = Array.from(uniqueMap.values()).sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+
   if (countEl) countEl.textContent = `(${list.length} مورد مسجل)`;
 
   if (list.length === 0) {
@@ -904,20 +1137,24 @@ function renderSuppliersNavTabs(suppliers: any[]) {
     return;
   }
 
-  // إضافة زر "جميع الموردين"
+  // زر "جدول جميع الموردين"
+  const isOverviewActive = !activeSupplierStatementName;
   const allBtn = document.createElement('button');
   allBtn.type = 'button';
   allBtn.className = 'btn btn-secondary btn-sm';
-  allBtn.style.cssText = 'padding: 5px 12px; font-size: 0.82rem; font-weight: 700; border-radius: 6px; background: #f8fafc; border: 1px solid #cbd5e1; color: #334155;';
+  allBtn.style.cssText = isOverviewActive
+    ? 'padding: 5px 12px; font-size: 0.82rem; font-weight: 800; border-radius: 6px; background: #1e3a8a; border: 1px solid #1e3a8a; color: #ffffff; box-shadow: 0 1px 3px rgba(30,58,138,0.25);'
+    : 'padding: 5px 12px; font-size: 0.82rem; font-weight: 700; border-radius: 6px; background: #f8fafc; border: 1px solid #cbd5e1; color: #334155;';
   allBtn.innerHTML = '📋 جدول جميع الموردين';
   allBtn.onclick = () => showSuppliersOverview();
   tabsContainer.appendChild(allBtn);
 
+  const activeKey = activeSupplierStatementName.trim().toLowerCase();
   list.forEach(s => {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'btn btn-sm';
-    const isCurrent = activeSupplierStatementName === s.name;
+    const isCurrent = activeKey !== '' && activeKey === s.name.toLowerCase();
     btn.style.cssText = isCurrent
       ? 'padding: 5px 12px; font-size: 0.82rem; font-weight: 800; border-radius: 6px; background: #2563eb; color: #fff; border: 1px solid #1d4ed8; box-shadow: 0 1px 3px rgba(37,99,235,0.25);'
       : 'padding: 5px 12px; font-size: 0.82rem; font-weight: 700; border-radius: 6px; background: #eff6ff; color: #1e40af; border: 1px solid #bfdbfe; transition: all 0.15s;';
@@ -943,8 +1180,8 @@ function showSuppliersOverview() {
 (window as any).showSuppliersOverview = showSuppliersOverview;
 
 async function openSupplierStatementPage(supplierId: any, supplierName: string) {
-  activeSupplierStatementId = supplierId;
-  activeSupplierStatementName = supplierName;
+  activeSupplierStatementId = supplierId && Number(supplierId) > 0 ? Number(supplierId) : null;
+  activeSupplierStatementName = String(supplierName || '').trim();
 
   const overviewEl = document.getElementById('suppliersOverviewView');
   const detailEl = document.getElementById('supplierDetailView');
@@ -952,31 +1189,45 @@ async function openSupplierStatementPage(supplierId: any, supplierName: string) 
   if (detailEl) detailEl.style.display = 'block';
 
   const titleEl = document.getElementById('suppDetailTitle');
-  if (titleEl) titleEl.textContent = supplierName;
+  if (titleEl) titleEl.textContent = activeSupplierStatementName || '-';
 
   if (Array.isArray(rawSuppliersData)) {
     renderSuppliersNavTabs(rawSuppliersData);
   }
 
-  await loadSupplierStatement(supplierId, supplierName);
+  await loadSupplierStatement(activeSupplierStatementId, activeSupplierStatementName);
 }
 (window as any).openSupplierStatementPage = openSupplierStatementPage;
 
 async function loadSupplierStatement(supplierId: any, supplierName: string) {
   const tbody = document.getElementById('suppDetailTableBody');
+  const tfoot = document.getElementById('suppDetailTableFoot');
   if (!tbody) return;
   tbody.innerHTML = '<tr><td colspan="10" style="text-align:center; padding:1.5rem; color:#64748b;">جاري تحميل كشف الحساب والحركات...</td></tr>';
+  if (tfoot) tfoot.innerHTML = '';
 
   try {
-    const res = await fetch(`/api/modules/suppliers/${supplierId || 0}/statement?name=${encodeURIComponent(supplierName)}`);
+    const res = await fetch(`/api/modules/suppliers/${Number(supplierId) || 0}/statement?name=${encodeURIComponent(supplierName || '')}`);
+    if (!res.ok) throw new Error('فشل جلب كشف الحساب');
     const data = await res.json();
+    const statement = data?.statement || data;
 
-    if (!data || !data.statement) {
+    if (!statement || !statement.kpis || !Array.isArray(statement.transactions)) {
       tbody.innerHTML = '<tr><td colspan="10" style="text-align:center; padding:1.5rem; color:#dc2626;">تعذر جلب بيانات كشف الحساب</td></tr>';
       return;
     }
 
-    const { kpis, transactions } = data.statement;
+    // Sync active supplier ID & canonical name from server response
+    if (statement.supplier?.id) {
+      activeSupplierStatementId = Number(statement.supplier.id);
+    }
+    if (statement.supplier?.name) {
+      activeSupplierStatementName = String(statement.supplier.name).trim();
+      const titleEl = document.getElementById('suppDetailTitle');
+      if (titleEl) titleEl.textContent = activeSupplierStatementName;
+    }
+
+    const { kpis, transactions } = statement;
 
     // تحديث كروت الـ KPI
     const openingEl = document.getElementById('suppDetailKpiOpening');
@@ -988,21 +1239,27 @@ async function loadSupplierStatement(supplierId: any, supplierName: string) {
     const balEl = document.getElementById('suppDetailKpiBalance');
     const rowsCountEl = document.getElementById('suppDetailRowsCount');
 
-    if (openingEl) openingEl.textContent = formatCurrency(kpis.opening_balance || 0);
-    if (invEl) invEl.textContent = formatCurrency(kpis.total_invoices || 0);
-    if (invCountEl) invCountEl.textContent = `${kpis.invoice_count || 0} فواتير مسجلة`;
-    if (discEl) discEl.textContent = formatCurrency(kpis.total_discounts || 0);
-    if (retEl) retEl.textContent = formatCurrency(kpis.total_returns || 0);
-    if (paidEl) paidEl.textContent = formatCurrency(kpis.total_paid || 0);
+    const openingVal = roundSupplier2(kpis.opening_balance);
+    const invoicesVal = roundSupplier2(kpis.total_invoices);
+    const discountsVal = roundSupplier2(kpis.total_discounts);
+    const returnsVal = roundSupplier2(kpis.total_returns);
+    const paidVal = roundSupplier2(kpis.total_paid);
+    const netVal = roundSupplier2(kpis.net_balance);
+
+    if (openingEl) openingEl.textContent = formatCurrency(openingVal);
+    if (invEl) invEl.textContent = formatCurrency(invoicesVal);
+    if (invCountEl) invCountEl.textContent = `${Number(kpis.invoice_count || 0)} فواتير مسجلة`;
+    if (discEl) discEl.textContent = formatCurrency(discountsVal);
+    if (retEl) retEl.textContent = formatCurrency(returnsVal);
+    if (paidEl) paidEl.textContent = formatCurrency(paidVal);
     if (balEl) {
-      const net = kpis.net_balance || 0;
-      balEl.textContent = formatCurrency(net);
-      balEl.style.color = net > 0 ? '#b91c1c' : (net < 0 ? '#059669' : '#475569');
+      balEl.textContent = formatCurrency(netVal);
+      balEl.style.color = netVal > 0 ? '#b91c1c' : (netVal < 0 ? '#059669' : '#475569');
     }
-    if (rowsCountEl) rowsCountEl.textContent = `${(transactions || []).length} حركة مسجلة`;
+    if (rowsCountEl) rowsCountEl.textContent = `${transactions.length} حركة مسجلة`;
 
     tbody.innerHTML = '';
-    if (!transactions || transactions.length === 0) {
+    if (transactions.length === 0) {
       tbody.innerHTML = '<tr><td colspan="10" style="text-align:center; padding:1.5rem; color:#94a3b8;">لا توجد أي حركات أو فواتير مسجلة لهذا المورد حتى الآن.</td></tr>';
       return;
     }
@@ -1013,38 +1270,50 @@ async function loadSupplierStatement(supplierId: any, supplierName: string) {
         tr.style.background = '#fefce8';
       }
 
-      const openingDisplay = tx.opening_balance > 0
-        ? `<span style="font-weight:800; color:#b45309;">${formatCurrency(tx.opening_balance)}</span>`
+      const txOpening = roundSupplier2(tx.opening_balance);
+      const txInvoice = roundSupplier2(tx.invoice_amount);
+      const txDiscount = roundSupplier2(tx.discount_amount);
+      const txReturn = roundSupplier2(tx.return_amount);
+      const txPaid = roundSupplier2(tx.paid_amount);
+      const txRunning = roundSupplier2(tx.running_balance);
+
+      const openingDisplay = txOpening !== 0
+        ? `<span style="font-weight:800; color:#b45309; direction:ltr; display:inline-block;">${formatCurrency(txOpening)}</span>`
         : '<span style="color:#94a3b8;">-</span>';
 
-      const invoiceDisplay = tx.invoice_amount > 0
-        ? `<span style="font-weight:800; color:#1d4ed8;">${formatCurrency(tx.invoice_amount)}</span>`
+      const invoiceDisplay = txInvoice > 0
+        ? `<span style="font-weight:800; color:#1d4ed8;">${formatCurrency(txInvoice)}</span>`
         : '<span style="color:#94a3b8;">-</span>';
 
       const invNumDisplay = tx.invoice_number && tx.invoice_number !== '-'
         ? `<span class="badge" style="background:#e0f2fe; color:#0369a1; font-weight:700;">${escapeHtml(tx.invoice_number)}</span>`
         : '<span style="color:#94a3b8;">-</span>';
 
-      const discountDisplay = tx.discount_amount > 0
-        ? `<span style="font-weight:800; color:#059669;">${formatCurrency(tx.discount_amount)}</span>`
+      const discountDisplay = txDiscount > 0
+        ? `<span style="font-weight:800; color:#059669;">${formatCurrency(txDiscount)}</span>`
         : '<span style="color:#94a3b8;">-</span>';
 
-      const returnDisplay = tx.return_amount > 0
-        ? `<span style="font-weight:800; color:#dc2626;">${formatCurrency(tx.return_amount)}</span>`
+      const returnDisplay = txReturn > 0
+        ? `<span style="font-weight:800; color:#dc2626;">${formatCurrency(txReturn)}</span>`
         : '<span style="color:#94a3b8;">-</span>';
 
-      const paidDisplay = tx.paid_amount > 0
-        ? `<span style="font-weight:800; color:#0891b2;">${formatCurrency(tx.paid_amount)}</span>`
+      const paidDisplay = txPaid > 0
+        ? `<span style="font-weight:800; color:#0891b2;">${formatCurrency(txPaid)}</span>`
         : '<span style="color:#94a3b8;">-</span>';
 
-      const actionHtml = tx.can_delete
-        ? `<button class="btn-del-row" title="حذف الفاتورة" onclick="deleteModuleItem('/api/modules/suppliers/invoices/${tx.id}', () => reloadCurrentSupplierStatement())">
+      const runColor = txRunning > 0 ? '#b91c1c' : (txRunning < 0 ? '#059669' : '#475569');
+
+      let actionHtml = '';
+      if (tx.can_delete) {
+        actionHtml = `<button type="button" class="btn-del-row" title="حذف الفاتورة" onclick="deleteModuleItem('/api/modules/suppliers/invoices/${tx.id}', () => reloadCurrentSupplierStatement())">
              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18m-2 0v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6m3 0V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
-           </button>`
-        : '';
+           </button>`;
+      } else if (tx.type === 'payment' && tx.sheet_date) {
+        actionHtml = `<button type="button" class="btn btn-secondary btn-sm" style="padding:2px 6px; font-size:0.72rem;" title="فتح دفتر اليومية لهذا التاريخ" onclick="selectHistoryDay('${escapeHtml(tx.sheet_date)}'); switchTab('daily');">اليومية</button>`;
+      }
 
       tr.innerHTML = `
-        <td style="text-align:center; font-weight:600; white-space:nowrap;">${tx.date}</td>
+        <td style="text-align:center; font-weight:600; white-space:nowrap;">${escapeHtml(tx.date || '-')}</td>
         <td style="text-align:center;">${openingDisplay}</td>
         <td style="text-align:center;">${invoiceDisplay}</td>
         <td style="text-align:center;">${invNumDisplay}</td>
@@ -1052,49 +1321,139 @@ async function loadSupplierStatement(supplierId: any, supplierName: string) {
         <td style="text-align:center;">${returnDisplay}</td>
         <td style="text-align:center;">${paidDisplay}</td>
         <td style="text-align:right; font-weight:600; color:#334155;">${escapeHtml(tx.notes || '-')}</td>
-        <td style="text-align:center; font-weight:900; color:#1e293b; direction:ltr;">${formatCurrency(tx.running_balance)}</td>
+        <td style="text-align:center; font-weight:900; color:${runColor}; direction:ltr;">${formatCurrency(txRunning)}</td>
         <td style="text-align:center;">${actionHtml}</td>
       `;
       tbody.appendChild(tr);
     });
+
+    if (tfoot) {
+      const footColor = netVal > 0 ? '#b91c1c' : (netVal < 0 ? '#059669' : '#1e293b');
+      tfoot.innerHTML = `
+        <tr style="background:#f1f5f9; font-weight:900; border-top:2px solid #cbd5e1;">
+          <td style="text-align:center; color:#0f172a;">الإجمالي</td>
+          <td style="text-align:center; color:#b45309; direction:ltr;">${formatCurrency(openingVal)}</td>
+          <td style="text-align:center; color:#1d4ed8; direction:ltr;">${formatCurrency(invoicesVal)}</td>
+          <td style="text-align:center; color:#64748b;">${Number(kpis.invoice_count || 0)} فاتورة</td>
+          <td style="text-align:center; color:#059669; direction:ltr;">${formatCurrency(discountsVal)}</td>
+          <td style="text-align:center; color:#dc2626; direction:ltr;">${formatCurrency(returnsVal)}</td>
+          <td style="text-align:center; color:#0891b2; direction:ltr;">${formatCurrency(paidVal)}</td>
+          <td style="text-align:right; color:#334155;">صافي الرصيد المستحق = رصيد مدور + فواتير − خصم − مرتجعات − المسدد</td>
+          <td style="text-align:center; color:${footColor}; direction:ltr; font-size:0.98rem;">${formatCurrency(netVal)}</td>
+          <td></td>
+        </tr>
+      `;
+    }
   } catch (err) {
     console.error('Error loading supplier statement:', err);
+    tbody.innerHTML = '<tr><td colspan="10" style="text-align:center; padding:1.5rem; color:#dc2626;">تعذر تحميل كشف الحساب، يرجى المحاولة مجدداً.</td></tr>';
   }
 }
 (window as any).loadSupplierStatement = loadSupplierStatement;
 
-function reloadCurrentSupplierStatement() {
-  if (activeSupplierStatementId && activeSupplierStatementName) {
-    loadSupplierStatement(activeSupplierStatementId, activeSupplierStatementName);
-    loadSuppliersTab();
+async function reloadCurrentSupplierStatement() {
+  if (activeSupplierStatementId || activeSupplierStatementName) {
+    await loadSupplierStatement(activeSupplierStatementId, activeSupplierStatementName);
+  }
+  try {
+    const res = await fetch('/api/modules/suppliers');
+    const suppliers = await res.json();
+    rawSuppliersData = Array.isArray(suppliers) ? suppliers : [];
+    syncSuppliersPageToDailyDropdown(rawSuppliersData);
+    populateSuppliersFilterDropdowns(rawSuppliersData);
+    renderSuppliersNavTabs(rawSuppliersData);
+    applySuppliersFilters();
+  } catch (e) {
+    console.error('Error refreshing suppliers summary:', e);
   }
 }
 (window as any).reloadCurrentSupplierStatement = reloadCurrentSupplierStatement;
 
+function updateSupplierInvoiceNetPreview() {
+  const inv = Number((document.getElementById('suppInvAmount') as HTMLInputElement)?.value || 0) || 0;
+  const disc = Number((document.getElementById('suppInvDiscount') as HTMLInputElement)?.value || 0) || 0;
+  const ret = Number((document.getElementById('suppInvReturn') as HTMLInputElement)?.value || 0) || 0;
+  const paid = Number((document.getElementById('suppInvPaid') as HTMLInputElement)?.value || 0) || 0;
+  const net = roundSupplier2(inv - disc - ret - paid);
+  const previewEl = document.getElementById('suppInvNetPreview');
+  if (previewEl) {
+    previewEl.textContent = (net > 0 ? '+' : '') + formatCurrency(net);
+    previewEl.style.color = net > 0 ? '#b91c1c' : (net < 0 ? '#059669' : '#475569');
+  }
+}
+(window as any).updateSupplierInvoiceNetPreview = updateSupplierInvoiceNetPreview;
+
 function openModalAddSupplierInvoice() {
-  const form = document.getElementById('formAddSupplierInvoice') as HTMLFormElement;
+  if (!activeSupplierStatementName && !activeSupplierStatementId) {
+    alert('يرجى اختيار مورد أولاً لفتح كشف حسابه وإضافة الفاتورة.');
+    return;
+  }
+
+  const form = document.getElementById('formAddSupplierInvoice') as HTMLFormElement | null;
   if (form) form.reset();
 
-  const idInput = document.getElementById('suppInvFormSupplierId') as HTMLInputElement;
-  const nameInput = document.getElementById('suppInvFormSupplierName') as HTMLInputElement;
-  const dateInput = document.getElementById('suppInvDate') as HTMLInputElement;
+  const idInput = document.getElementById('suppInvFormSupplierId') as HTMLInputElement | null;
+  const nameInput = document.getElementById('suppInvFormSupplierName') as HTMLInputElement | null;
+  const dateInput = document.getElementById('suppInvDate') as HTMLInputElement | null;
+  const invAmtInput = document.getElementById('suppInvAmount') as HTMLInputElement | null;
+  const discInput = document.getElementById('suppInvDiscount') as HTMLInputElement | null;
+  const retInput = document.getElementById('suppInvReturn') as HTMLInputElement | null;
+  const paidInput = document.getElementById('suppInvPaid') as HTMLInputElement | null;
   const titleEl = document.getElementById('modalAddSupplierInvoiceTitle');
 
-  if (idInput) idInput.value = String(activeSupplierStatementId || '');
+  if (idInput) idInput.value = activeSupplierStatementId ? String(activeSupplierStatementId) : '';
   if (nameInput) nameInput.value = activeSupplierStatementName || '';
-  if (dateInput) dateInput.value = formatLocalDate(new Date());
+  if (dateInput) dateInput.value = formatLocalDateSafe(new Date());
+  if (invAmtInput) invAmtInput.value = '0';
+  if (discInput) discInput.value = '0';
+  if (retInput) retInput.value = '0';
+  if (paidInput) paidInput.value = '0';
   if (titleEl) titleEl.textContent = `+ إضافة فاتورة / حركة للمورد (${activeSupplierStatementName})`;
 
-  openModal('modalAddSupplierInvoice');
+  updateSupplierInvoiceNetPreview();
+  openModalSafe('modalAddSupplierInvoice');
+
+  setTimeout(() => {
+    const numInput = document.getElementById('suppInvNumber') as HTMLInputElement | null;
+    if (numInput) numInput.focus();
+  }, 50);
 }
 (window as any).openModalAddSupplierInvoice = openModalAddSupplierInvoice;
 
 (window as any).submitAddSupplierInvoice = async function(e: any) {
   e.preventDefault();
-  const form = document.getElementById('formAddSupplierInvoice') as HTMLFormElement;
+  const form = document.getElementById('formAddSupplierInvoice') as HTMLFormElement | null;
   if (!form) return;
+
+  const submitBtn = document.getElementById('btnSubmitSupplierInvoice') as HTMLButtonElement | null;
   const formData = new FormData(form);
-  const data = Object.fromEntries(formData.entries());
+  const data: any = Object.fromEntries(formData.entries());
+
+  if (!data.supplier_id && activeSupplierStatementId) {
+    data.supplier_id = String(activeSupplierStatementId);
+  }
+  if (!data.supplier_name && activeSupplierStatementName) {
+    data.supplier_name = activeSupplierStatementName;
+  }
+
+  const invAmt = Number(data.invoice_amount || 0);
+  const discAmt = Number(data.discount_amount || 0);
+  const retAmt = Number(data.return_amount || 0);
+  const paidAmt = Number(data.paid_amount || 0);
+
+  if ([invAmt, discAmt, retAmt, paidAmt].some(v => Number.isNaN(v) || v < 0)) {
+    alert('يرجى إدخال قيم مالية صحيحة غير سالبة.');
+    return;
+  }
+  if (invAmt === 0 && discAmt === 0 && retAmt === 0 && paidAmt === 0) {
+    alert('يرجى إدخال قيمة واحدة على الأقل (قيمة الفاتورة، الخصم، المرتجعات، أو المبلغ المسدد).');
+    return;
+  }
+
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'جاري الحفظ...';
+  }
 
   try {
     const res = await fetch('/api/modules/suppliers/invoices', {
@@ -1102,16 +1461,23 @@ function openModalAddSupplierInvoice() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data)
     });
+    const result = await res.json().catch(() => ({}));
     if (res.ok) {
-      closeModal('modalAddSupplierInvoice');
-      showToast('تمت إضافة فاتورة / حركة المورد بنجاح');
-      reloadCurrentSupplierStatement();
+      form.reset();
+      closeModalSafe('modalAddSupplierInvoice');
+      notifyToastSafe('تمت إضافة فاتورة / حركة المورد بنجاح');
+      await reloadCurrentSupplierStatement();
     } else {
-      alert('حدث خطأ أثناء حفظ الفاتورة');
+      alert(result.error || 'حدث خطأ أثناء حفظ الفاتورة');
     }
   } catch (err) {
     console.error('Error saving supplier invoice:', err);
     alert('حدث خطأ أثناء حفظ الفاتورة');
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'حفظ الفاتورة';
+    }
   }
 };
 
@@ -2675,10 +3041,10 @@ window.deleteModuleItem = async function(url, reloadFn) {
   try {
     const res = await fetch(url, { method: 'DELETE' });
     if (res.ok) {
-      showToast('تم الحذف بنجاح');
+      notifyToastSafe('تم الحذف بنجاح');
       if (typeof reloadFn === 'function') reloadFn();
     } else {
-      showToast('تعذر الحذف');
+      notifyToastSafe('تعذر الحذف');
     }
   } catch (err) {
     console.error(err);
@@ -2727,8 +3093,8 @@ async function submitForm(url, formId, modalId, reloadFn) {
     });
     if (res.ok) {
       form.reset();
-      closeModal(modalId);
-      showToast('تمت الإضافة بنجاح!');
+      closeModalSafe(modalId);
+      notifyToastSafe('تمت الإضافة بنجاح!');
       if (typeof reloadFn === 'function') reloadFn();
     } else {
       const err = await res.json();
