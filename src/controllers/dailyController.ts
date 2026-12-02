@@ -2204,13 +2204,13 @@ function setKpiMode(mode) {
       btnDaily.style.color = '#475569';
     }
     if (btnCum) {
-      btnCum.style.background = '#2563eb';
+      btnCum.style.background = '#1e3a5f';
       btnCum.style.color = '#fff';
     }
     if (hint) hint.textContent = 'معروض حالياً: أرقام تراكمية للسنة (حتى تاريخ اليومية)';
   } else {
     if (btnDaily) {
-      btnDaily.style.background = '#2563eb';
+      btnDaily.style.background = '#1e3a5f';
       btnDaily.style.color = '#fff';
     }
     if (btnCum) {
