@@ -1081,6 +1081,31 @@ body {
   cursor: pointer;
 }
 
+/* Collapse empty Daily Journal tables to show only their colored headers until "+ سطر" is clicked */
+#tabDailyView .tables-subgrid {
+  gap: 0.45rem;
+}
+#tabDailyView .tables-subgrid > .card {
+  margin-bottom: 0;
+}
+#tabDailyView .full-width-card {
+  margin-top: 0.45rem;
+  margin-bottom: 0;
+}
+#tabDailyView .card:has(tbody:empty) .table-responsive,
+#tabDailyView .card:has(tbody:empty) .table-footer,
+#tabDailyView .card:has(.empty-row-placeholder) .table-responsive,
+#tabDailyView .card:has(.empty-row-placeholder) .table-footer,
+#tabDailyView .card.daily-card-collapsed .table-responsive,
+#tabDailyView .card.daily-card-collapsed .table-footer {
+  display: none !important;
+}
+#tabDailyView .card:has(tbody:empty) .card-header,
+#tabDailyView .card:has(.empty-row-placeholder) .card-header,
+#tabDailyView .card.daily-card-collapsed .card-header {
+  border-bottom: none !important;
+}
+
 /* ==========================================================================
    Responsive Layout Optimizations (Laptop & Phone Layouts)
    ========================================================================== */

@@ -597,10 +597,38 @@ function renderUI() {
   // فحص وتحديث شارات فيش الإيداع البنكي
   checkDepositSlipBadges();
 
+  // إخفاء جسم وترويسة أعمدة ومجموع الجداول الفارغة وإظهارها فقط عند إضافة سطر
+  syncDailyCardsCollapseState();
+
   // الحفاظ على حالة القفل بعد إعادة بناء الجداول
   if (state.isLocked) {
     setSheetLockedState(true);
   }
+}
+
+function syncDailyCardsCollapseState() {
+  const tableMap: Array<[string, string]> = [
+    ['internalExpensesBody', 'internal_expenses'],
+    ['employeeAdvancesBody', 'employee_advances'],
+    ['supplierPaymentsBody', 'supplier_payments'],
+    ['cashPurchasesBody', 'cash_purchases'],
+    ['perfumeSalesBody', 'perfume_sales'],
+    ['extraRevenuesBody', 'extra_revenues'],
+    ['employeeSalesBody', 'employee_sales'],
+    ['bankDepositsBody', 'bank_deposits'],
+    ['merchantDispatchesBody', 'merchant_dispatches'],
+    ['dailyNotesBody', 'daily_notes'],
+  ];
+
+  tableMap.forEach(([tbodyId, catKey]) => {
+    const tbody = document.getElementById(tbodyId);
+    if (!tbody) return;
+    const card = tbody.closest('.card') as HTMLElement | null;
+    if (!card) return;
+    const rows = state.items[catKey];
+    const hasRows = Array.isArray(rows) && rows.length > 0;
+    card.classList.toggle('daily-card-collapsed', !hasRows);
+  });
 }
 
 function getBankDepositAccountLabel(accountKey, fallbackName = '') {
@@ -624,22 +652,12 @@ function renderBankDepositsTable() {
     state.items.bank_deposits = [];
   }
 
-  // Ensure at least one editable row when unlocked so the user immediately sees the dropdown
+  const depositsCard = tbody.closest('.card') as HTMLElement | null;
   if (state.items.bank_deposits.length === 0) {
-    if (state.isLocked) {
-      tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; padding:0.9rem; color:#94a3b8; font-size:0.82rem;">لا توجد إيداعات بنكية مسجلة لهذا اليوم</td></tr>';
-      return;
-    }
-    state.items.bank_deposits.push({
-      col1: '',
-      col2: state.date || '',
-      col3: '',
-      col4: '',
-      col5: '',
-      amount1: 0,
-      amount2: 0
-    });
+    if (depositsCard) depositsCard.classList.add('daily-card-collapsed');
+    return;
   }
+  if (depositsCard) depositsCard.classList.remove('daily-card-collapsed');
 
   state.items.bank_deposits.forEach((row, idx) => {
     const tr = document.createElement('tr');
