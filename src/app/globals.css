@@ -1445,3 +1445,605 @@ body {
 .print-header {
   display: none;
 }
+
+/* ==========================================================================
+   Unified Executive Design System & 11pt Arial/Aptos Typography
+   Scoped STRICTLY to all pages EXCEPT Daily Journal (#tabDailyView)
+   Matches reference document typography: Aptos (Latin/Numbers) + Arial (Arabic) at 11pt
+   ========================================================================== */
+.module-view,
+#modalAddSupplierInvoice,
+#modalAddSupplier,
+#modalAddEmployee,
+#modalAddPartner,
+#modalAddInvestment,
+#modalAddImport {
+  --mod-font: 'Aptos', Arial, Helvetica, sans-serif;
+  --mod-font-size: 11pt;
+  --mod-navy: #1e3a5f;
+  --mod-navy-dark: #152b47;
+  --mod-navy-hover: #264a78;
+  --mod-navy-soft: #eef3f9;
+  --mod-navy-border: #c5d4e6;
+  --mod-surface: #ffffff;
+  --mod-bg-subtle: #f6f8fb;
+  --mod-border: #d5dde7;
+  --mod-table-border: #cbd5e1;
+  --mod-th-bg: #e8eef5;
+  --mod-tfoot-bg: #e2eaf4;
+  --mod-text: #1e293b;
+  --mod-text-strong: #0f172a;
+  --mod-text-muted: #475569;
+  --mod-green: #047857;
+  --mod-green-bg: #ecfdf5;
+  --mod-green-border: #a7f3d0;
+  --mod-red: #b91c1c;
+  --mod-red-bg: #fef2f2;
+  --mod-red-border: #fecaca;
+  --mod-amber: #b45309;
+  --mod-amber-bg: #fffbeb;
+  --mod-amber-border: #fde68a;
+
+  font-family: var(--mod-font);
+  font-size: var(--mod-font-size);
+  line-height: 1.5;
+  color: var(--mod-text);
+}
+
+.module-view *,
+#modalAddSupplierInvoice *,
+#modalAddSupplier *,
+#modalAddEmployee *,
+#modalAddPartner *,
+#modalAddInvestment *,
+#modalAddImport * {
+  font-family: var(--mod-font);
+}
+
+.module-view {
+  padding-bottom: 1.5rem;
+}
+
+/* 1. Unified Module Page Header */
+.module-view .module-header {
+  background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%) !important;
+  border: 1px solid var(--mod-border) !important;
+  border-right: 5px solid var(--mod-navy) !important;
+  border-radius: 10px !important;
+  padding: 0.85rem 1.15rem !important;
+  margin-bottom: 0.9rem !important;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.05) !important;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.module-view .module-title {
+  font-size: 13pt !important;
+  font-weight: 700 !important;
+  color: var(--mod-navy-dark) !important;
+  gap: 0.55rem;
+}
+
+.module-view .module-title svg {
+  stroke: var(--mod-navy) !important;
+}
+
+/* 2. Unified Cards & Card Headers */
+.module-view .card {
+  background: var(--mod-surface);
+  border: 1px solid var(--mod-border) !important;
+  border-radius: 10px !important;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04) !important;
+  margin-bottom: 0.9rem;
+}
+
+.module-view .card-header {
+  padding: 0.7rem 1.1rem !important;
+  background: var(--mod-navy) !important;
+  border-bottom: 2px solid var(--mod-navy-dark) !important;
+  color: #ffffff !important;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.module-view .card-header .card-title {
+  font-size: 11.5pt !important;
+  font-weight: 700 !important;
+  color: #ffffff !important;
+}
+
+.module-view .card-header .card-title svg {
+  stroke: #ffffff !important;
+}
+
+/* Subtle semantic variants for dark executive card headers */
+.module-view .card-header.header-expenses {
+  background: #881c2b !important;
+  border-bottom: 2px solid #6b1521 !important;
+}
+
+.module-view .card-header.header-payouts,
+.module-view .card-header.header-sales {
+  background: #1e3a5f !important;
+  border-bottom: 2px solid #152b47 !important;
+}
+
+.module-view .card-header.header-employee-sales,
+.module-view .card-header.header-purchases {
+  background: #14534d !important;
+  border-bottom: 2px solid #0f3f3a !important;
+}
+
+.module-view .card-header.mod-header-slate {
+  background: #334155 !important;
+  border-bottom: 2px solid #1e293b !important;
+}
+
+.module-view .card-header.mod-header-light {
+  background: var(--mod-bg-subtle) !important;
+  border-bottom: 1px solid var(--mod-border) !important;
+  color: var(--mod-navy-dark) !important;
+}
+
+.module-view .card-header.mod-header-light .card-title {
+  color: var(--mod-navy-dark) !important;
+}
+
+/* High-contrast text & badges inside dark card headers */
+.module-view .card-header:not(.mod-header-light) .btn {
+  background: rgba(255, 255, 255, 0.16) !important;
+  color: #ffffff !important;
+  border: 1px solid rgba(255, 255, 255, 0.4) !important;
+  font-weight: 700 !important;
+}
+
+.module-view .card-header:not(.mod-header-light) .btn:hover {
+  background: rgba(255, 255, 255, 0.28) !important;
+}
+
+.module-view .mod-header-total-pill {
+  background: rgba(255, 255, 255, 0.18) !important;
+  color: #ffffff !important;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  padding: 0.2rem 0.75rem;
+  border-radius: 6px;
+  font-size: 11pt !important;
+  font-weight: 700 !important;
+  direction: ltr;
+  display: inline-block;
+}
+
+/* 3. Unified KPI Cards Grid (All Non-Daily Pages) */
+.module-view .module-kpi-grid,
+.module-view .kpi-grid {
+  display: grid !important;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)) !important;
+  gap: 0.75rem !important;
+  margin-bottom: 0.95rem !important;
+}
+
+.module-view .kpi-card {
+  background: #ffffff !important;
+  border: 1px solid var(--mod-border) !important;
+  border-right: 4px solid var(--mod-navy) !important;
+  border-radius: 10px !important;
+  padding: 0.8rem 0.95rem !important;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04) !important;
+  align-items: flex-start !important;
+  text-align: right !important;
+  gap: 0.25rem;
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+.module-view .kpi-card:hover {
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.07) !important;
+}
+
+.module-view .kpi-card.sales,
+.module-view .kpi-card.payouts,
+.module-view .kpi-card.mod-kpi-navy {
+  border-right-color: var(--mod-navy) !important;
+}
+
+.module-view .kpi-card.balance,
+.module-view .kpi-card.total-safe,
+.module-view .kpi-card.mod-kpi-green {
+  border-right-color: var(--mod-green) !important;
+  background: #fafdfb !important;
+}
+
+.module-view .kpi-card.expenses,
+.module-view .kpi-card.mod-kpi-red {
+  border-right-color: var(--mod-red) !important;
+  background: #fffafa !important;
+}
+
+.module-view .kpi-card.advances,
+.module-view .kpi-card.mod-kpi-amber {
+  border-right-color: var(--mod-amber) !important;
+  background: #fffdf7 !important;
+}
+
+.module-view .kpi-card.purchases,
+.module-view .kpi-card.deposits,
+.module-view .kpi-card.perfumes,
+.module-view .kpi-card.mod-kpi-slate {
+  border-right-color: #3b5998 !important;
+}
+
+.module-view .kpi-title {
+  font-size: 11pt !important;
+  font-weight: 700 !important;
+  color: var(--mod-text-muted) !important;
+  text-align: right !important;
+  white-space: normal !important;
+  overflow: visible !important;
+  text-overflow: unset !important;
+  margin-bottom: 0.15rem !important;
+  line-height: 1.35 !important;
+}
+
+.module-view .kpi-value {
+  font-size: 14.5pt !important;
+  font-weight: 700 !important;
+  color: var(--mod-text-strong) !important;
+  text-align: right !important;
+  letter-spacing: 0 !important;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25 !important;
+}
+
+/* 4. Unified Filters Bar, Inputs, Selects & Buttons (11pt Arial) */
+.module-view .sales-filters-card {
+  background: #ffffff !important;
+  border: 1px solid var(--mod-border) !important;
+  border-radius: 10px !important;
+  padding: 0.85rem 1.05rem !important;
+  margin-bottom: 0.9rem !important;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04) !important;
+}
+
+.module-view .filters-row {
+  gap: 0.75rem !important;
+}
+
+.module-view .filter-item {
+  gap: 0.45rem;
+}
+
+.module-view .filter-item label,
+.module-view .form-group label,
+#modalAddSupplierInvoice .form-group label,
+#modalAddSupplier .form-group label,
+#modalAddEmployee .form-group label,
+#modalAddPartner .form-group label,
+#modalAddInvestment .form-group label,
+#modalAddImport .form-group label {
+  font-size: 11pt !important;
+  font-weight: 700 !important;
+  color: var(--mod-text) !important;
+}
+
+.module-view .form-input,
+.module-view select.form-input,
+.module-view input.form-input,
+#modalAddSupplierInvoice .form-input,
+#modalAddSupplier .form-input,
+#modalAddEmployee .form-input,
+#modalAddPartner .form-input,
+#modalAddInvestment .form-input,
+#modalAddImport .form-input {
+  font-family: var(--mod-font) !important;
+  font-size: 11pt !important;
+  height: 36px !important;
+  padding: 0.25rem 0.65rem !important;
+  border: 1px solid #c5d1df !important;
+  border-radius: 6px !important;
+  color: var(--mod-text-strong) !important;
+  background-color: #ffffff;
+}
+
+.module-view .form-input:focus,
+#modalAddSupplierInvoice .form-input:focus,
+#modalAddSupplier .form-input:focus,
+#modalAddEmployee .form-input:focus,
+#modalAddPartner .form-input:focus,
+#modalAddInvestment .form-input:focus,
+#modalAddImport .form-input:focus {
+  border-color: var(--mod-navy) !important;
+  box-shadow: 0 0 0 3px rgba(30, 58, 95, 0.12) !important;
+}
+
+.module-view .btn,
+.module-view .btn-sm,
+#modalAddSupplierInvoice .btn,
+#modalAddSupplier .btn,
+#modalAddEmployee .btn,
+#modalAddPartner .btn,
+#modalAddInvestment .btn,
+#modalAddImport .btn {
+  font-family: var(--mod-font) !important;
+  font-size: 11pt !important;
+  font-weight: 700 !important;
+  height: 36px !important;
+  padding: 0.3rem 0.85rem !important;
+  border-radius: 6px !important;
+}
+
+.module-view .btn-primary,
+#modalAddSupplierInvoice .btn-primary,
+#modalAddSupplier .btn-primary,
+#modalAddEmployee .btn-primary,
+#modalAddPartner .btn-primary,
+#modalAddInvestment .btn-primary,
+#modalAddImport .btn-primary {
+  background: var(--mod-navy) !important;
+  border-color: var(--mod-navy-dark) !important;
+  color: #ffffff !important;
+}
+
+.module-view .btn-primary:hover,
+#modalAddSupplierInvoice .btn-primary:hover,
+#modalAddSupplier .btn-primary:hover,
+#modalAddEmployee .btn-primary:hover,
+#modalAddPartner .btn-primary:hover,
+#modalAddInvestment .btn-primary:hover,
+#modalAddImport .btn-primary:hover {
+  background: var(--mod-navy-hover) !important;
+}
+
+.module-view .btn-secondary {
+  background: #ffffff !important;
+  border: 1px solid #cbd5e1 !important;
+  color: var(--mod-text) !important;
+}
+
+.module-view .btn-secondary:hover {
+  background: var(--mod-navy-soft) !important;
+  border-color: var(--mod-navy-border) !important;
+  color: var(--mod-navy-dark) !important;
+}
+
+.module-view .btn-danger {
+  background: #ffffff !important;
+  border: 1px solid #fca5a5 !important;
+  color: var(--mod-red) !important;
+}
+
+.module-view .btn-danger:hover {
+  background: var(--mod-red-bg) !important;
+  border-color: var(--mod-red) !important;
+}
+
+/* Quick Date Filter Pills (Previously unstyled in Suppliers page!) */
+.module-view .btn-quick-date {
+  font-family: var(--mod-font);
+  font-size: 10.5pt;
+  font-weight: 700;
+  padding: 0.3rem 0.8rem;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #334155;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.module-view .btn-quick-date:hover {
+  background: var(--mod-navy-soft);
+  border-color: var(--mod-navy-border);
+  color: var(--mod-navy-dark);
+}
+
+.module-view .btn-quick-date.active {
+  background: var(--mod-navy);
+  border-color: var(--mod-navy-dark);
+  color: #ffffff;
+}
+
+/* 5. Unified Word-Clear Bordered Tables (Matching Doc1.docx 11pt Arial/Aptos Clarity) */
+.module-view .sales-sheet-container {
+  background: #ffffff;
+  border: 1px solid var(--mod-border) !important;
+  border-radius: 10px !important;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04) !important;
+}
+
+.module-view .custom-table,
+.module-view .sales-sheet-table,
+.module-view table.table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--mod-font) !important;
+  font-size: var(--mod-font-size) !important;
+  color: var(--mod-text-strong);
+  background: #ffffff;
+}
+
+.module-view .custom-table thead th,
+.module-view .sales-sheet-table thead th,
+.module-view table.table thead th {
+  font-family: var(--mod-font) !important;
+  font-size: var(--mod-font-size) !important;
+  font-weight: 700 !important;
+  background: var(--mod-th-bg) !important;
+  color: var(--mod-navy-dark) !important;
+  border: 1px solid var(--mod-table-border) !important;
+  padding: 0.55rem 0.65rem !important;
+  text-align: center;
+  line-height: 1.4;
+}
+
+.module-view .custom-table tbody td,
+.module-view .sales-sheet-table tbody td,
+.module-view table.table tbody td,
+.module-view .custom-table tbody th {
+  font-family: var(--mod-font) !important;
+  font-size: var(--mod-font-size) !important;
+  border: 1px solid var(--mod-table-border) !important;
+  padding: 0.5rem 0.65rem !important;
+  color: var(--mod-text-strong);
+  vertical-align: middle;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+
+.module-view .custom-table tbody tr:nth-child(even),
+.module-view .sales-sheet-table tbody tr:nth-child(even),
+.module-view table.table tbody tr:nth-child(even) {
+  background-color: #f8fafc;
+}
+
+.module-view .custom-table tbody tr:hover,
+.module-view .sales-sheet-table tbody tr:hover,
+.module-view table.table tbody tr:hover {
+  background-color: #eef4fb !important;
+}
+
+.module-view .custom-table tfoot td,
+.module-view .sales-sheet-table tfoot td,
+.module-view table.table tfoot td {
+  font-family: var(--mod-font) !important;
+  font-size: var(--mod-font-size) !important;
+  font-weight: 700 !important;
+  background: var(--mod-tfoot-bg) !important;
+  color: var(--mod-navy-dark) !important;
+  border: 1px solid #94a3b8 !important;
+  border-top: 2px solid var(--mod-navy) !important;
+  padding: 0.6rem 0.65rem !important;
+  font-variant-numeric: tabular-nums;
+}
+
+.module-view .custom-table td .btn,
+.module-view .custom-table td .btn-sm {
+  height: 30px !important;
+  padding: 0.15rem 0.6rem !important;
+  font-size: 10pt !important;
+}
+
+.module-view .custom-table td select.form-input,
+.module-view .custom-table td input.form-input {
+  height: 32px !important;
+  font-size: 10.5pt !important;
+  padding: 0.15rem 0.45rem !important;
+}
+
+/* Badges inside module views */
+.module-view .badge-status,
+.module-view .badge {
+  font-family: var(--mod-font) !important;
+  font-size: 10pt !important;
+  font-weight: 700 !important;
+  padding: 0.2rem 0.6rem !important;
+  border-radius: 6px !important;
+}
+
+/* 6. Settings Sub-Navigation & Branch Tabs */
+.module-view .settings-subnav-container {
+  background: var(--mod-bg-subtle);
+  border-bottom: 1px solid var(--mod-border);
+  padding: 0.6rem 0.85rem;
+}
+
+.module-view .settings-nav-btn {
+  font-family: var(--mod-font) !important;
+  font-size: 11pt !important;
+  font-weight: 700 !important;
+  padding: 0.45rem 0.95rem !important;
+  border-radius: 7px !important;
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: var(--mod-text);
+}
+
+.module-view .settings-nav-btn:hover {
+  background: var(--mod-navy-soft);
+  border-color: var(--mod-navy-border);
+  color: var(--mod-navy-dark);
+}
+
+.module-view .settings-nav-btn.active {
+  background: var(--mod-navy) !important;
+  border-color: var(--mod-navy-dark) !important;
+  color: #ffffff !important;
+  box-shadow: 0 2px 4px rgba(30, 58, 95, 0.22);
+}
+
+.module-view .daily-branch-btn {
+  font-family: var(--mod-font) !important;
+  font-size: 11pt !important;
+  font-weight: 700 !important;
+  padding: 0.45rem 1rem !important;
+  border-radius: 7px !important;
+  border: 1px solid #cbd5e1 !important;
+  background: #ffffff !important;
+  color: var(--mod-navy-dark) !important;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.module-view .daily-branch-btn:hover {
+  background: var(--mod-navy-soft) !important;
+  border-color: var(--mod-navy-border) !important;
+}
+
+.module-view .daily-branch-btn.active {
+  background: var(--mod-navy) !important;
+  border-color: var(--mod-navy-dark) !important;
+  color: #ffffff !important;
+  box-shadow: 0 2px 4px rgba(30, 58, 95, 0.22);
+}
+
+/* 7. Modals Typography & Spacing (Non-Daily Modals) */
+#modalAddSupplierInvoice .modal-header,
+#modalAddSupplier .modal-header,
+#modalAddEmployee .modal-header,
+#modalAddPartner .modal-header,
+#modalAddInvestment .modal-header,
+#modalAddImport .modal-header,
+.module-view .modal-header {
+  background: var(--mod-navy) !important;
+  color: #ffffff !important;
+  padding: 0.85rem 1.2rem !important;
+  border-bottom: 2px solid var(--mod-navy-dark) !important;
+}
+
+#modalAddSupplierInvoice .modal-header h3,
+#modalAddSupplier .modal-header h3,
+#modalAddEmployee .modal-header h3,
+#modalAddPartner .modal-header h3,
+#modalAddInvestment .modal-header h3,
+#modalAddImport .modal-header h3,
+.module-view .modal-header h3 {
+  font-size: 12pt !important;
+  font-weight: 700 !important;
+  color: #ffffff !important;
+}
+
+#modalAddSupplierInvoice .modal-header .btn,
+#modalAddSupplier .modal-header .btn,
+#modalAddEmployee .modal-header .btn,
+#modalAddPartner .modal-header .btn,
+#modalAddInvestment .modal-header .btn,
+#modalAddImport .modal-header .btn,
+.module-view .modal-header .btn {
+  background: rgba(255, 255, 255, 0.16) !important;
+  color: #ffffff !important;
+  border: 1px solid rgba(255, 255, 255, 0.4) !important;
+  height: 30px !important;
+  padding: 0 0.65rem !important;
+}
+
+@media (max-width: 768px) {
+  .module-view .module-kpi-grid,
+  .module-view .kpi-grid {
+    grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)) !important;
+    display: grid !important;
+    overflow-x: visible !important;
+  }
+
+  .module-view .kpi-card {
+    flex: unset !important;
+    min-width: 0 !important;
+  }
+}

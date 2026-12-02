@@ -655,36 +655,26 @@ function BanksContent() {
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
-            marginBottom: '0.5rem',
+            marginBottom: '0.6rem',
             flexWrap: 'wrap',
-            gap: '0.4rem',
+            gap: '0.5rem',
           }}
         >
-          <span style={{ fontSize: '0.84rem', fontWeight: 800, color: '#1e293b' }}>
+          <span style={{ fontSize: '11pt', fontWeight: 700, color: '#152b47' }}>
             🏦 الحسابات البنكية المفتوحة (اختر الحساب لعرض جدول الحركات دائن/مدين):
           </span>
-          <span style={{ fontSize: '0.77rem', fontWeight: 700, color: '#64748b' }}>
+          <span style={{ fontSize: '10.5pt', fontWeight: 700, color: '#475569' }}>
             ({accounts.length} حساب مفتوح)
           </span>
         </div>
-        <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
           <button
             type="button"
             onClick={() => {
               setActiveAccountId('overview');
               setActiveAccountDetails(null);
             }}
-            style={{
-              padding: '6px 13px',
-              fontSize: '0.82rem',
-              fontWeight: 800,
-              borderRadius: '7px',
-              cursor: 'pointer',
-              border: activeAccountId === 'overview' ? '1.5px solid #0f172a' : '1px solid #cbd5e1',
-              background: activeAccountId === 'overview' ? '#0f172a' : '#f8fafc',
-              color: activeAccountId === 'overview' ? '#ffffff' : '#334155',
-              transition: 'all 0.15s',
-            }}
+            className={activeAccountId === 'overview' ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'}
           >
             📊 جميع الحسابات (نظرة عامة)
           </button>
@@ -699,30 +689,16 @@ function BanksContent() {
                   setActiveAccountId(acc.id);
                   loadAccountMovements(acc.id);
                 }}
-                style={{
-                  padding: '6px 13px',
-                  fontSize: '0.82rem',
-                  fontWeight: 800,
-                  borderRadius: '7px',
-                  cursor: 'pointer',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                  border: isSel ? '1.5px solid #1e40af' : '1px solid #bfdbfe',
-                  background: isSel ? '#1e40af' : '#eff6ff',
-                  color: isSel ? '#ffffff' : '#1e40af',
-                  boxShadow: isSel ? '0 2px 4px rgba(30,64,175,0.22)' : 'none',
-                  transition: 'all 0.15s',
-                }}
+                className={isSel ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'}
               >
                 <span>🏦 {acc.name}</span>
                 <span
                   style={{
-                    fontSize: '0.75rem',
-                    padding: '1px 7px',
-                    borderRadius: '10px',
-                    background: isSel ? 'rgba(255,255,255,0.2)' : '#dbeafe',
-                    color: isSel ? '#ffffff' : '#1e3a8a',
+                    fontSize: '10pt',
+                    padding: '1px 8px',
+                    borderRadius: '6px',
+                    background: isSel ? 'rgba(255,255,255,0.2)' : '#eef3f9',
+                    color: isSel ? '#ffffff' : '#152b47',
                     direction: 'ltr',
                   }}
                 >
@@ -735,16 +711,8 @@ function BanksContent() {
           <button
             type="button"
             onClick={openCreateAccountModal}
-            style={{
-              padding: '6px 12px',
-              fontSize: '0.8rem',
-              fontWeight: 800,
-              borderRadius: '7px',
-              cursor: 'pointer',
-              border: '1.5px dashed #059669',
-              background: '#ecfdf5',
-              color: '#047857',
-            }}
+            className="btn btn-secondary btn-sm"
+            style={{ borderStyle: 'dashed', borderColor: '#047857', color: '#047857' }}
           >
             + فتح حساب جديد
           </button>
@@ -754,41 +722,38 @@ function BanksContent() {
       {/* VIEW 1: ALL ACCOUNTS OVERVIEW */}
       {activeAccountId === 'overview' && (
         <div>
-          <div
-            className="module-kpi-grid"
-            style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', marginBottom: '0.85rem' }}
-          >
-            <div className="kpi-card" style={{ borderRight: '4px solid #1e40af', background: '#eff6ff', padding: '0.7rem' }}>
-              <span className="kpi-title" style={{ color: '#1e3a8a', fontSize: '0.85rem' }}>🏦 إجمالي أرصدة البنوك</span>
-              <span className="kpi-value" style={{ color: '#1d4ed8', fontSize: '1.4rem' }}>{formatMoneyNum(overviewTotals.balance)}</span>
+          <div className="module-kpi-grid">
+            <div className="kpi-card mod-kpi-navy">
+              <span className="kpi-title">إجمالي أرصدة البنوك</span>
+              <span className="kpi-value" style={{ color: '#1e3a5f' }}>{formatMoneyNum(overviewTotals.balance)}</span>
             </div>
-            <div className="kpi-card" style={{ borderRight: '4px solid #059669', background: '#ecfdf5', padding: '0.7rem' }}>
-              <span className="kpi-title" style={{ color: '#065f46', fontSize: '0.85rem' }}>➕ إجمالي الدائن (زيادة)</span>
-              <span className="kpi-value" style={{ color: '#059669', fontSize: '1.4rem' }}>+{formatMoneyNum(overviewTotals.credit)}</span>
+            <div className="kpi-card mod-kpi-green">
+              <span className="kpi-title">إجمالي الدائن (زيادة)</span>
+              <span className="kpi-value" style={{ color: '#047857' }}>+{formatMoneyNum(overviewTotals.credit)}</span>
             </div>
-            <div className="kpi-card" style={{ borderRight: '4px solid #dc2626', background: '#fef2f2', padding: '0.7rem' }}>
-              <span className="kpi-title" style={{ color: '#991b1b', fontSize: '0.85rem' }}>➖ إجمالي المدين (نقصان)</span>
-              <span className="kpi-value" style={{ color: '#dc2626', fontSize: '1.4rem' }}>-{formatMoneyNum(overviewTotals.debit)}</span>
+            <div className="kpi-card mod-kpi-red">
+              <span className="kpi-title">إجمالي المدين (نقصان)</span>
+              <span className="kpi-value" style={{ color: '#b91c1c' }}>-{formatMoneyNum(overviewTotals.debit)}</span>
             </div>
-            <div className="kpi-card" style={{ borderRight: '4px solid #0284c7', background: '#f0f9ff', padding: '0.7rem' }}>
-              <span className="kpi-title" style={{ color: '#0369a1', fontSize: '0.85rem' }}>📑 إيداعات اليومية المنقولة</span>
-              <span className="kpi-value" style={{ color: '#0284c7', fontSize: '1.4rem' }}>{formatMoneyNum(overviewTotals.daily)}</span>
+            <div className="kpi-card mod-kpi-slate">
+              <span className="kpi-title">إيداعات اليومية المنقولة</span>
+              <span className="kpi-value">{formatMoneyNum(overviewTotals.daily)}</span>
             </div>
-            <div className="kpi-card" style={{ borderRight: '4px solid #7c3aed', background: '#f5f3ff', padding: '0.7rem' }}>
-              <span className="kpi-title" style={{ color: '#5b21b6', fontSize: '0.85rem' }}>💳 مرحّل تلقائياً للمصاريف</span>
-              <span className="kpi-value" style={{ color: '#7c3aed', fontSize: '1.4rem' }}>{formatMoneyNum(overviewTotals.expenses)}</span>
+            <div className="kpi-card mod-kpi-amber">
+              <span className="kpi-title">مرحّل تلقائياً للمصاريف</span>
+              <span className="kpi-value" style={{ color: '#b45309' }}>{formatMoneyNum(overviewTotals.expenses)}</span>
             </div>
           </div>
 
           <div className="card">
-            <div className="card-header header-sales">
+            <div className="card-header">
               <span className="card-title">📋 جدول ملخص كافة الحسابات البنكية</span>
               <button type="button" className="btn btn-sm" onClick={openCreateAccountModal}>
                 + فتح حساب جديد
               </button>
             </div>
             <div className="table-responsive">
-              <table className="custom-table" style={{ fontSize: '0.84rem' }}>
+              <table className="custom-table">
                 <thead>
                   <tr>
                     <th style={{ width: '42px' }}>#</th>
@@ -918,35 +883,34 @@ function BanksContent() {
           <div
             className="card"
             style={{
-              marginBottom: '0.75rem',
-              padding: '0.75rem 1rem',
-              background: '#eff6ff',
-              border: '1px solid #bfdbfe',
-              borderRight: '5px solid #1e40af',
+              marginBottom: '0.85rem',
+              padding: '0.85rem 1.1rem',
+              background: '#eef3f9',
+              borderRight: '5px solid #1e3a5f',
             }}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
               <div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-                  <h2 style={{ fontSize: '1.15rem', fontWeight: 900, color: '#1e3a8a', margin: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', flexWrap: 'wrap' }}>
+                  <h2 style={{ fontSize: '13pt', fontWeight: 700, color: '#152b47', margin: 0 }}>
                     🏦 {activeAccount.name}
                   </h2>
                   {activeAccount.bank_name && activeAccount.bank_name !== activeAccount.name && (
-                    <span style={{ fontSize: '0.8rem', fontWeight: 700, color: '#475569' }}>
+                    <span style={{ fontSize: '11pt', fontWeight: 600, color: '#475569' }}>
                       ({activeAccount.bank_name})
                     </span>
                   )}
                   {activeAccount.account_number && (
                     <span
                       style={{
-                        fontSize: '0.76rem',
+                        fontSize: '10.5pt',
                         fontWeight: 700,
                         background: '#ffffff',
-                        border: '1px solid #bfdbfe',
-                        padding: '1px 8px',
-                        borderRadius: '5px',
+                        border: '1px solid #c5d4e6',
+                        padding: '2px 10px',
+                        borderRadius: '6px',
                         direction: 'ltr',
-                        color: '#1e40af',
+                        color: '#1e3a5f',
                       }}
                     >
                       {activeAccount.account_number}
@@ -955,20 +919,21 @@ function BanksContent() {
                   {activeAccount.linked_deposit_label && (
                     <span
                       style={{
-                        fontSize: '0.76rem',
-                        fontWeight: 800,
-                        background: '#dbeafe',
-                        color: '#1d4ed8',
-                        padding: '2px 9px',
-                        borderRadius: '12px',
+                        fontSize: '10pt',
+                        fontWeight: 700,
+                        background: '#ffffff',
+                        border: '1px solid #c5d4e6',
+                        color: '#1e3a5f',
+                        padding: '2px 10px',
+                        borderRadius: '6px',
                       }}
                     >
-                      🔗 نقل تلقائي للإيداعات من دفتر اليومية: {activeAccount.linked_deposit_label}
+                      🔗 نقل تلقائي: {activeAccount.linked_deposit_label}
                     </span>
                   )}
                 </div>
                 {activeAccount.notes && (
-                  <div style={{ fontSize: '0.78rem', color: '#475569', marginTop: '4px' }}>
+                  <div style={{ fontSize: '10.5pt', color: '#475569', marginTop: '4px' }}>
                     {activeAccount.notes}
                   </div>
                 )}
@@ -993,72 +958,52 @@ function BanksContent() {
           </div>
 
           {/* Account KPIs */}
-          <div
-            className="module-kpi-grid"
-            style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', marginBottom: '0.8rem' }}
-          >
-            <div className="kpi-card" style={{ borderRight: '4px solid #1e40af', background: '#eff6ff', padding: '0.68rem' }}>
-              <span className="kpi-title" style={{ color: '#1e3a8a', fontSize: '0.82rem' }}>💰 الرصيد الحالي للحساب</span>
+          <div className="module-kpi-grid">
+            <div className="kpi-card mod-kpi-navy">
+              <span className="kpi-title">الرصيد الحالي للحساب</span>
               <span
                 className="kpi-value"
                 style={{
-                  color: activeAccountDetails.summary.current_balance >= 0 ? '#1d4ed8' : '#dc2626',
-                  fontSize: '1.35rem',
+                  color: activeAccountDetails.summary.current_balance >= 0 ? '#1e3a5f' : '#b91c1c',
                 }}
               >
                 {formatMoneyNum(activeAccountDetails.summary.current_balance)}
               </span>
             </div>
-            <div className="kpi-card" style={{ borderRight: '4px solid #059669', background: '#ecfdf5', padding: '0.68rem' }}>
-              <span className="kpi-title" style={{ color: '#065f46', fontSize: '0.82rem' }}>➕ إجمالي الدائن (المفلتر)</span>
-              <span className="kpi-value" style={{ color: '#059669', fontSize: '1.35rem' }}>
+            <div className="kpi-card mod-kpi-green">
+              <span className="kpi-title">إجمالي الدائن (المفلتر)</span>
+              <span className="kpi-value" style={{ color: '#047857' }}>
                 +{formatMoneyNum(filteredTotals.credit)}
               </span>
             </div>
-            <div className="kpi-card" style={{ borderRight: '4px solid #dc2626', background: '#fef2f2', padding: '0.68rem' }}>
-              <span className="kpi-title" style={{ color: '#991b1b', fontSize: '0.82rem' }}>➖ إجمالي المدين (المفلتر)</span>
-              <span className="kpi-value" style={{ color: '#dc2626', fontSize: '1.35rem' }}>
+            <div className="kpi-card mod-kpi-red">
+              <span className="kpi-title">إجمالي المدين (المفلتر)</span>
+              <span className="kpi-value" style={{ color: '#b91c1c' }}>
                 -{formatMoneyNum(filteredTotals.debit)}
               </span>
             </div>
-            <div className="kpi-card" style={{ borderRight: '4px solid #0284c7', background: '#f0f9ff', padding: '0.68rem' }}>
-              <span className="kpi-title" style={{ color: '#0369a1', fontSize: '0.82rem' }}>📑 إيداعات اليومية المنقولة</span>
-              <span className="kpi-value" style={{ color: '#0284c7', fontSize: '1.35rem' }}>
+            <div className="kpi-card mod-kpi-slate">
+              <span className="kpi-title">إيداعات اليومية المنقولة</span>
+              <span className="kpi-value">
                 {formatMoneyNum(filteredTotals.dailyDeposits)}
               </span>
             </div>
-            <div className="kpi-card" style={{ borderRight: '4px solid #7c3aed', background: '#f5f3ff', padding: '0.68rem' }}>
-              <span className="kpi-title" style={{ color: '#5b21b6', fontSize: '0.82rem' }}>💳 مرحّل تلقائياً للمصاريف</span>
-              <span className="kpi-value" style={{ color: '#7c3aed', fontSize: '1.35rem' }}>
+            <div className="kpi-card mod-kpi-amber">
+              <span className="kpi-title">مرحّل تلقائياً للمصاريف</span>
+              <span className="kpi-value" style={{ color: '#b45309' }}>
                 {formatMoneyNum(filteredTotals.transferredExpenses)}
               </span>
             </div>
           </div>
 
           {/* Add Bank Movement Form */}
-          <div
-            className="card"
-            style={{
-              marginBottom: '0.85rem',
-              border: '1px solid #cbd5e1',
-              boxShadow: '0 1px 3px rgba(0,0,0,0.05)',
-            }}
-          >
-            <div
-              className="card-header"
-              style={{
-                background: '#f8fafc',
-                borderBottom: '1px solid #e2e8f0',
-                padding: '0.55rem 0.9rem',
-                flexWrap: 'wrap',
-                gap: '0.4rem',
-              }}
-            >
-              <span className="card-title" style={{ color: '#0f172a', fontWeight: 800, fontSize: '0.88rem' }}>
+          <div className="card">
+            <div className="card-header mod-header-light">
+              <span className="card-title">
                 📝 تثبيت حركة جديدة في حساب ({activeAccount.name}) — دائن (+) / مدين (-)
               </span>
-              <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#0f766e' }}>
-                ✨ الترحيل التلقائي للمصاريف مفعّل: أي بيان في خانة المدين يطابق بند مصروف (مثل: عمولات بنكية) يُنقل تلقائياً لصفحة المصاريف
+              <span style={{ fontSize: '10pt', fontWeight: 600, color: '#047857' }}>
+                ✨ الترحيل التلقائي للمصاريف مفعّل عند مطابقة بيان المدين
               </span>
             </div>
             <form onSubmit={handleAddTransaction} style={{ padding: '0.85rem 0.95rem' }}>
@@ -1348,31 +1293,28 @@ function BanksContent() {
 
           {/* Bank Movements Ledger Table */}
           <div className="card" style={{ marginBottom: 0 }}>
-            <div
-              className="card-header header-sales"
-              style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}
-            >
+            <div className="card-header">
               <span className="card-title">
                 📋 جدول حركات الحساب البنكي — {activeAccount.name} ({filteredMovements.length} حركة)
               </span>
-              <span style={{ fontSize: '0.76rem', color: '#dbeafe', fontWeight: 700 }}>
-                الترتيب: من الأقدم إلى الأحدث مع الرصيد التراكمي بعد كل حركة
+              <span className="mod-header-total-pill">
+                الترتيب: من الأقدم إلى الأحدث
               </span>
             </div>
             <div className="table-responsive" style={{ maxHeight: '68vh', overflowY: 'auto' }}>
-              <table className="custom-table" style={{ fontSize: '0.83rem', minWidth: '940px' }}>
+              <table className="custom-table" style={{ minWidth: '940px' }}>
                 <thead style={{ position: 'sticky', top: 0, zIndex: 5 }}>
                   <tr>
-                    <th style={{ width: '40px' }}>#</th>
-                    <th style={{ width: '92px' }}>اليوم</th>
-                    <th style={{ width: '105px' }}>التاريخ</th>
-                    <th style={{ width: '115px', background: '#dcfce7', color: '#166534' }}>دائن (+)</th>
-                    <th style={{ background: '#f0fdf4', color: '#166534' }}>البيان (دائن)</th>
-                    <th style={{ width: '115px', background: '#fee2e2', color: '#991b1b' }}>مدين (-)</th>
-                    <th style={{ background: '#fef2f2', color: '#991b1b' }}>البيان (مدين)</th>
-                    <th style={{ width: '125px', background: '#dbeafe', color: '#1e3a8a' }}>الرصيد التراكمي</th>
-                    <th style={{ width: '125px' }}>المصدر</th>
-                    <th style={{ width: '75px' }}>إجراء</th>
+                    <th style={{ width: '48px' }}>#</th>
+                    <th style={{ width: '98px' }}>اليوم</th>
+                    <th style={{ width: '115px' }}>التاريخ</th>
+                    <th style={{ width: '120px' }}>دائن (+)</th>
+                    <th>البيان (دائن)</th>
+                    <th style={{ width: '120px' }}>مدين (-)</th>
+                    <th>البيان (مدين)</th>
+                    <th style={{ width: '130px' }}>الرصيد التراكمي</th>
+                    <th style={{ width: '130px' }}>المصدر</th>
+                    <th style={{ width: '85px' }}>إجراء</th>
                   </tr>
                 </thead>
                 <tbody>

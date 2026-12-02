@@ -55,31 +55,31 @@ const SECTION_META: Record<
     label: 'شيكات المورّدون',
     shortLabel: 'المورّدون',
     icon: '🚚',
-    accent: '#2563eb',
-    borderColor: '#bfdbfe',
-    headerBg: 'linear-gradient(135deg, #1d4ed8 0%, #2563eb 100%)',
-    badgeBg: '#dbeafe',
-    badgeColor: '#1e40af',
+    accent: '#1e3a5f',
+    borderColor: '#c5d4e6',
+    headerBg: '#1e3a5f',
+    badgeBg: '#eef3f9',
+    badgeColor: '#152b47',
   },
   obligations: {
     label: 'شيكات الالتزامات',
     shortLabel: 'الالتزامات',
     icon: '📑',
-    accent: '#7c3aed',
-    borderColor: '#ddd6fe',
-    headerBg: 'linear-gradient(135deg, #6d28d9 0%, #7c3aed 100%)',
-    badgeBg: '#ede9fe',
-    badgeColor: '#5b21b6',
+    accent: '#334155',
+    borderColor: '#cbd5e1',
+    headerBg: '#334155',
+    badgeBg: '#f1f5f9',
+    badgeColor: '#1e293b',
   },
   other: {
     label: 'شيكات أخرى',
     shortLabel: 'أخرى',
     icon: '📂',
-    accent: '#0f766e',
-    borderColor: '#99f6e4',
-    headerBg: 'linear-gradient(135deg, #0f766e 0%, #0d9488 100%)',
-    badgeBg: '#ccfbf1',
-    badgeColor: '#115e59',
+    accent: '#14534d',
+    borderColor: '#b7d8d3',
+    headerBg: '#14534d',
+    badgeBg: '#eff8f6',
+    badgeColor: '#0f3f3a',
   },
 };
 
@@ -748,46 +748,37 @@ function ChecksContent() {
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', flexWrap: 'wrap' }}>
-            <span style={{ fontSize: '1.05rem', fontWeight: 900 }}>
+            <span style={{ fontSize: '12pt', fontWeight: 700 }}>
               {meta.icon} {meta.label}
             </span>
             <span
               style={{
                 background: 'rgba(255,255,255,0.2)',
                 color: '#ffffff',
-                padding: '2px 9px',
-                borderRadius: '12px',
-                fontSize: '0.78rem',
-                fontWeight: 800,
+                padding: '2px 10px',
+                borderRadius: '6px',
+                fontSize: '10.5pt',
+                fontWeight: 700,
               }}
             >
               {rows.length} شيك
             </span>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap', fontSize: '0.82rem', fontWeight: 800 }}>
-            <span style={{ background: 'rgba(255,255,255,0.16)', padding: '3px 9px', borderRadius: '6px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem', flexWrap: 'wrap', fontSize: '10.5pt', fontWeight: 700 }}>
+            <span style={{ background: 'rgba(255,255,255,0.16)', padding: '3px 10px', borderRadius: '6px' }}>
               القيمة: {formatMoney(sumAmount)}
             </span>
-            <span style={{ background: 'rgba(255,255,255,0.16)', padding: '3px 9px', borderRadius: '6px' }}>
+            <span style={{ background: 'rgba(255,255,255,0.16)', padding: '3px 10px', borderRadius: '6px' }}>
               الدفعات: {formatMoney(sumPaid)}
             </span>
-            <span style={{ background: 'rgba(255,255,255,0.24)', padding: '3px 9px', borderRadius: '6px' }}>
+            <span style={{ background: 'rgba(255,255,255,0.24)', padding: '3px 10px', borderRadius: '6px' }}>
               المتبقي: {formatMoney(sumRemaining)}
             </span>
             <button
               type="button"
               onClick={() => openAddCheckModal(secKey)}
-              style={{
-                background: '#ffffff',
-                color: meta.accent,
-                border: 'none',
-                borderRadius: '6px',
-                padding: '4px 10px',
-                fontSize: '0.78rem',
-                fontWeight: 800,
-                cursor: 'pointer',
-              }}
+              className="btn btn-sm"
             >
               + إضافة شيك هنا
             </button>
@@ -801,51 +792,35 @@ function ChecksContent() {
             alignItems: 'center',
             justifyContent: 'space-between',
             flexWrap: 'wrap',
-            gap: '0.5rem',
-            padding: '0.5rem 0.9rem',
-            background: '#f8fafc',
-            borderBottom: '1px solid #e2e8f0',
+            gap: '0.6rem',
+            padding: '0.65rem 1rem',
+            background: '#f6f8fb',
+            borderBottom: '1px solid #d5dde7',
           }}
         >
           <div
             style={{
               display: 'inline-flex',
               alignItems: 'center',
-              gap: '0.5rem',
+              gap: '0.55rem',
               flexWrap: 'wrap',
-              fontSize: '0.82rem',
+              fontSize: '11pt',
               fontWeight: 700,
             }}
           >
-            <label style={{ color: '#475569', fontWeight: 700 }}>من تاريخ:</label>
+            <label style={{ color: '#334155', fontWeight: 700 }}>من تاريخ:</label>
             <input
               type="date"
               className="form-input"
-              style={{
-                height: '32px',
-                padding: '2px 10px',
-                fontSize: '0.84rem',
-                width: 'auto',
-                borderRadius: '8px',
-                background: '#ffffff',
-                border: '1px solid #cbd5e1',
-              }}
+              style={{ width: 'auto' }}
               value={dateRange.from}
               onChange={(e) => updateSectionDate(secKey, 'from', e.target.value)}
             />
-            <label style={{ color: '#475569', fontWeight: 700, marginRight: '0.35rem' }}>إلى تاريخ:</label>
+            <label style={{ color: '#334155', fontWeight: 700, marginRight: '0.35rem' }}>إلى تاريخ:</label>
             <input
               type="date"
               className="form-input"
-              style={{
-                height: '32px',
-                padding: '2px 10px',
-                fontSize: '0.84rem',
-                width: 'auto',
-                borderRadius: '8px',
-                background: '#ffffff',
-                border: '1px solid #cbd5e1',
-              }}
+              style={{ width: 'auto' }}
               value={dateRange.to}
               onChange={(e) => updateSectionDate(secKey, 'to', e.target.value)}
             />
@@ -853,7 +828,6 @@ function ChecksContent() {
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                style={{ height: '30px', padding: '0 10px', fontSize: '0.76rem' }}
                 onClick={() =>
                   setSectionDateFilters((prev) => ({
                     ...prev,
@@ -866,14 +840,14 @@ function ChecksContent() {
             )}
           </div>
           {hasDateFilter && (
-            <span style={{ fontSize: '0.76rem', fontWeight: 700, color: meta.accent }}>
+            <span style={{ fontSize: '10.5pt', fontWeight: 700, color: meta.accent }}>
               عرض الشيكات المفلترة بالتاريخ ({rows.length} شيك)
             </span>
           )}
         </div>
 
         <div className="table-responsive">
-          <table className="custom-table" style={{ fontSize: '0.82rem', margin: 0 }}>
+          <table className="custom-table" style={{ margin: 0 }}>
             <thead>
               <tr>
                 <th style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>رقم الشيك</th>
@@ -1151,31 +1125,13 @@ function ChecksContent() {
       </div>
 
       {/* Section Switcher & Filters */}
-      <div
-        className="card"
-        style={{
-          marginBottom: '0.8rem',
-          padding: '0.7rem 0.95rem',
-          background: '#ffffff',
-          border: '1px solid #e2e8f0',
-          borderRadius: '10px',
-        }}
-      >
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.6rem', marginBottom: '0.6rem' }}>
+      <div className="sales-filters-card">
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.65rem', marginBottom: '0.75rem' }}>
           <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap', alignItems: 'center' }}>
             <button
               type="button"
               onClick={() => setSectionFilter('all')}
-              style={{
-                padding: '5px 12px',
-                fontSize: '0.8rem',
-                fontWeight: 800,
-                borderRadius: '7px',
-                cursor: 'pointer',
-                border: sectionFilter === 'all' ? '1.5px solid #0f172a' : '1px solid #cbd5e1',
-                background: sectionFilter === 'all' ? '#0f172a' : '#f8fafc',
-                color: sectionFilter === 'all' ? '#ffffff' : '#334155',
-              }}
+              className={sectionFilter === 'all' ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'}
             >
               📋 كل الأقسام ({sectionCounts.all})
             </button>
@@ -1188,16 +1144,7 @@ function ChecksContent() {
                   key={key}
                   type="button"
                   onClick={() => setSectionFilter(key)}
-                  style={{
-                    padding: '5px 12px',
-                    fontSize: '0.8rem',
-                    fontWeight: 800,
-                    borderRadius: '7px',
-                    cursor: 'pointer',
-                    border: isSel ? `1.5px solid ${meta.accent}` : `1px solid ${meta.borderColor}`,
-                    background: isSel ? meta.accent : meta.badgeBg,
-                    color: isSel ? '#ffffff' : meta.badgeColor,
-                  }}
+                  className={isSel ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'}
                 >
                   {meta.icon} {meta.label} ({sectionCounts[key]})
                 </button>
@@ -1205,17 +1152,17 @@ function ChecksContent() {
             })}
           </div>
 
-          <div style={{ fontSize: '0.76rem', color: '#64748b', fontWeight: 700 }}>
-            💡 المتبقي من الشيك = قيمة الشيك − الدفعات | الإشارات: ➕ دفعة • ✏️ تعديل • 🗑️ مسح
+          <div style={{ fontSize: '10pt', color: '#475569', fontWeight: 600 }}>
+            💡 المتبقي من الشيك = قيمة الشيك − الدفعات
           </div>
         </div>
 
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.55rem' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-            <label style={{ fontSize: '0.78rem', fontWeight: 700, color: '#475569' }}>الحالة:</label>
+        <div className="filters-row">
+          <div className="filter-item">
+            <label>الحالة:</label>
             <select
               className="form-input"
-              style={{ height: '30px', fontSize: '0.8rem', borderRadius: '6px', width: 'auto' }}
+              style={{ width: 'auto' }}
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value as 'all' | CheckStatusKey)}
             >
@@ -1228,11 +1175,11 @@ function ChecksContent() {
             </select>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-            <label style={{ fontSize: '0.78rem', fontWeight: 700, color: '#475569' }}>البنك:</label>
+          <div className="filter-item">
+            <label>البنك:</label>
             <select
               className="form-input"
-              style={{ height: '30px', fontSize: '0.8rem', borderRadius: '6px', width: 'auto' }}
+              style={{ width: 'auto' }}
               value={bankFilter}
               onChange={(e) => setBankFilter(e.target.value)}
             >
@@ -1245,11 +1192,11 @@ function ChecksContent() {
             </select>
           </div>
 
-          <div style={{ flex: 1, minWidth: '180px' }}>
+          <div className="filter-item" style={{ flex: 1, minWidth: '210px' }}>
             <input
               type="text"
               className="form-input"
-              style={{ height: '30px', fontSize: '0.8rem', borderRadius: '6px', width: '100%' }}
+              style={{ width: '100%' }}
               placeholder="🔍 بحث برقم الشيك، اسم المستفيد، البنك، أو الملاحظات..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
@@ -1257,7 +1204,7 @@ function ChecksContent() {
           </div>
 
           {(sectionFilter !== 'all' || statusFilter !== 'all' || bankFilter !== 'all' || searchQuery) && (
-            <button type="button" className="btn btn-secondary btn-sm" onClick={resetFilters}>
+            <button type="button" className="btn btn-danger btn-sm" onClick={resetFilters}>
               إعادة ضبط
             </button>
           )}
@@ -1265,51 +1212,38 @@ function ChecksContent() {
       </div>
 
       {/* KPI Summary Cards */}
-      <div
-        className="module-kpi-grid"
-        style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', marginBottom: '0.95rem', gap: '0.6rem' }}
-      >
-        <div className="kpi-card" style={{ borderRight: '4px solid #2563eb', background: '#eff6ff', padding: '0.7rem' }}>
-          <span className="kpi-title" style={{ color: '#1e40af', fontWeight: 800, fontSize: '0.84rem' }}>
-            🚚 شيكات المورّدون
-          </span>
-          <span className="kpi-value" style={{ color: '#1d4ed8', fontSize: '1.35rem' }}>
+      <div className="module-kpi-grid">
+        <div className="kpi-card mod-kpi-navy">
+          <span className="kpi-title">شيكات المورّدون</span>
+          <span className="kpi-value" style={{ color: '#1e3a5f' }}>
             {formatMoney(kpiStats.suppliersTotal)}
           </span>
         </div>
 
-        <div className="kpi-card" style={{ borderRight: '4px solid #7c3aed', background: '#f5f3ff', padding: '0.7rem' }}>
-          <span className="kpi-title" style={{ color: '#5b21b6', fontWeight: 800, fontSize: '0.84rem' }}>
-            📑 شيكات الالتزامات
-          </span>
-          <span className="kpi-value" style={{ color: '#6d28d9', fontSize: '1.35rem' }}>
+        <div className="kpi-card mod-kpi-slate">
+          <span className="kpi-title">شيكات الالتزامات</span>
+          <span className="kpi-value" style={{ color: '#334155' }}>
             {formatMoney(kpiStats.obligationsTotal)}
           </span>
         </div>
 
-        <div className="kpi-card" style={{ borderRight: '4px solid #0f172a', background: '#f8fafc', padding: '0.7rem' }}>
-          <span className="kpi-title" style={{ color: '#334155', fontWeight: 800, fontSize: '0.84rem' }}>
-            💵 إجمالي قيمة الشيكات
-          </span>
-          <span className="kpi-value" style={{ color: '#0f172a', fontSize: '1.35rem' }}>
+        <div className="kpi-card mod-kpi-navy">
+          <span className="kpi-title">إجمالي قيمة الشيكات</span>
+          <span className="kpi-value">
             {formatMoney(kpiStats.totalAmount)}
           </span>
         </div>
 
-        <div className="kpi-card" style={{ borderRight: '4px solid #059669', background: '#ecfdf5', padding: '0.7rem' }}>
-          <span className="kpi-title" style={{ color: '#065f46', fontWeight: 800, fontSize: '0.84rem' }}>
-            ✅ إجمالي الدفعات
-          </span>
-          <span className="kpi-value" style={{ color: '#059669', fontSize: '1.35rem' }}>
+        <div className="kpi-card mod-kpi-green">
+          <span className="kpi-title">إجمالي الدفعات</span>
+          <span className="kpi-value" style={{ color: '#047857' }}>
             {formatMoney(kpiStats.totalPaid)}
           </span>
         </div>
 
-        <div className="kpi-card" style={{ borderRight: '4px solid #dc2626', background: '#fef2f2', padding: '0.7rem' }}>
-          <span className="kpi-title" style={{ color: '#991b1b', fontWeight: 800, fontSize: '0.84rem' }}>
-            ⏳ المتبقي من الشيكات
-          </span>
-          <span className="kpi-value" style={{ color: '#dc2626', fontSize: '1.35rem' }}>
+        <div className="kpi-card mod-kpi-red">
+          <span className="kpi-title">المتبقي من الشيكات</span>
+          <span className="kpi-value" style={{ color: '#b91c1c' }}>
             {formatMoney(kpiStats.totalRemaining)}
           </span>
         </div>

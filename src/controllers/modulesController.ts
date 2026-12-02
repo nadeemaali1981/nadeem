@@ -204,9 +204,9 @@ window.applySalesFilters = function() {
         <td style="text-align: center; ${cIttihad > 0 ? 'font-weight:600;' : 'color:#94a3b8;'}">${formatCurrency(cIttihad)}</td>
         <td style="text-align: center; ${cIttihadQr > 0 ? 'font-weight:600;' : 'color:#94a3b8;'}">${formatCurrency(cIttihadQr)}</td>
         <td style="text-align: center; ${cCliq > 0 ? 'font-weight:600;' : 'color:#94a3b8;'}">${formatCurrency(cCliq)}</td>
-        <td style="text-align: center; font-weight: 800; color: #1e40af; background: #f0f7ff;">${formatCurrency(cTotal)}</td>
-        <td style="text-align: center; font-weight: 700; color: #be185d; background: #fdf2f8;">${cItems.toLocaleString()}</td>
-        <td style="text-align: center; font-size: 0.8rem; color: #475569; max-width: 250px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${r.notes || ''}">
+        <td style="text-align: center; font-weight: 700; color: #1e3a5f; background: #eef3f9;">${formatCurrency(cTotal)}</td>
+        <td style="text-align: center; font-weight: 700; color: #b45309;">${cItems.toLocaleString()}</td>
+        <td style="text-align: center; color: #475569; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${r.notes || ''}">
           ${r.notes || '-'}
         </td>
       </tr>
@@ -244,22 +244,22 @@ window.applySalesFilters = function() {
       : '';
     tfoot.innerHTML = `
       <tr>
-        <td colspan="2" style="font-weight: 800; text-align: center; background: #cbd5e1; color: #0f172a;">
+        <td colspan="2" style="font-weight: 700; text-align: center;">
           الإجمالي (${filtered.length} يوم)
         </td>
-        <td style="text-align: center; font-weight: 800;">${formatCurrency(sumCash)}</td>
-        <td style="text-align: center; font-weight: 800;" ${footDeliveryTitle}>${formatCurrency(sumDeliveryCombined)}</td>
-        <td style="text-align: center; font-weight: 800;">${formatCurrency(sumVisa)}</td>
-        <td style="text-align: center; font-weight: 800;">${formatCurrency(sumIttihad)}</td>
-        <td style="text-align: center; font-weight: 800;">${formatCurrency(sumIttihadQr)}</td>
-        <td style="text-align: center; font-weight: 800;">${formatCurrency(sumCliq)}</td>
-        <td style="text-align: center; font-weight: 800; color: #1e40af; background: #e0f2fe; font-size: 0.95rem;">
+        <td style="text-align: center; font-weight: 700;">${formatCurrency(sumCash)}</td>
+        <td style="text-align: center; font-weight: 700;" ${footDeliveryTitle}>${formatCurrency(sumDeliveryCombined)}</td>
+        <td style="text-align: center; font-weight: 700;">${formatCurrency(sumVisa)}</td>
+        <td style="text-align: center; font-weight: 700;">${formatCurrency(sumIttihad)}</td>
+        <td style="text-align: center; font-weight: 700;">${formatCurrency(sumIttihadQr)}</td>
+        <td style="text-align: center; font-weight: 700;">${formatCurrency(sumCliq)}</td>
+        <td style="text-align: center; font-weight: 700; color: #152b47;">
           ${formatCurrency(sumGrandTotal)}
         </td>
-        <td style="text-align: center; font-weight: 800; color: #be185d; background: #fce7f3; font-size: 0.95rem;">
+        <td style="text-align: center; font-weight: 700; color: #b45309;">
           ${sumItemsCount.toLocaleString()}
         </td>
-        <td style="background: #cbd5e1;"></td>
+        <td></td>
       </tr>
     `;
   }
@@ -1141,10 +1141,7 @@ function renderSuppliersNavTabs(suppliers: any[]) {
   const isOverviewActive = !activeSupplierStatementName;
   const allBtn = document.createElement('button');
   allBtn.type = 'button';
-  allBtn.className = 'btn btn-secondary btn-sm';
-  allBtn.style.cssText = isOverviewActive
-    ? 'padding: 5px 12px; font-size: 0.82rem; font-weight: 800; border-radius: 6px; background: #1e3a8a; border: 1px solid #1e3a8a; color: #ffffff; box-shadow: 0 1px 3px rgba(30,58,138,0.25);'
-    : 'padding: 5px 12px; font-size: 0.82rem; font-weight: 700; border-radius: 6px; background: #f8fafc; border: 1px solid #cbd5e1; color: #334155;';
+  allBtn.className = isOverviewActive ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm';
   allBtn.innerHTML = '📋 جدول جميع الموردين';
   allBtn.onclick = () => showSuppliersOverview();
   tabsContainer.appendChild(allBtn);
@@ -1153,11 +1150,8 @@ function renderSuppliersNavTabs(suppliers: any[]) {
   list.forEach(s => {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'btn btn-sm';
     const isCurrent = activeKey !== '' && activeKey === s.name.toLowerCase();
-    btn.style.cssText = isCurrent
-      ? 'padding: 5px 12px; font-size: 0.82rem; font-weight: 800; border-radius: 6px; background: #2563eb; color: #fff; border: 1px solid #1d4ed8; box-shadow: 0 1px 3px rgba(37,99,235,0.25);'
-      : 'padding: 5px 12px; font-size: 0.82rem; font-weight: 700; border-radius: 6px; background: #eff6ff; color: #1e40af; border: 1px solid #bfdbfe; transition: all 0.15s;';
+    btn.className = isCurrent ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm';
     btn.innerHTML = `🚚 ${escapeHtml(s.name)}`;
     btn.onclick = () => openSupplierStatementPage(s.id, s.name);
     tabsContainer.appendChild(btn);
@@ -1601,11 +1595,8 @@ function renderEmployeesNavTabs(employees: any[]) {
   // زر "جدول جميع الموظفين"
   const allBtn = document.createElement('button');
   allBtn.type = 'button';
-  allBtn.className = 'btn btn-secondary btn-sm';
   const isAllActive = !activeEmployeeDetailId;
-  allBtn.style.cssText = isAllActive
-    ? 'padding: 5px 12px; font-size: 0.82rem; font-weight: 800; border-radius: 6px; background: #0d9488; color: #fff; border: 1px solid #0f766e; box-shadow: 0 1px 3px rgba(13,148,136,0.25);'
-    : 'padding: 5px 12px; font-size: 0.82rem; font-weight: 700; border-radius: 6px; background: #f8fafc; border: 1px solid #cbd5e1; color: #334155;';
+  allBtn.className = isAllActive ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm';
   allBtn.innerHTML = '📋 جدول جميع الموظفين';
   allBtn.onclick = () => showEmployeesOverview();
   tabsContainer.appendChild(allBtn);
@@ -1613,11 +1604,8 @@ function renderEmployeesNavTabs(employees: any[]) {
   list.forEach(e => {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.className = 'btn btn-sm';
     const isCurrent = Number(activeEmployeeDetailId) === Number(e.id);
-    btn.style.cssText = isCurrent
-      ? 'padding: 5px 12px; font-size: 0.82rem; font-weight: 800; border-radius: 6px; background: #0d9488; color: #fff; border: 1px solid #0f766e; box-shadow: 0 1px 3px rgba(13,148,136,0.25);'
-      : 'padding: 5px 12px; font-size: 0.82rem; font-weight: 700; border-radius: 6px; background: #f0fdfa; color: #0f766e; border: 1px solid #99f6e4; transition: all 0.15s;';
+    btn.className = isCurrent ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm';
     btn.innerHTML = '👤 ' + escapeHtml(e.name);
     btn.onclick = () => openEmployeeDetailPage(e.id);
     tabsContainer.appendChild(btn);
@@ -2346,46 +2334,14 @@ window.getSalesFieldName = function(key) {
 };
 
 window.showDailySettingsBranch = function(branchId, btnEl) {
-  // Update buttons
+  // Update buttons cleanly using unified CSS classes
   document.querySelectorAll('.daily-branch-btn').forEach(b => {
-    const btn = b as HTMLElement;
-    const branch = btn.getAttribute('data-branch');
-    btn.classList.remove('active');
-    if (branch === 'branch_daily_sales_fields') {
-      btn.style.background = '#fff';
-      btn.style.color = '#2563eb';
-      btn.style.border = '1.5px solid #2563eb';
-    } else if (branch === 'branch_daily_cash') {
-      btn.style.background = '#fff';
-      btn.style.color = '#059669';
-      btn.style.border = '1.5px solid #059669';
-    } else if (branch === 'branch_daily_perfumes') {
-      btn.style.background = '#fff';
-      btn.style.color = '#db2777';
-      btn.style.border = '1.5px solid #db2777';
-    } else if (branch === 'branch_daily_extra_revenues') {
-      btn.style.background = '#fff';
-      btn.style.color = '#0d9488';
-      btn.style.border = '1.5px solid #0d9488';
-    }
+    b.classList.remove('active');
   });
 
   const activeBtn = (btnEl || document.querySelector(`.daily-branch-btn[data-branch="${branchId}"]`)) as HTMLElement | null;
   if (activeBtn) {
     activeBtn.classList.add('active');
-    if (branchId === 'branch_daily_sales_fields') {
-      activeBtn.style.background = '#2563eb';
-      activeBtn.style.color = '#fff';
-    } else if (branchId === 'branch_daily_cash') {
-      activeBtn.style.background = '#059669';
-      activeBtn.style.color = '#fff';
-    } else if (branchId === 'branch_daily_perfumes') {
-      activeBtn.style.background = '#db2777';
-      activeBtn.style.color = '#fff';
-    } else if (branchId === 'branch_daily_extra_revenues') {
-      activeBtn.style.background = '#0d9488';
-      activeBtn.style.color = '#fff';
-    }
   }
 
   // Update panels

@@ -28,11 +28,11 @@ interface ModuleBlueprint {
 }
 
 const BADGE_CONFIG: Record<CommandItem['badgeType'], { label: string; bg: string; color: string; border: string }> = {
-  formula: { label: 'معادلة حسابية', bg: '#eff6ff', color: '#1d4ed8', border: '#bfdbfe' },
-  link: { label: 'ارتباط بين الصفحات', bg: '#f0fdfa', color: '#0f766e', border: '#99f6e4' },
+  formula: { label: 'معادلة حسابية', bg: '#eef3f9', color: '#152b47', border: '#c5d4e6' },
+  link: { label: 'ارتباط بين الصفحات', bg: '#ecfdf5', color: '#047857', border: '#a7f3d0' },
   rule: { label: 'قاعدة حماية وتحقق', bg: '#fef2f2', color: '#b91c1c', border: '#fecaca' },
   action: { label: 'أمر تشغيلي وترحيل', bg: '#fffbeb', color: '#b45309', border: '#fde68a' },
-  db: { label: 'قاعدة البيانات / API', bg: '#f5f3ff', color: '#6d28d9', border: '#ddd6fe' },
+  db: { label: 'قاعدة البيانات / API', bg: '#f1f5f9', color: '#334155', border: '#cbd5e1' },
 };
 
 const SYSTEM_MODULES: ModuleBlueprint[] = [
@@ -1150,8 +1150,8 @@ function SystemCommandsContent() {
             />
           </div>
 
-          <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap', alignItems: 'center' }}>
-            <span style={{ fontSize: '0.78rem', fontWeight: 700, color: '#475569' }}>تصفية حسب النوع:</span>
+          <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap', alignItems: 'center' }}>
+            <span style={{ fontSize: '11pt', fontWeight: 700, color: '#334155' }}>تصفية حسب النوع:</span>
             {[
               { key: 'all', label: 'الكل' },
               { key: 'formula', label: '🧮 معادلات حسابية' },
@@ -1166,17 +1166,7 @@ function SystemCommandsContent() {
                   key={f.key}
                   type="button"
                   onClick={() => setTypeFilter(f.key)}
-                  style={{
-                    padding: '4px 10px',
-                    fontSize: '0.76rem',
-                    fontWeight: 700,
-                    borderRadius: '6px',
-                    cursor: 'pointer',
-                    border: isSelected ? '1.5px solid #1e3a8a' : '1px solid #cbd5e1',
-                    background: isSelected ? '#1e3a8a' : '#ffffff',
-                    color: isSelected ? '#ffffff' : '#334155',
-                    transition: 'all 0.15s',
-                  }}
+                  className={isSelected ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm'}
                 >
                   {f.label}
                 </button>
@@ -1243,61 +1233,61 @@ function SystemCommandsContent() {
                 boxShadow: '0 2px 5px rgba(15, 23, 42, 0.04)',
               }}
             >
-              {/* Module Banner Header (Just like SettingsSection branch header) */}
+              {/* Module Banner Header */}
               <div
                 style={{
                   display: 'flex',
                   justifyContent: 'space-between',
                   alignItems: 'center',
                   flexWrap: 'wrap',
-                  gap: '0.6rem',
-                  background: mod.lightBg,
-                  padding: '0.8rem 1rem',
-                  borderBottom: `2px solid ${mod.accentColor}`,
+                  gap: '0.65rem',
+                  background: '#eef3f9',
+                  padding: '0.9rem 1.15rem',
+                  borderBottom: '2px solid #1e3a5f',
                 }}
               >
                 <div style={{ flex: '1 1 380px' }}>
                   <h3
                     style={{
-                      fontSize: '1rem',
-                      fontWeight: 900,
-                      color: mod.accentColor,
-                      marginBottom: '4px',
+                      fontSize: '12pt',
+                      fontWeight: 700,
+                      color: '#152b47',
+                      marginBottom: '5px',
                       display: 'flex',
                       alignItems: 'center',
-                      gap: '0.45rem',
+                      gap: '0.5rem',
                     }}
                   >
                     <span>{mod.icon}</span>
                     <span>{mod.title}</span>
                     <span
                       style={{
-                        fontSize: '0.72rem',
+                        fontSize: '10pt',
                         fontWeight: 700,
                         background: '#ffffff',
-                        color: mod.accentColor,
-                        border: `1px solid ${mod.borderColor}`,
-                        padding: '1px 8px',
-                        borderRadius: '12px',
+                        color: '#1e3a5f',
+                        border: '1px solid #c5d4e6',
+                        padding: '2px 10px',
+                        borderRadius: '6px',
                       }}
                     >
                       {mod.commands.length} أوامر
                     </span>
                   </h3>
-                  <p style={{ fontSize: '0.82rem', color: '#334155', lineHeight: 1.5, margin: 0 }}>
+                  <p style={{ fontSize: '11pt', color: '#334155', lineHeight: 1.55, margin: 0 }}>
                     {mod.summary}
                   </p>
                   <div
                     style={{
-                      marginTop: '6px',
-                      fontSize: '0.75rem',
+                      marginTop: '7px',
+                      fontSize: '10pt',
                       fontWeight: 700,
                       color: '#475569',
-                      background: 'rgba(255,255,255,0.75)',
+                      background: '#ffffff',
                       display: 'inline-block',
-                      padding: '2px 8px',
-                      borderRadius: '4px',
-                      border: `1px solid ${mod.borderColor}`,
+                      padding: '3px 10px',
+                      borderRadius: '6px',
+                      border: '1px solid #c5d4e6',
                     }}
                   >
                     🔌 مصدر البيانات: <span style={{ direction: 'ltr', unicodeBidi: 'embed' }}>{mod.dataSource}</span>
@@ -1307,29 +1297,21 @@ function SystemCommandsContent() {
                 {mod.targetTab && (
                   <button
                     type="button"
-                    className="btn btn-secondary btn-sm"
+                    className="btn btn-primary btn-sm"
                     onClick={() => jumpToPage(mod.targetTab)}
-                    style={{
-                      borderColor: mod.accentColor,
-                      color: mod.accentColor,
-                      fontWeight: 800,
-                      background: '#ffffff',
-                      height: '30px',
-                      padding: '0 0.75rem',
-                    }}
                   >
                     ↗️ فتح الصفحة مباشرة
                   </button>
                 )}
               </div>
 
-              {/* Progressive Cards Grid (Like إعدادات المبيعات والعمليات) */}
+              {/* Progressive Cards Grid */}
               <div
                 style={{
-                  padding: '0.85rem',
+                  padding: '1rem',
                   display: 'flex',
                   flexDirection: 'column',
-                  gap: '0.75rem',
+                  gap: '0.85rem',
                   background: '#ffffff',
                 }}
               >
@@ -1339,12 +1321,11 @@ function SystemCommandsContent() {
                     <div
                       key={cmd.step}
                       style={{
-                        border: '1px solid #e2e8f0',
-                        borderRight: `4px solid ${mod.accentColor}`,
+                        border: '1px solid #d5dde7',
+                        borderRight: '4px solid #1e3a5f',
                         borderRadius: '8px',
-                        padding: '0.75rem 0.9rem',
+                        padding: '0.85rem 1.05rem',
                         background: '#ffffff',
-                        boxShadow: '0 1px 2px rgba(0,0,0,0.03)',
                       }}
                     >
                       {/* Step Title Row */}
@@ -1354,34 +1335,34 @@ function SystemCommandsContent() {
                           justifyContent: 'space-between',
                           alignItems: 'center',
                           flexWrap: 'wrap',
-                          gap: '0.45rem',
-                          marginBottom: '0.5rem',
+                          gap: '0.5rem',
+                          marginBottom: '0.55rem',
                         }}
                       >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem', flexWrap: 'wrap' }}>
                           <span
                             style={{
-                              background: mod.accentColor,
+                              background: '#1e3a5f',
                               color: '#ffffff',
-                              fontWeight: 800,
-                              fontSize: '0.74rem',
-                              padding: '2px 8px',
+                              fontWeight: 700,
+                              fontSize: '10pt',
+                              padding: '2px 9px',
                               borderRadius: '5px',
                               direction: 'ltr',
                             }}
                           >
                             {cmd.step}
                           </span>
-                          <span style={{ fontWeight: 800, fontSize: '0.92rem', color: '#0f172a' }}>
+                          <span style={{ fontWeight: 700, fontSize: '11.5pt', color: '#0f172a' }}>
                             {cmd.title}
                           </span>
                         </div>
                         <span
                           style={{
-                            fontSize: '0.73rem',
-                            fontWeight: 800,
-                            padding: '2px 9px',
-                            borderRadius: '12px',
+                            fontSize: '10pt',
+                            fontWeight: 700,
+                            padding: '2px 10px',
+                            borderRadius: '6px',
                             background: badge.bg,
                             color: badge.color,
                             border: `1px solid ${badge.border}`,
@@ -1394,40 +1375,40 @@ function SystemCommandsContent() {
                       {/* Target Element / Field */}
                       <div
                         style={{
-                          fontSize: '0.79rem',
+                          fontSize: '11pt',
                           color: '#475569',
                           fontWeight: 700,
-                          marginBottom: '0.5rem',
+                          marginBottom: '0.55rem',
                         }}
                       >
-                        📍 الخانة / العنصر: <span style={{ color: '#1e293b' }}>{cmd.element}</span>
+                        📍 الخانة / العنصر: <span style={{ color: '#0f172a' }}>{cmd.element}</span>
                       </div>
 
-                      {/* Highlighted Formula / Command Box (Same clean callout look as إعدادات المبيعات والعمليات) */}
+                      {/* Highlighted Formula / Command Box */}
                       <div
                         style={{
-                          background: '#f0fdfa',
-                          border: '1px solid #99f6e4',
+                          background: '#f4f7fb',
+                          border: '1px solid #c5d4e6',
                           borderRadius: '6px',
-                          padding: '0.6rem 0.85rem',
-                          marginBottom: '0.55rem',
+                          padding: '0.65rem 0.9rem',
+                          marginBottom: '0.6rem',
                         }}
                       >
                         <div
                           style={{
-                            fontSize: '0.74rem',
-                            fontWeight: 800,
-                            color: '#0f766e',
-                            marginBottom: '3px',
+                            fontSize: '10.5pt',
+                            fontWeight: 700,
+                            color: '#1e3a5f',
+                            marginBottom: '4px',
                           }}
                         >
                           📐 الأمر / المعادلة المبني عليها:
                         </div>
                         <div
                           style={{
-                            fontSize: '0.84rem',
-                            fontWeight: 800,
-                            color: '#115e59',
+                            fontSize: '11pt',
+                            fontWeight: 700,
+                            color: '#0f172a',
                             lineHeight: 1.65,
                             whiteSpace: 'pre-line',
                           }}
@@ -1439,11 +1420,11 @@ function SystemCommandsContent() {
                       {/* Clear Step-by-Step Explanation */}
                       <div
                         style={{
-                          fontSize: '0.82rem',
+                          fontSize: '11pt',
                           color: '#334155',
                           lineHeight: 1.6,
-                          marginBottom: '0.6rem',
-                          padding: '0.45rem 0.65rem',
+                          marginBottom: '0.65rem',
+                          padding: '0.55rem 0.8rem',
                           background: '#f8fafc',
                           borderRadius: '6px',
                           border: '1px solid #e2e8f0',
@@ -1458,39 +1439,39 @@ function SystemCommandsContent() {
                         style={{
                           display: 'grid',
                           gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))',
-                          gap: '0.55rem',
+                          gap: '0.6rem',
                         }}
                       >
                         <div
                           style={{
-                            background: '#eff6ff',
-                            border: '1px solid #dbeafe',
+                            background: '#f6f8fb',
+                            border: '1px solid #d5dde7',
                             borderRadius: '6px',
-                            padding: '0.45rem 0.7rem',
-                            fontSize: '0.79rem',
-                            lineHeight: 1.5,
+                            padding: '0.55rem 0.8rem',
+                            fontSize: '10.5pt',
+                            lineHeight: 1.55,
                           }}
                         >
-                          <div style={{ fontWeight: 800, color: '#1e40af', marginBottom: '2px' }}>
+                          <div style={{ fontWeight: 700, color: '#1e3a5f', marginBottom: '2px' }}>
                             🔄 الارتباط داخل نفس الصفحة:
                           </div>
-                          <div style={{ color: '#1e3a8a' }}>{cmd.internalLink}</div>
+                          <div style={{ color: '#334155' }}>{cmd.internalLink}</div>
                         </div>
 
                         <div
                           style={{
-                            background: '#f5f3ff',
-                            border: '1px solid #ede9fe',
+                            background: '#f6f8fb',
+                            border: '1px solid #d5dde7',
                             borderRadius: '6px',
-                            padding: '0.45rem 0.7rem',
-                            fontSize: '0.79rem',
-                            lineHeight: 1.5,
+                            padding: '0.55rem 0.8rem',
+                            fontSize: '10.5pt',
+                            lineHeight: 1.55,
                           }}
                         >
-                          <div style={{ fontWeight: 800, color: '#5b21b6', marginBottom: '2px' }}>
+                          <div style={{ fontWeight: 700, color: '#047857', marginBottom: '2px' }}>
                             🔗 الارتباط بالصفحات الأخرى / قاعدة البيانات:
                           </div>
-                          <div style={{ color: '#4c1d95' }}>{cmd.externalLink}</div>
+                          <div style={{ color: '#334155' }}>{cmd.externalLink}</div>
                         </div>
                       </div>
                     </div>

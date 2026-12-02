@@ -321,38 +321,19 @@ function SoldItemsLedgerContent() {
           alignItems: 'center',
         }}
       >
-        <span style={{ fontSize: '0.82rem', fontWeight: 800, color: '#475569' }}>
+        <span style={{ fontSize: '11pt', fontWeight: 700, color: '#334155' }}>
           📑 فروع صفحة المصاريف:
         </span>
         <button
           type="button"
           onClick={goBackToExpenses}
-          style={{
-            padding: '5px 13px',
-            fontSize: '0.82rem',
-            fontWeight: 700,
-            borderRadius: '7px',
-            cursor: 'pointer',
-            border: '1px solid #cbd5e1',
-            background: '#f8fafc',
-            color: '#334155',
-          }}
+          className="btn btn-secondary btn-sm"
         >
           💳 سجل المصاريف (التشغيلية والثابتة)
         </button>
         <button
           type="button"
-          style={{
-            padding: '5px 13px',
-            fontSize: '0.82rem',
-            fontWeight: 800,
-            borderRadius: '7px',
-            cursor: 'pointer',
-            border: '1.5px solid #be185d',
-            background: '#be185d',
-            color: '#ffffff',
-            boxShadow: '0 2px 4px rgba(190,24,93,0.22)',
-          }}
+          className="btn btn-primary btn-sm"
         >
           📦 جدول عدد القطع المباعة (تحت المصاريف الثابتة)
         </button>
@@ -361,15 +342,15 @@ function SoldItemsLedgerContent() {
       {/* Formula Info Banner */}
       <div
         style={{
-          marginBottom: '0.75rem',
-          padding: '0.65rem 1rem',
+          marginBottom: '0.85rem',
+          padding: '0.75rem 1.05rem',
           borderRadius: '8px',
-          background: '#fdf2f8',
-          border: '1px solid #fbcfe8',
-          borderRight: '4px solid #be185d',
-          fontSize: '0.82rem',
-          color: '#831843',
-          fontWeight: 700,
+          background: '#eef3f9',
+          border: '1px solid #c5d4e6',
+          borderRight: '4px solid #1e3a5f',
+          fontSize: '11pt',
+          color: '#1e293b',
+          fontWeight: 600,
           lineHeight: 1.55,
         }}
       >
@@ -379,41 +360,37 @@ function SoldItemsLedgerContent() {
       </div>
 
       {/* KPI Cards */}
-      <div
-        className="module-kpi-grid"
-        style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', marginBottom: '0.85rem' }}
-      >
-        <div className="kpi-card" style={{ borderRight: '4px solid #d97706', background: '#fffbeb', padding: '0.7rem' }}>
-          <span className="kpi-title" style={{ color: '#92400e', fontSize: '0.82rem' }}>🏛️ الرصيد الافتتاحي</span>
-          <span className="kpi-value" style={{ color: '#b45309', fontSize: '1.35rem' }}>
+      <div className="module-kpi-grid">
+        <div className="kpi-card mod-kpi-amber">
+          <span className="kpi-title">الرصيد الافتتاحي</span>
+          <span className="kpi-value" style={{ color: '#b45309' }}>
             {formatMoneyNum(filteredTotals.opening)}
           </span>
         </div>
-        <div className="kpi-card" style={{ borderRight: '4px solid #be185d', background: '#fdf2f8', padding: '0.7rem' }}>
-          <span className="kpi-title" style={{ color: '#9d174d', fontSize: '0.82rem' }}>📦 إجمالي القطع المباعة</span>
-          <span className="kpi-value" style={{ color: '#be185d', fontSize: '1.35rem' }}>
+        <div className="kpi-card mod-kpi-slate">
+          <span className="kpi-title">إجمالي القطع المباعة</span>
+          <span className="kpi-value" style={{ color: '#1e3a5f' }}>
             {filteredTotals.items.toLocaleString()}
           </span>
         </div>
-        <div className="kpi-card" style={{ borderRight: '4px solid #059669', background: '#ecfdf5', padding: '0.7rem' }}>
-          <span className="kpi-title" style={{ color: '#065f46', fontSize: '0.82rem' }}>➕ إجمالي الدائن (القطع × 0.1)</span>
-          <span className="kpi-value" style={{ color: '#059669', fontSize: '1.35rem' }}>
+        <div className="kpi-card mod-kpi-green">
+          <span className="kpi-title">إجمالي الدائن (القطع × 0.1)</span>
+          <span className="kpi-value" style={{ color: '#047857' }}>
             +{formatMoneyNum(filteredTotals.credit)}
           </span>
         </div>
-        <div className="kpi-card" style={{ borderRight: '4px solid #dc2626', background: '#fef2f2', padding: '0.7rem' }}>
-          <span className="kpi-title" style={{ color: '#991b1b', fontSize: '0.82rem' }}>➖ إجمالي المدين</span>
-          <span className="kpi-value" style={{ color: '#dc2626', fontSize: '1.35rem' }}>
+        <div className="kpi-card mod-kpi-red">
+          <span className="kpi-title">إجمالي المدين</span>
+          <span className="kpi-value" style={{ color: '#b91c1c' }}>
             -{formatMoneyNum(filteredTotals.debit)}
           </span>
         </div>
-        <div className="kpi-card" style={{ borderRight: '4px solid #1e40af', background: '#eff6ff', padding: '0.7rem' }}>
-          <span className="kpi-title" style={{ color: '#1e3a8a', fontSize: '0.82rem' }}>💰 إجمالي المتوفر (دائن − مدين)</span>
+        <div className="kpi-card mod-kpi-navy">
+          <span className="kpi-title">إجمالي المتوفر (دائن − مدين)</span>
           <span
             className="kpi-value"
             style={{
-              color: filteredTotals.available >= 0 ? '#1d4ed8' : '#dc2626',
-              fontSize: '1.4rem',
+              color: filteredTotals.available >= 0 ? '#1e3a5f' : '#b91c1c',
             }}
           >
             {formatMoneyNum(filteredTotals.available)}
@@ -422,31 +399,21 @@ function SoldItemsLedgerContent() {
       </div>
 
       {/* Form: Add Opening Balance / Debit / Manual Credit */}
-      <div
-        className="card"
-        style={{
-          marginBottom: '0.85rem',
-          border: '1px solid #fbcfe8',
-          boxShadow: '0 1px 3px rgba(0,0,0,0.04)',
-        }}
-      >
-        <div
-          className="card-header"
-          style={{ background: '#fdf2f8', borderBottom: '1px solid #fbcfe8', padding: '0.55rem 0.9rem' }}
-        >
-          <span className="card-title" style={{ color: '#9d174d', fontWeight: 800, fontSize: '0.88rem' }}>
+      <div className="card">
+        <div className="card-header mod-header-light">
+          <span className="card-title">
             📝 تسجيل رصيد افتتاحي أو حركة مدين (-) / دائن (+)
           </span>
-          <span style={{ fontSize: '0.75rem', color: '#64748b', fontWeight: 600 }}>
+          <span style={{ fontSize: '10pt', color: '#475569', fontWeight: 600 }}>
             (حركات عدد القطع المباعة × 0.1 تُضاف تلقائياً من دفتر اليومية)
           </span>
         </div>
-        <form onSubmit={handleSubmit} style={{ padding: '0.85rem 0.95rem' }}>
+        <form onSubmit={handleSubmit} style={{ padding: '0.95rem 1.05rem' }}>
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))',
-              gap: '0.65rem',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))',
+              gap: '0.75rem',
               alignItems: 'end',
             }}
           >
@@ -462,12 +429,12 @@ function SoldItemsLedgerContent() {
             </div>
 
             <div className="form-group">
-              <label style={{ color: '#b45309' }}>رصيد افتتاحي:</label>
+              <label>رصيد افتتاحي:</label>
               <input
                 type="number"
                 step="any"
                 className="form-input"
-                style={{ textAlign: 'center', fontWeight: 800, borderColor: '#fde68a', background: '#fffbeb', color: '#b45309' }}
+                style={{ textAlign: 'center', fontWeight: 700, color: '#b45309' }}
                 placeholder="0.00"
                 value={formOpening}
                 onChange={(e) => setFormOpening(e.target.value)}
@@ -475,13 +442,13 @@ function SoldItemsLedgerContent() {
             </div>
 
             <div className="form-group">
-              <label style={{ color: '#047857' }}>دائن (+) [إضافي]:</label>
+              <label>دائن (+) [إضافي]:</label>
               <input
                 type="number"
                 step="any"
                 min="0"
                 className="form-input"
-                style={{ textAlign: 'center', fontWeight: 800, borderColor: '#a7f3d0', background: '#f0fdf4', color: '#047857' }}
+                style={{ textAlign: 'center', fontWeight: 700, color: '#047857' }}
                 placeholder="0.00"
                 value={formCredit}
                 onChange={(e) => setFormCredit(e.target.value)}
@@ -489,7 +456,7 @@ function SoldItemsLedgerContent() {
             </div>
 
             <div className="form-group">
-              <label style={{ color: '#047857' }}>البيان (بيان الدائن):</label>
+              <label>البيان (بيان الدائن):</label>
               <input
                 type="text"
                 className="form-input"
@@ -500,13 +467,13 @@ function SoldItemsLedgerContent() {
             </div>
 
             <div className="form-group">
-              <label style={{ color: '#b91c1c' }}>مدين (-) [يُخصم من المتوفر]:</label>
+              <label>مدين (-) [يُخصم من المتوفر]:</label>
               <input
                 type="number"
                 step="any"
                 min="0"
                 className="form-input"
-                style={{ textAlign: 'center', fontWeight: 800, borderColor: '#fecaca', background: '#fef2f2', color: '#b91c1c' }}
+                style={{ textAlign: 'center', fontWeight: 700, color: '#b91c1c' }}
                 placeholder="0.00"
                 value={formDebit}
                 onChange={(e) => setFormDebit(e.target.value)}
@@ -514,7 +481,7 @@ function SoldItemsLedgerContent() {
             </div>
 
             <div className="form-group">
-              <label style={{ color: '#b91c1c' }}>البيان (بيان المدين):</label>
+              <label>البيان (بيان المدين):</label>
               <input
                 type="text"
                 className="form-input"
@@ -529,7 +496,7 @@ function SoldItemsLedgerContent() {
                 type="submit"
                 disabled={saving}
                 className="btn btn-primary"
-                style={{ width: '100%', height: '32px', background: '#be185d', borderColor: '#9d174d', fontWeight: 800 }}
+                style={{ width: '100%' }}
               >
                 {saving ? 'جاري الحفظ...' : '💾 تثبيت الحركة'}
               </button>
@@ -539,14 +506,13 @@ function SoldItemsLedgerContent() {
       </div>
 
       {/* Filters Bar */}
-      <div className="sales-filters-card" style={{ marginBottom: '0.75rem' }}>
-        <div className="filters-row" style={{ gap: '0.55rem' }}>
+      <div className="sales-filters-card">
+        <div className="filters-row">
           <div className="filter-item">
             <label>من تاريخ:</label>
             <input
               type="date"
               className="form-input"
-              style={{ height: '29px' }}
               value={filterFrom}
               onChange={(e) => setFilterFrom(e.target.value)}
             />
@@ -556,7 +522,6 @@ function SoldItemsLedgerContent() {
             <input
               type="date"
               className="form-input"
-              style={{ height: '29px' }}
               value={filterTo}
               onChange={(e) => setFilterTo(e.target.value)}
             />
@@ -565,7 +530,6 @@ function SoldItemsLedgerContent() {
             <label>اليوم:</label>
             <select
               className="form-input"
-              style={{ height: '29px', fontWeight: 600 }}
               value={filterDay}
               onChange={(e) => setFilterDay(e.target.value)}
             >
@@ -583,28 +547,27 @@ function SoldItemsLedgerContent() {
             <label>النوع:</label>
             <select
               className="form-input"
-              style={{ height: '29px', fontWeight: 600 }}
               value={filterType}
               onChange={(e) => setFilterType(e.target.value)}
             >
               <option value="all">الكل</option>
-              <option value="opening">🏛️ رصيد افتتاحي</option>
-              <option value="credit">➕ دائن (عدد قطع مباعة)</option>
-              <option value="debit">➖ مدين</option>
+              <option value="opening">رصيد افتتاحي</option>
+              <option value="credit">دائن (عدد قطع مباعة)</option>
+              <option value="debit">مدين</option>
             </select>
           </div>
-          <div className="filter-item" style={{ flex: 1, minWidth: '170px' }}>
+          <div className="filter-item" style={{ flex: 1, minWidth: '185px' }}>
             <label>البيان:</label>
             <input
               type="text"
               className="form-input"
-              style={{ height: '29px', width: '100%' }}
+              style={{ width: '100%' }}
               placeholder="🔍 بحث في البيان أو التاريخ..."
               value={filterSearch}
               onChange={(e) => setFilterSearch(e.target.value)}
             />
           </div>
-          <div style={{ display: 'flex', gap: '0.3rem', alignItems: 'center', flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center', flexWrap: 'wrap' }}>
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => setQuickDate('today')}>
               اليوم
             </button>
@@ -629,42 +592,30 @@ function SoldItemsLedgerContent() {
 
       {/* Main Sold Items Ledger Table */}
       <div className="card" style={{ marginBottom: 0 }}>
-        <div
-          className="card-header"
-          style={{
-            background: '#9d174d',
-            color: '#ffffff',
-            borderBottom: '2px solid #831843',
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: '0.4rem',
-          }}
-        >
-          <span className="card-title" style={{ color: '#ffffff' }}>
+        <div className="card-header">
+          <span className="card-title">
             📦 جدول عدد القطع المباعة وحساب المتوفر ({filteredRows.length} حركة)
           </span>
-          <span style={{ fontSize: '0.77rem', color: '#fce7f3', fontWeight: 700 }}>
+          <span className="mod-header-total-pill">
             إجمالي المتوفر الكلي: {formatMoneyNum(summary.total_available)}
           </span>
         </div>
 
         <div className="table-responsive" style={{ maxHeight: '68vh', overflowY: 'auto' }}>
-          <table className="custom-table" style={{ fontSize: '0.83rem', minWidth: '980px' }}>
+          <table className="custom-table" style={{ minWidth: '980px' }}>
             <thead style={{ position: 'sticky', top: 0, zIndex: 5 }}>
               <tr>
-                <th style={{ width: '40px' }}>#</th>
-                <th style={{ width: '105px', background: '#fef3c7', color: '#92400e' }}>رصيد افتتاحي</th>
-                <th style={{ width: '88px' }}>اليوم</th>
-                <th style={{ width: '105px' }}>التاريخ</th>
-                <th style={{ width: '115px', background: '#fce7f3', color: '#9d174d' }}>عدد القطع المباعة</th>
-                <th style={{ width: '105px', background: '#dcfce7', color: '#166534' }}>دائن (+)</th>
-                <th style={{ background: '#f0fdf4', color: '#166534' }}>البيان (بيان الدائن)</th>
-                <th style={{ width: '105px', background: '#fee2e2', color: '#991b1b' }}>مدين (-)</th>
-                <th style={{ background: '#fef2f2', color: '#991b1b' }}>البيان (بيان المدين)</th>
-                <th style={{ width: '120px', background: '#dbeafe', color: '#1e3a8a' }}>إجمالي المتوفر</th>
-                <th style={{ width: '75px' }}>إجراء</th>
+                <th style={{ width: '48px' }}>#</th>
+                <th style={{ width: '115px' }}>رصيد افتتاحي</th>
+                <th style={{ width: '95px' }}>اليوم</th>
+                <th style={{ width: '115px' }}>التاريخ</th>
+                <th style={{ width: '125px' }}>عدد القطع المباعة</th>
+                <th style={{ width: '110px' }}>دائن (+)</th>
+                <th>البيان (بيان الدائن)</th>
+                <th style={{ width: '110px' }}>مدين (-)</th>
+                <th>البيان (بيان المدين)</th>
+                <th style={{ width: '125px' }}>إجمالي المتوفر</th>
+                <th style={{ width: '85px' }}>إجراء</th>
               </tr>
             </thead>
             <tbody>
@@ -712,9 +663,8 @@ function SoldItemsLedgerContent() {
                       <td
                         style={{
                           textAlign: 'center',
-                          fontWeight: 800,
-                          color: r.items_count > 0 ? '#be185d' : '#cbd5e1',
-                          background: r.items_count > 0 ? '#fdf2f8' : undefined,
+                          fontWeight: 700,
+                          color: r.items_count > 0 ? '#1e3a5f' : '#94a3b8',
                         }}
                       >
                         {r.items_count > 0 ? r.items_count.toLocaleString() : '-'}
