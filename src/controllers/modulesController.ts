@@ -1749,6 +1749,13 @@ async function handleEmpDetailDirectFilesUpload(event: any) {
     });
     if (!res.ok) throw new Error('تعذر رفع الملفات');
     notifyToastSafe(`تم رفع ${payloadFiles.length} ملف بنجاح!`);
+    // فتح جدول الملفات تلقائياً بعد الرفع ليظهر الملف المضاف
+    const filesCard = document.getElementById('empDetailCardFiles');
+    const filesToggleBtn = document.getElementById('btnToggleEmpFilesCard');
+    if (filesCard && filesCard.classList.contains('emp-card-collapsed')) {
+      filesCard.classList.remove('emp-card-collapsed');
+      if (filesToggleBtn) filesToggleBtn.textContent = '− إخفاء الجدول';
+    }
     await loadEmployeeDetailFiles(activeEmployeeDetailId);
     await loadEmployeesTab(true);
   } catch (err) {
@@ -1930,7 +1937,15 @@ function applyEmployeesFilters() {
   const filteredEmps = (currentEmployeesList || []).filter(e => {
     if (selectedEmpObj && Number(e.id) !== Number(selectedEmpObj.id)) return false;
     if (searchText) {
-      const empHay = [e.employee_id, e.name, e.phone, e.job_title].map(v => String(v || '').toLowerCase()).join(' ');
+      const empHay = [
+        e.employee_id,
+        e.name,
+        e.phone,
+        e.home_address,
+        e.emergency_phone,
+        e.employment_status,
+        e.job_title
+      ].map(v => String(v || '').toLowerCase()).join(' ');
       if (!empHay.includes(searchText) && !matchedEmpIdsFromTx.has(Number(e.id))) return false;
     }
     return true;
@@ -2169,7 +2184,7 @@ async function loadEmployeesTab(skipReopenDetail: boolean = false) {
     applyEmployeesFilters();
 
     if (activeEmployeeDetailId && !skipReopenDetail) {
-      openEmployeeDetailPage(activeEmployeeDetailId);
+      openEmployeeDetailPage(activeEmployeeDetailId, true);
     }
   } catch (err) {
     console.error('Error loading employees:', err);
@@ -2177,16 +2192,83 @@ async function loadEmployeesTab(skipReopenDetail: boolean = false) {
 }
 (window as any).loadEmployeesTab = loadEmployeesTab;
 
-async function openEmployeeDetailPage(empId: any) {
+function toggleEmployeeDetailCard(cardId: string, btnEl?: HTMLElement | null) {
+  const card = document.getElementById(cardId);
+  if (!card) return;
+  const isNowCollapsed = card.classList.toggle('emp-card-collapsed');
+  const toggleBtn = btnEl || card.querySelector('.emp-toggle-table-btn');
+  if (toggleBtn) {
+    toggleBtn.textContent = isNowCollapsed ? '+ إظهار الجدول' : '− إخفاء الجدول';
+  }
+}
+(window as any).toggleEmployeeDetailCard = toggleEmployeeDetailCard;
+
+function collapseAllEmployeeDetailCards() {
+  const detailEl = document.getElementById('employeeDetailView');
+  if (!detailEl) return;
+  detailEl.querySelectorAll('.emp-detail-card').forEach((cardEl) => {
+    cardEl.classList.add('emp-card-collapsed');
+    const btn = cardEl.querySelector('.emp-toggle-table-btn');
+    if (btn) btn.textContent = '+ إظهار الجدول';
+  });
+}
+(window as any).collapseAllEmployeeDetailCards = collapseAllEmployeeDetailCards;
+
+function styleEmployeeStatusSelect(selectEl: HTMLSelectElement | null) {
+  if (!selectEl) return;
+  if (selectEl.value === 'منقطع عن العمل') {
+    selectEl.style.color = '#991b1b';
+    selectEl.style.backgroundColor = '#fef2f2';
+    selectEl.style.borderColor = '#fca5a5';
+  } else {
+    selectEl.style.color = '#065f46';
+    selectEl.style.backgroundColor = '#ecfdf5';
+    selectEl.style.borderColor = '#6ee7b7';
+  }
+}
+
+async function updateActiveEmployeeStatus(newStatus: string) {
+  if (!activeEmployeeDetailId) return;
+  const normalized = String(newStatus || '').trim() === 'منقطع عن العمل' ? 'منقطع عن العمل' : 'على رأس عمله';
+  const selectEl = document.getElementById('empDetValStatus') as HTMLSelectElement | null;
+  styleEmployeeStatusSelect(selectEl);
+
+  try {
+    const res = await fetch('/api/modules/employees/' + activeEmployeeDetailId, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ employment_status: normalized })
+    });
+    if (!res.ok) throw new Error('تعذر تحديث حالة الموظف');
+    const updated = await res.json();
+    const target = currentEmployeesList.find(item => Number(item.id) === Number(activeEmployeeDetailId));
+    if (target) {
+      target.employment_status = updated?.employment_status || normalized;
+    }
+    notifyToastSafe(`تم تحديث حالة الموظف إلى: ${normalized}`);
+  } catch (err) {
+    console.error('Error updating employee status:', err);
+    alert('حدث خطأ أثناء حفظ حالة الموظف');
+  }
+}
+(window as any).updateActiveEmployeeStatus = updateActiveEmployeeStatus;
+
+async function openEmployeeDetailPage(empId: any, preserveCollapseState: boolean = false) {
   const emp = currentEmployeesList.find(item => Number(item.id) === Number(empId));
   if (!emp) return;
 
+  const isSameEmployee = Number(activeEmployeeDetailId) === Number(emp.id);
   activeEmployeeDetailId = Number(emp.id);
 
   const overviewEl = document.getElementById('employeesOverviewView');
   const detailEl = document.getElementById('employeeDetailView');
   if (overviewEl) overviewEl.style.display = 'none';
   if (detailEl) detailEl.style.display = 'block';
+
+  // إخفاء كافة جداول التبويبات الملونة افتراضياً عند الدخول إلى صفحة الموظف (على نفس شكل دفتر اليومية)
+  if (!preserveCollapseState || !isSameEmployee) {
+    collapseAllEmployeeDetailCards();
+  }
 
   renderEmployeesNavTabs(currentEmployeesList);
 
@@ -2196,9 +2278,6 @@ async function openEmployeeDetailPage(empId: any) {
 
   const cardSub = document.getElementById('empDetailCardSub');
   if (cardSub) cardSub.textContent = 'الرقم الوظيفي: ' + (emp.employee_id || '-');
-
-  const jobBadge = document.getElementById('empDetJobBadge');
-  if (jobBadge) jobBadge.textContent = emp.job_title || 'موظف مبيعات';
 
   // Set KPIs
   const kpiSalary = document.getElementById('empDetKpiSalary');
@@ -2222,38 +2301,34 @@ async function openEmployeeDetailPage(empId: any) {
     kpiNet.style.color = netRem < 0 ? '#dc2626' : '#059669';
   }
 
-  // Set Dedicated Table Values
-  const valId = document.getElementById('empDetValId');
+  // تعبئة جدول "معلومات الموظف" بنفس ترتيب خانات "+ إضافة موظف جديد"
   const valName = document.getElementById('empDetValName');
-  const valPhone = document.getElementById('empDetValPhone');
-  const valSalary = document.getElementById('empDetValSalary');
-  const valOfficialHire = document.getElementById('empDetValOfficialHireDate');
-  const valCurrentYear = document.getElementById('empDetValCurrentYearStartDate');
+  const valId = document.getElementById('empDetValId');
   const valDailyHours = document.getElementById('empDetValDailyHours');
-  const valSocial = document.getElementById('empDetValSocialSecuritySalary');
-  const overtimeRow = document.getElementById('empDetValOvertimeRow');
-  const valOvertime = document.getElementById('empDetValOvertimeHours');
+  const valMonthlyHours = document.getElementById('empDetValMonthlyHours');
+  const valPhone = document.getElementById('empDetValPhone');
+  const valHomeAddress = document.getElementById('empDetValHomeAddress');
+  const valEmergencyPhone = document.getElementById('empDetValEmergencyPhone');
+  const valStatus = document.getElementById('empDetValStatus') as HTMLSelectElement | null;
 
-  if (valId) valId.textContent = emp.employee_id || '-';
   if (valName) valName.textContent = emp.name || '-';
-  if (valPhone) valPhone.textContent = emp.phone || '-';
-  if (valSalary) valSalary.textContent = formatCurrency(basicSal);
-  if (valOfficialHire) valOfficialHire.textContent = emp.official_hire_date || '-';
-  if (valCurrentYear) valCurrentYear.textContent = emp.current_year_start_date || emp.hire_date || '-';
-  
-  const dailyHoursNum = Number(emp.daily_working_hours !== undefined && emp.daily_working_hours !== null && emp.daily_working_hours !== '' ? emp.daily_working_hours : 8);
-  if (valDailyHours) valDailyHours.textContent = dailyHoursNum + ' ساعات يومياً';
-  if (valSocial) valSocial.textContent = formatCurrency(socialSal);
+  if (valId) valId.textContent = emp.employee_id || '-';
 
-  if (overtimeRow && valOvertime) {
-    if (dailyHoursNum > 8) {
-      overtimeRow.style.display = 'table-row';
-      valOvertime.textContent = emp.overtime_purpose_hours 
-        ? emp.overtime_purpose_hours 
-        : ('احتساب إضافي (' + (Math.round((dailyHoursNum - 8) * 100) / 100) + ' ساعات تزيد عن 8 ساعات)');
-    } else {
-      overtimeRow.style.display = 'none';
-    }
+  const hasDailyHours = emp.daily_working_hours !== undefined && emp.daily_working_hours !== null && emp.daily_working_hours !== '';
+  const dailyHoursNum = hasDailyHours ? Number(emp.daily_working_hours) : 0;
+  if (valDailyHours) valDailyHours.textContent = hasDailyHours && dailyHoursNum > 0 ? `${dailyHoursNum} ساعات` : '-';
+
+  const hasMonthlyHours = emp.monthly_working_hours !== undefined && emp.monthly_working_hours !== null && emp.monthly_working_hours !== '';
+  const monthlyHoursNum = hasMonthlyHours ? Number(emp.monthly_working_hours) : 0;
+  if (valMonthlyHours) valMonthlyHours.textContent = hasMonthlyHours && monthlyHoursNum > 0 ? `${monthlyHoursNum} ساعة` : '-';
+
+  if (valPhone) valPhone.textContent = emp.phone || '-';
+  if (valHomeAddress) valHomeAddress.textContent = emp.home_address || '-';
+  if (valEmergencyPhone) valEmergencyPhone.textContent = emp.emergency_phone || '-';
+
+  if (valStatus) {
+    valStatus.value = String(emp.employment_status || '').trim() === 'منقطع عن العمل' ? 'منقطع عن العمل' : 'على رأس عمله';
+    styleEmployeeStatusSelect(valStatus);
   }
 
   // Reset detail filters when opening employee profile
@@ -2454,36 +2529,26 @@ window.openEditEmployeeModal = function(empId: number) {
   const titleEl = modal.querySelector('.modal-header h3');
   if (titleEl) titleEl.textContent = '✏️ تعديل بيانات الموظف';
 
-  const empIdInput = form.querySelector('[name="employee_id"]') as HTMLInputElement;
   const nameInput = form.querySelector('[name="name"]') as HTMLInputElement;
-  const phoneInput = form.querySelector('[name="phone"]') as HTMLInputElement;
-  const salaryInput = form.querySelector('[name="salary"]') as HTMLInputElement;
-  const currentYearDateInput = form.querySelector('[name="current_year_start_date"]') as HTMLInputElement;
-  const hireDateInput = form.querySelector('[name="hire_date"]') as HTMLInputElement;
-  const officialHireDateInput = form.querySelector('[name="official_hire_date"]') as HTMLInputElement;
+  const empIdInput = form.querySelector('[name="employee_id"]') as HTMLInputElement;
   const dailyHoursInput = form.querySelector('[name="daily_working_hours"]') as HTMLInputElement;
-  const socialSecurityInput = form.querySelector('[name="social_security_salary"]') as HTMLInputElement;
-  const overtimeInput = form.querySelector('[name="overtime_purpose_hours"]') as HTMLInputElement;
+  const monthlyHoursInput = form.querySelector('[name="monthly_working_hours"]') as HTMLInputElement;
+  const phoneInput = form.querySelector('[name="phone"]') as HTMLInputElement;
+  const homeAddressInput = form.querySelector('[name="home_address"]') as HTMLInputElement;
+  const emergencyPhoneInput = form.querySelector('[name="emergency_phone"]') as HTMLInputElement;
+  const statusSelect = form.querySelector('[name="employment_status"]') as HTMLSelectElement;
 
-  if (empIdInput) empIdInput.value = emp.employee_id || '';
   if (nameInput) nameInput.value = emp.name || '';
-  if (phoneInput) phoneInput.value = emp.phone || '';
-  if (salaryInput) salaryInput.value = emp.salary !== undefined && emp.salary !== null ? String(emp.salary) : '';
-  const cDate = emp.current_year_start_date || emp.hire_date || '';
-  if (currentYearDateInput) currentYearDateInput.value = cDate;
-  if (hireDateInput) hireDateInput.value = cDate;
-  if (officialHireDateInput) officialHireDateInput.value = emp.official_hire_date || '';
+  if (empIdInput) empIdInput.value = emp.employee_id || '';
   const dHours = emp.daily_working_hours !== undefined && emp.daily_working_hours !== null && emp.daily_working_hours !== '' ? String(emp.daily_working_hours) : '8';
   if (dailyHoursInput) dailyHoursInput.value = dHours;
-  if (socialSecurityInput) socialSecurityInput.value = emp.social_security_salary !== undefined && emp.social_security_salary !== null ? String(emp.social_security_salary) : '0';
-  if (overtimeInput) {
-    overtimeInput.value = emp.overtime_purpose_hours || '';
-    overtimeInput.removeAttribute('data-auto');
-  }
-
-  handleEmpDailyHoursChange(dHours);
-  if (overtimeInput && emp.overtime_purpose_hours) {
-    overtimeInput.value = emp.overtime_purpose_hours;
+  const mHours = emp.monthly_working_hours !== undefined && emp.monthly_working_hours !== null && Number(emp.monthly_working_hours) > 0 ? String(emp.monthly_working_hours) : '';
+  if (monthlyHoursInput) monthlyHoursInput.value = mHours;
+  if (phoneInput) phoneInput.value = emp.phone || '';
+  if (homeAddressInput) homeAddressInput.value = emp.home_address || '';
+  if (emergencyPhoneInput) emergencyPhoneInput.value = emp.emergency_phone || '';
+  if (statusSelect) {
+    statusSelect.value = String(emp.employment_status || '').trim() === 'منقطع عن العمل' ? 'منقطع عن العمل' : 'على رأس عمله';
   }
 
   pendingEmployeeFormFiles = [];
@@ -3679,9 +3744,12 @@ window.openModal = function(modalId) {
     if (titleEl) titleEl.textContent = '+ إضافة موظف جديد';
     const dailyHoursInput = form?.querySelector('[name="daily_working_hours"]') as HTMLInputElement;
     if (dailyHoursInput) dailyHoursInput.value = '8';
-    if (typeof (window as any).handleEmpDailyHoursChange === 'function') {
-      (window as any).handleEmpDailyHoursChange(8);
-    }
+    const statusSelect = form?.querySelector('[name="employment_status"]') as HTMLSelectElement;
+    if (statusSelect) statusSelect.value = 'على رأس عمله';
+    const nameInput = form?.querySelector('[name="name"]') as HTMLInputElement;
+    setTimeout(() => {
+      if (nameInput) nameInput.focus();
+    }, 40);
   }
   const m = document.getElementById(modalId);
   if (m) m.classList.add('open');
@@ -3779,9 +3847,9 @@ window.submitAddEmployee = async function(e) {
         form.reset();
         closeModal('modalAddEmployee');
         showToast('تم تعديل بيانات الموظف بنجاح!');
-        await loadEmployeesTab();
+        await loadEmployeesTab(true);
         if (activeEmployeeDetailId && Number(activeEmployeeDetailId) === Number(updatedId)) {
-          openEmployeeDetailPage(updatedId);
+          openEmployeeDetailPage(updatedId, true);
         }
       } else {
         const err = await res.json();
@@ -3818,9 +3886,9 @@ window.submitAddEmployee = async function(e) {
       form.reset();
       closeModal('modalAddEmployee');
       showToast('تمت إضافة الموظف بنجاح!');
-      await loadEmployeesTab();
+      await loadEmployeesTab(true);
       if (newEmp && newEmp.id) {
-        openEmployeeDetailPage(newEmp.id);
+        openEmployeeDetailPage(newEmp.id, false);
       }
     } else {
       const err = await res.json();

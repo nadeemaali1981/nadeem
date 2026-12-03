@@ -1733,6 +1733,52 @@ input, select, textarea, button {
   border-bottom: 2px solid #0f3f3a !important;
 }
 
+.module-view .card-header.header-advances {
+  background: #8a4b14 !important;
+  border-bottom: 2px solid #6b390d !important;
+}
+
+.module-view .card-header.header-perfumes {
+  background: #55325f !important;
+  border-bottom: 2px solid #3f2347 !important;
+}
+
+.module-view .card-header.header-deposits {
+  background: #3b3f6b !important;
+  border-bottom: 2px solid #2b2e52 !important;
+}
+
+.module-view .card-header.header-extra-revenues {
+  background: #165b46 !important;
+  border-bottom: 2px solid #0f4434 !important;
+}
+
+.module-view .card-header.header-dispatches {
+  background: #1d4e78 !important;
+  border-bottom: 2px solid #153a5a !important;
+}
+
+.module-view .card-header.header-notes {
+  background: #6b4c1e !important;
+  border-bottom: 2px solid #523914 !important;
+}
+
+/* Collapsible Daily-Journal-style tabs in Employee Detail View */
+#employeeDetailView .emp-detail-collapsible-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+#employeeDetailView .emp-detail-collapsible-stack > .card {
+  margin-bottom: 0 !important;
+}
+#employeeDetailView .card.emp-card-collapsed .emp-card-body {
+  display: none !important;
+}
+#employeeDetailView .card.emp-card-collapsed .card-header {
+  border-bottom: none !important;
+}
+
 .module-view .card-header.mod-header-slate {
   background: #334155 !important;
   border-bottom: 2px solid #1e293b !important;
