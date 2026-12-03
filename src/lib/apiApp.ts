@@ -356,8 +356,11 @@ app.post('/api/modules/employees/:id/attendance/import', async (c) => {
     });
 
     if (!parsed.rows || parsed.rows.length === 0) {
+      const headersNote = parsed.previewHeaders && parsed.previewHeaders.length > 0
+        ? ` (الأعمدة المقروءة: ${parsed.previewHeaders.join(' | ')})`
+        : '';
       return c.json({
-        error: 'تعذر استخراج أيام دوام من الملف المرفق. يرجى التأكد من أن الملف يحتوي على عمود التاريخ وبيانات الدوام.'
+        error: `تعذر استخراج أيام دوام من الملف "${fileName}". تأكد من وجود عمود التاريخ وبيانات الدوام.${headersNote}`
       }, 400);
     }
 
@@ -377,6 +380,56 @@ app.post('/api/modules/employees/:id/attendance/import', async (c) => {
   } catch (err: any) {
     console.error('Attendance import error:', err);
     return c.json({ error: err?.message || 'حدث خطأ أثناء تحليل واستيراد ملف الجدول' }, 400);
+  }
+});
+app.post('/api/modules/employees/:id/attendance/import-from-file/:fileId', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    const fileId = parseInt(c.req.param('fileId'), 10);
+    const body = await c.req.json().catch(() => ({}));
+    const defaultYear = parseInt(body?.default_year, 10) || new Date().getFullYear();
+    const employeeName = String(body?.employee_name || '');
+    const employeeCode = String(body?.employee_code || '');
+
+    const file = await db.getEmployeeFileById(fileId);
+    if (!file || !file.file_data) {
+      return c.json({ error: 'الملف المرفق غير موجود.' }, 404);
+    }
+    const base64Match = String(file.file_data).match(/^data:[^;]*;base64,(.+)$/);
+    const base64Str = base64Match ? base64Match[1] : String(file.file_data);
+    const buffer = Buffer.from(base64Str, 'base64');
+
+    const parsed = parseAttendanceWorkbook(buffer, file.file_name || 'attendance.xlsx', {
+      employeeName,
+      employeeCode,
+      defaultYear
+    });
+
+    if (!parsed.rows || parsed.rows.length === 0) {
+      const headersNote = parsed.previewHeaders && parsed.previewHeaders.length > 0
+        ? ` (الأعمدة المقروءة: ${parsed.previewHeaders.join(' | ')})`
+        : '';
+      return c.json({
+        error: `تعذر استخراج أيام دوام من الملف "${file.file_name}".${headersNote}`
+      }, 400);
+    }
+
+    const { saved, skipped_after_termination } = await db.upsertEmployeeAttendanceBulk(id, parsed.rows);
+    const allRows = await db.getEmployeeAttendance(id);
+    const years = Array.from(new Set(saved.map((r: any) => String(r.work_date || '').slice(0, 4)).filter(Boolean))).sort();
+
+    return c.json({
+      success: true,
+      imported_count: saved.length,
+      skipped_after_termination,
+      sheet_name: parsed.sheetName,
+      detected_columns: parsed.detectedColumns,
+      years,
+      rows: allRows
+    }, 201);
+  } catch (err: any) {
+    console.error('Attendance import-from-file error:', err);
+    return c.json({ error: err?.message || 'حدث خطأ أثناء تحليل الملف المرفق' }, 400);
   }
 });
 app.put('/api/modules/employee-attendance/:attId', async (c) => {

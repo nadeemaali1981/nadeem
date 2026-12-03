@@ -1682,6 +1682,10 @@ async function loadEmployeeDetailFiles(empId: any) {
     list.forEach((f: any) => {
       const icon = getEmployeeFileIcon(f.mime_type, f.file_name);
       const dateLabel = f.created_at ? String(f.created_at).slice(0, 10) : '';
+      const isAttendanceParseable = /\.(xlsx|xls|xlsm|ods|csv|tsv|txt|html|htm|docx)$/i.test(String(f.file_name || ''));
+      const analyzeBtnHtml = isAttendanceParseable
+        ? `<button type="button" class="btn btn-primary btn-sm" style="background:#55325f; border-color:#3f2347;" onclick="importAttachedFileToAttendance(${f.id}, this)" title="تحليل هذا الملف وتعبئة جدول الدوام تلقائياً">📊 تحليل للدوام</button>`
+        : '';
       html += `
         <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:0.5rem; background:#f8fafc; border:1px solid #d5dde7; border-radius:8px; padding:0.5rem 0.8rem;">
           <div style="display:flex; align-items:center; gap:0.5rem; min-width:0; flex:1;">
@@ -1691,7 +1695,8 @@ async function loadEmployeeDetailFiles(empId: any) {
               <div style="font-size:0.78rem; color:#64748b;">الحجم: ${formatEmployeeFileSize(f.file_size)}${dateLabel ? ' | تاريخ الرفع: ' + escapeHtml(dateLabel) : ''}</div>
             </div>
           </div>
-          <div style="display:flex; align-items:center; gap:0.35rem; flex-shrink:0;">
+          <div style="display:flex; align-items:center; gap:0.35rem; flex-shrink:0; flex-wrap:wrap;">
+            ${analyzeBtnHtml}
             <a href="/api/modules/employee-files/${f.id}/raw" target="_blank" rel="noopener" class="btn btn-secondary btn-sm" style="text-decoration:none;">👁️ عرض</a>
             <a href="/api/modules/employee-files/${f.id}/raw?download=1" class="btn btn-secondary btn-sm" style="text-decoration:none;">⬇️ تحميل</a>
             <button type="button" class="btn btn-danger btn-sm" onclick="deleteSavedEmployeeFile(${f.id}, false)">🗑️ حذف</button>
@@ -3743,31 +3748,42 @@ async function clearEmployeeAttendanceDate(workDate: string) {
 }
 (window as any).clearEmployeeAttendanceDate = clearEmployeeAttendanceDate;
 
+function applyImportedAttendanceResultToUI(data: any) {
+  if (Array.isArray(data?.rows)) {
+    currentEmployeeAttendanceList = data.rows;
+  }
+
+  const yearEl = document.getElementById('empAttendanceYearFilter') as HTMLSelectElement | null;
+  const monthEl = document.getElementById('empAttendanceMonthFilter') as HTMLSelectElement | null;
+  if (yearEl && Array.isArray(data?.years) && data.years.length > 0) {
+    const targetYear = String(data.years[data.years.length - 1]);
+    if (!Array.from(yearEl.options).some(o => o.value === targetYear)) {
+      const opt = document.createElement('option');
+      opt.value = targetYear;
+      opt.textContent = targetYear;
+      yearEl.appendChild(opt);
+    }
+    yearEl.value = targetYear;
+  }
+  if (monthEl) monthEl.value = 'all';
+
+  // فتح جدول الدوام تلقائياً بعد الاستيراد لإظهار الأيام المعبّأة
+  const attCard = document.getElementById('empDetailCardAttendance');
+  const attToggleBtn = document.getElementById('btnToggleEmpAttendanceCard');
+  if (attCard && attCard.classList.contains('emp-card-collapsed')) {
+    attCard.classList.remove('emp-card-collapsed');
+    if (attToggleBtn) attToggleBtn.textContent = '− إخفاء الجدول';
+  }
+
+  renderEmployeeAttendanceTable();
+}
+
 async function handleEmployeeAttendanceFileImport(event: any) {
   const input = event?.target as HTMLInputElement | null;
-  const file = input?.files && input.files[0] ? input.files[0] : null;
-  if (!file || !activeEmployeeDetailId) return;
+  const files = input?.files ? Array.from(input.files) : [];
+  if (!activeEmployeeDetailId || files.length === 0) return;
 
-  const MAX_SIZE = 15 * 1024 * 1024;
-  if (file.size > MAX_SIZE) {
-    alert('حجم الملف أكبر من الحد الأقصى المسموح (15 MB).');
-    if (input) input.value = '';
-    return;
-  }
-
-  const hasExistingData = Array.isArray(currentEmployeeAttendanceList) && currentEmployeeAttendanceList.some((r: any) =>
-    Boolean(r?.check_in || r?.check_out || Number(r?.work_hours || 0) > 0 || r?.leave_status || r?.notes)
-  );
-  if (hasExistingData) {
-    const proceed = confirm(
-      `جدول الدوام يحتوي بالفعل على بيانات مسجلة.\nهل تريد تحليل الملف "${file.name}" واعتماد وتحديث الأيام الموجودة فيه؟`
-    );
-    if (!proceed) {
-      if (input) input.value = '';
-      return;
-    }
-  }
-
+  const emp = currentEmployeesList.find(item => Number(item.id) === Number(activeEmployeeDetailId));
   const importBtn = document.getElementById('btnImportEmpAttendance') as HTMLButtonElement | null;
   const origText = importBtn ? importBtn.textContent : '+ إرفاق جدول';
   if (importBtn) {
@@ -3775,62 +3791,60 @@ async function handleEmployeeAttendanceFileImport(event: any) {
     importBtn.textContent = '⏳ جاري التحليل...';
   }
 
+  const defaultYear = getSelectedAttendanceYear();
+  let totalImported = 0;
+  let totalSkipped = 0;
+  let lastData: any = null;
+  const allYears = new Set<string>();
+  const errors: string[] = [];
+
   try {
-    const dataUrl = await readEmployeeFileAsDataURL(file);
-    const activeEmp = currentEmployeesList.find(item => Number(item.id) === Number(activeEmployeeDetailId));
-    const selectedYear = getSelectedAttendanceYear();
-
-    const res = await fetch('/api/modules/employees/' + activeEmployeeDetailId + '/attendance/import', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        file_name: file.name,
-        file_data: dataUrl,
-        default_year: selectedYear,
-        employee_name: activeEmp?.name || '',
-        employee_code: activeEmp?.employee_id || ''
-      })
-    });
-
-    const data = await res.json();
-    if (!res.ok) {
-      throw new Error(data?.error || 'تعذر تحليل ملف الجدول المرفق');
-    }
-
-    currentEmployeeAttendanceList = Array.isArray(data.rows) ? data.rows : [];
-
-    // اختيار السنة المستوردة تلقائياً وإضافة خيارها لقائمة السنوات إن لم تكن موجودة
-    const yearEl = document.getElementById('empAttendanceYearFilter') as HTMLSelectElement | null;
-    const monthEl = document.getElementById('empAttendanceMonthFilter') as HTMLSelectElement | null;
-    if (yearEl && Array.isArray(data.years) && data.years.length > 0) {
-      const targetYear = String(data.years[data.years.length - 1]);
-      if (!Array.from(yearEl.options).some(o => o.value === targetYear)) {
-        const opt = document.createElement('option');
-        opt.value = targetYear;
-        opt.textContent = targetYear;
-        yearEl.appendChild(opt);
+    for (const file of files) {
+      if (file.size > 20 * 1024 * 1024) {
+        errors.push(`"${file.name}": حجم الملف يتجاوز 20 MB`);
+        continue;
       }
-      yearEl.value = targetYear;
+      try {
+        const dataUrl = await readEmployeeFileAsDataURL(file);
+        const res = await fetch('/api/modules/employees/' + activeEmployeeDetailId + '/attendance/import', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            file_name: file.name,
+            file_data: dataUrl,
+            default_year: defaultYear,
+            employee_name: emp?.name || '',
+            employee_code: emp?.employee_id || ''
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          errors.push(`"${file.name}": ${data?.error || 'تعذر تحليل الملف'}`);
+          continue;
+        }
+        totalImported += Number(data.imported_count || 0);
+        totalSkipped += Number(data.skipped_after_termination || 0);
+        if (Array.isArray(data.years)) data.years.forEach((y: any) => allYears.add(String(y)));
+        lastData = data;
+      } catch (fileErr: any) {
+        errors.push(`"${file.name}": ${fileErr?.message || 'خطأ غير متوقع'}`);
+      }
     }
-    if (monthEl) monthEl.value = 'all';
 
-    // فتح جدول الدوام تلقائياً بعد الاستيراد لإظهار الأيام المعبّأة
-    const attCard = document.getElementById('empDetailCardAttendance');
-    const attToggleBtn = document.getElementById('btnToggleEmpAttendanceCard');
-    if (attCard && attCard.classList.contains('emp-card-collapsed')) {
-      attCard.classList.remove('emp-card-collapsed');
-      if (attToggleBtn) attToggleBtn.textContent = '− إخفاء الجدول';
+    if (lastData) {
+      applyImportedAttendanceResultToUI({
+        ...lastData,
+        years: Array.from(allYears).sort()
+      });
+      const skippedNote = totalSkipped > 0
+        ? ` (تم استبعاد ${totalSkipped} يوم بعد تاريخ الانقطاع عن العمل)`
+        : '';
+      notifyToastSafe(`تم تحليل ${files.length - errors.length} ملف واعتماد ${totalImported} يوم دوام بنجاح!${skippedNote}`);
     }
 
-    renderEmployeeAttendanceTable();
-
-    const skippedNote = Number(data.skipped_after_termination || 0) > 0
-      ? ` (تم استبعاد ${data.skipped_after_termination} يوم بعد تاريخ الانقطاع عن العمل)`
-      : '';
-    notifyToastSafe(`تم تحليل الجدول واعتماد ${data.imported_count} يوم دوام بنجاح!${skippedNote}`);
-  } catch (err: any) {
-    console.error('Error importing attendance file:', err);
-    alert('خطأ في تحليل الجدول المرفق: ' + (err?.message || 'تأكد من صيغة الملف'));
+    if (errors.length > 0) {
+      alert('ملاحظات أثناء تحليل الجداول المرفقة:\n' + errors.join('\n'));
+    }
   } finally {
     if (input) input.value = '';
     if (importBtn) {
@@ -3840,6 +3854,46 @@ async function handleEmployeeAttendanceFileImport(event: any) {
   }
 }
 (window as any).handleEmployeeAttendanceFileImport = handleEmployeeAttendanceFileImport;
+
+async function importAttachedFileToAttendance(fileId: number, btnEl?: HTMLButtonElement | null) {
+  if (!activeEmployeeDetailId || !fileId) return;
+  const emp = currentEmployeesList.find(item => Number(item.id) === Number(activeEmployeeDetailId));
+  const origText = btnEl ? btnEl.textContent : '📊 تحليل للدوام';
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = '⏳ جاري التحليل...';
+  }
+  try {
+    const res = await fetch(`/api/modules/employees/${activeEmployeeDetailId}/attendance/import-from-file/${fileId}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        default_year: getSelectedAttendanceYear(),
+        employee_name: emp?.name || '',
+        employee_code: emp?.employee_id || ''
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      alert('تعذر تحليل الملف المرفق: ' + (data?.error || 'تأكد من محتوى الجدول'));
+      return;
+    }
+    applyImportedAttendanceResultToUI(data);
+    const skippedNote = Number(data.skipped_after_termination || 0) > 0
+      ? ` (تم استبعاد ${data.skipped_after_termination} يوم بعد تاريخ الانقطاع عن العمل)`
+      : '';
+    notifyToastSafe(`تم تحليل الملف المرفق واعتماد ${data.imported_count} يوم دوام بنجاح!${skippedNote}`);
+  } catch (err: any) {
+    console.error('Error importing attached file:', err);
+    alert('حدث خطأ أثناء تحليل الملف المرفق: ' + (err?.message || ''));
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = origText || '📊 تحليل للدوام';
+    }
+  }
+}
+(window as any).importAttachedFileToAttendance = importAttachedFileToAttendance;
 
 function applyEmployeeDetailFilters() {
   const tbody = document.getElementById('empDetailTransactionsBody');
