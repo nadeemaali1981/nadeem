@@ -2818,7 +2818,14 @@ function renderEmployeeLeavesTable() {
   }
 
   tbody.innerHTML = '';
-  currentEmployeeLeavesList.forEach((row: any) => {
+  // ترتيب كشف الإجازات من الأقدم إلى الأحدث
+  const sortedLeaves = [...currentEmployeeLeavesList].sort((a: any, b: any) => {
+    const da = String(a.from_date || '9999-99-99');
+    const db = String(b.from_date || '9999-99-99');
+    if (da !== db) return da.localeCompare(db);
+    return Number(a.id || 0) - Number(b.id || 0);
+  });
+  sortedLeaves.forEach((row: any) => {
     const tr = document.createElement('tr');
     const leaveDaysVal = Number(row.leave_days || 0);
     const cashedDaysVal = Number(row.cashed_days || 0);
@@ -2987,6 +2994,9 @@ async function onEmployeeLeaveRowChange(leaveId: number, field: string, rawValue
   }
 
   recalcEmployeeLeavesSummaryUI();
+  if (field === 'from_date') {
+    renderEmployeeLeavesTable();
+  }
 
   try {
     const res = await fetch('/api/modules/employee-leaves/' + leaveId, {
@@ -3573,6 +3583,9 @@ async function onEmployeeAttendanceRowChange(attId: number, field: string, rawVa
   }
 
   updateEmployeeAttendanceSummaryUI();
+  if (field === 'work_date') {
+    renderEmployeeAttendanceTable();
+  }
   if (autoHolidayToast) {
     notifyToastSafe(autoHolidayToast);
   }
