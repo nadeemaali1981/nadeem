@@ -2301,8 +2301,7 @@ function calculateEmployeeEntitlements(basicSalary: number, dailyHours: number, 
   const B = Math.max(0, Number(basicSalary) || 0);
   const A = Math.max(0, Number(extraAllowance) || 0);
   const H = Math.max(0, Number(dailyHours) || 0);
-  const baseSum = B + A;
-  if (baseSum <= 0 || H <= 0) {
+  if (B <= 0 || H <= 0) {
     return {
       basicSalary: B,
       extraAllowance: A,
@@ -2316,7 +2315,7 @@ function calculateEmployeeEntitlements(basicSalary: number, dailyHours: number, 
       ministerialDiff: 0,
       holidayHourly: 0,
       holidayMinute: 0,
-      totalSalary: baseSum
+      totalSalary: B + A
     };
   }
 
@@ -2329,10 +2328,11 @@ function calculateEmployeeEntitlements(basicSalary: number, dailyHours: number, 
     else extraMultiplier = (H - 8) * 26;
   }
 
-  // إجمالي الراتب = الراتب الأساسي + مساعدات إضافية + فروقات أجور الساعات الإضافية الوزارية
+  // جميع الأجور وفروقات الساعات الإضافية تُحتسب من الراتب الأساسي فقط دون إدخال "مساعدات إضافية"
+  // وبند "مساعدات إضافية" يُجمع مع إجمالي الراتب فقط
   const ratio = extraMultiplier > 0 ? (1.25 * extraMultiplier) / (30 * H) : 0;
-  const totalSalary = ratio < 1 ? baseSum / (1 - ratio) : baseSum;
-  const dailyWage = totalSalary / 30;
+  const salaryForWages = ratio < 1 ? B / (1 - ratio) : B;
+  const dailyWage = salaryForWages / 30;
   const hourlyWage = dailyWage / H;
   const minuteWage = hourlyWage / 60;
   const overtimeHourly = hourlyWage * 1.25;
@@ -2340,6 +2340,7 @@ function calculateEmployeeEntitlements(basicSalary: number, dailyHours: number, 
   const ministerialDiff = extraMultiplier > 0 ? overtimeHourly * extraMultiplier : 0;
   const holidayHourly = hourlyWage * 1.5;
   const holidayMinute = holidayHourly / 60;
+  const totalSalary = salaryForWages + A;
 
   return {
     basicSalary: B,
@@ -2411,8 +2412,8 @@ function recalcEmployeeEntitlementsUI() {
   const noteEl = document.getElementById('empEntFormulaNote');
   if (noteEl) {
     noteEl.textContent = calc.extraMultiplier > 0
-      ? `محتسبة تلقائياً على أساس ${dailyHours} ساعات يومياً (إجمالي الراتب = الأساسي + المساعدات الإضافية + فروقات الوزاري × ${calc.extraMultiplier})`
-      : `محتسبة تلقائياً على أساس ${dailyHours} ساعات يومياً (إجمالي الراتب = الأساسي + المساعدات الإضافية، وفروقات الوزاري = 0.00)`;
+      ? `الأجور محتسبة على أساس ${dailyHours} ساعات يومياً من الراتب الأساسي (فروقات الوزاري × ${calc.extraMultiplier})، والمساعدات الإضافية تُجمع مع إجمالي الراتب فقط`
+      : `الأجور محتسبة على أساس ${dailyHours} ساعات يومياً من الراتب الأساسي (فروقات الوزاري = 0.00)، والمساعدات الإضافية تُجمع مع إجمالي الراتب فقط`;
   }
 
   // تحديث مؤشرات KPI في الأعلى بشكل متزامن
