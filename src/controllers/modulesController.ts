@@ -1531,6 +1531,8 @@ let editingEmployeeId: number | null = null;
 let activeEmployeeDetailId: any = null;
 let pendingEmployeeFormFiles: Array<{ file_name: string; mime_type: string; file_size: number; file_data: string }> = [];
 let existingEmployeeFormFiles: any[] = [];
+let currentEmployeeLeavesList: any[] = [];
+let currentEmployeeLeavesMeta: any = null;
 
 function formatEmployeeFileSize(bytes: number): string {
   const b = Number(bytes || 0);
@@ -2643,13 +2645,383 @@ async function openEmployeeDetailPage(empId: any, preserveCollapseState: boolean
   if (dTo) dTo.value = '';
   if (dSearch) dSearch.value = '';
 
-  // Load Files & Transactions Statement for this employee in parallel
+  // Load Files, Annual Leaves & Transactions Statement for this employee in parallel
   await Promise.all([
     loadEmployeeDetailFiles(emp.id),
+    loadEmployeeLeaves(emp.id),
     loadEmployeeTransactions(emp.id, emp.name)
   ]);
 }
 (window as any).openEmployeeDetailPage = openEmployeeDetailPage;
+
+// ============================================================================
+// الإجازات السنوية وجدول كشف الإجازات لكل موظف
+// ============================================================================
+function addMonthsToIsoDateClient(isoDate: string, months: number): string {
+  const s = String(isoDate || '').trim();
+  const match = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return '';
+  const y = parseInt(match[1], 10);
+  const m = parseInt(match[2], 10) - 1;
+  const d = parseInt(match[3], 10);
+  const targetMonthIndex = m + months;
+  const targetYear = y + Math.floor(targetMonthIndex / 12);
+  const targetMonth = ((targetMonthIndex % 12) + 12) % 12;
+  const lastDay = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate();
+  const clampedDay = Math.min(d, lastDay);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${targetYear}-${pad(targetMonth + 1)}-${pad(clampedDay)}`;
+}
+
+function getActiveEmployeeDailyWageForLeaves(): number {
+  const emp = currentEmployeesList.find(item => Number(item.id) === Number(activeEmployeeDetailId));
+  const salInput = document.getElementById('empEntSalary') as HTMLInputElement | null;
+  const basicSal = salInput && salInput.value !== '' ? (parseFloat(salInput.value) || 0) : Number(emp?.salary || 0);
+  const dailyHours = emp && emp.daily_working_hours !== undefined && emp.daily_working_hours !== null && emp.daily_working_hours !== ''
+    ? Number(emp.daily_working_hours)
+    : 8;
+  return calculateEmployeeEntitlements(basicSal, dailyHours, 0).dailyWage;
+}
+
+function computeAnnualLeaveEntitlementClient(officialHireDate: string) {
+  const off = String(officialHireDate || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(off)) {
+    return { days: 14, completedYears: 0, hasDate: false };
+  }
+  const emp = currentEmployeesList.find(item => Number(item.id) === Number(activeEmployeeDetailId));
+  const todayIso = new Date().toISOString().split('T')[0];
+  const refIso = (emp && emp.employment_status === 'منقطع عن العمل' && emp.termination_date && /^\d{4}-\d{2}-\d{2}$/.test(String(emp.termination_date)))
+    ? String(emp.termination_date)
+    : todayIso;
+
+  // حساب عدد السنوات الكاملة من تاريخ التعيين الرسمي حتى التاريخ المرجعي
+  const [oy, om, od] = off.split('-').map(Number);
+  const [ry, rm, rd] = refIso.split('-').map(Number);
+  let completedYears = ry - oy;
+  if (rm < om || (rm === om && rd < od)) {
+    completedYears -= 1;
+  }
+  completedYears = Math.max(0, completedYears);
+
+  const fiveYearsDate = addMonthsToIsoDateClient(off, 60);
+  const days = (fiveYearsDate && refIso >= fiveYearsDate) ? 21 : 14;
+  return { days, completedYears, hasDate: true };
+}
+
+function computeInclusiveLeaveDays(fromDate: string, toDate: string): number | null {
+  const f = String(fromDate || '').trim();
+  const t = String(toDate || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(f) || !/^\d{4}-\d{2}-\d{2}$/.test(t)) return null;
+  const [fy, fm, fd] = f.split('-').map(Number);
+  const [ty, tm, td] = t.split('-').map(Number);
+  const utcFrom = Date.UTC(fy, fm - 1, fd);
+  const utcTo = Date.UTC(ty, tm - 1, td);
+  if (utcTo < utcFrom) return null;
+  return Math.round((utcTo - utcFrom) / 86400000) + 1;
+}
+
+function recalcEmployeeLeavesSummaryUI() {
+  const startInput = document.getElementById('empLeaveStartDate') as HTMLInputElement | null;
+  const officialEl = document.getElementById('empLeaveOfficialDate');
+  const entitlementEl = document.getElementById('empLeaveAnnualEntitlement');
+  const serviceNoteEl = document.getElementById('empLeaveServiceYearsNote');
+  const carryoverInput = document.getElementById('empLeaveCarryover') as HTMLInputElement | null;
+  const carryoverNoteEl = document.getElementById('empLeaveCarryoverNote');
+  const remainingEl = document.getElementById('empLeaveRemainingDays');
+  const availableNoteEl = document.getElementById('empLeaveAvailableNote');
+  const pillEl = document.getElementById('empLeavesRemainingPill');
+
+  const startDate = String(startInput?.value || '').trim();
+  const officialDate = startDate ? addMonthsToIsoDateClient(startDate, 3) : '';
+  if (officialEl) officialEl.textContent = officialDate || '-';
+
+  const entInfo = computeAnnualLeaveEntitlementClient(officialDate);
+  if (entitlementEl) entitlementEl.textContent = `${entInfo.days} يوم`;
+  if (serviceNoteEl) {
+    serviceNoteEl.textContent = entInfo.hasDate
+      ? `مدة الخدمة من التعيين الرسمي: ${entInfo.completedYears} سنة (${entInfo.days === 21 ? '5 سنوات فأكثر' : '5 سنوات فأقل'})`
+      : '5 سنوات فأقل: 14 يوم | 5 فأكثر: 21 يوم';
+  }
+
+  const carryoverDays = Math.max(0, parseFloat(carryoverInput?.value || '0') || 0);
+  const currentYear = new Date().getFullYear();
+  if (carryoverNoteEl) {
+    carryoverNoteEl.textContent = `رصيد مرحّل إلى عام ${currentYear} (يُرحّل تلقائياً مع بداية كل عام جديد)`;
+  }
+
+  // احتساب أيام الإجازات المأخوذة والمستبدلة نقداً خلال السنة الحالية
+  let usedCurrentYear = 0;
+  let totalLeaveDays = 0;
+  let totalCashedDays = 0;
+  let totalCashValue = 0;
+
+  (currentEmployeeLeavesList || []).forEach((row: any) => {
+    const lDays = Number(row.leave_days || 0);
+    const cDays = Number(row.cashed_days || 0);
+    const cVal = Number(row.cash_value || 0);
+    totalLeaveDays += lDays;
+    totalCashedDays += cDays;
+    totalCashValue += cVal;
+
+    const rowYear = (row.from_date && /^\d{4}/.test(String(row.from_date)))
+      ? parseInt(String(row.from_date).slice(0, 4), 10)
+      : (parseInt(row.leave_year, 10) || currentYear);
+    if (rowYear === currentYear) {
+      usedCurrentYear += lDays + cDays;
+    }
+  });
+
+  const totalAvailable = Math.round((entInfo.days + carryoverDays) * 100) / 100;
+  const remaining = Math.round((totalAvailable - usedCurrentYear) * 100) / 100;
+
+  if (remainingEl) {
+    remainingEl.textContent = `${remaining} يوم`;
+    remainingEl.style.color = remaining < 0 ? '#dc2626' : '#065f46';
+  }
+  if (availableNoteEl) {
+    availableNoteEl.textContent = `المتاح: ${totalAvailable} يوم | المستهلك (${currentYear}): ${usedCurrentYear} يوم`;
+  }
+  if (pillEl) {
+    pillEl.textContent = `المتبقي: ${remaining} يوم`;
+  }
+
+  // تحديث تذييل جدول كشف الإجازات
+  const tfoot = document.getElementById('empLeavesStatementFoot');
+  if (tfoot) {
+    if (!currentEmployeeLeavesList || currentEmployeeLeavesList.length === 0) {
+      tfoot.innerHTML = '';
+    } else {
+      tfoot.innerHTML = `
+        <tr style="background: #f1f5f9; font-weight: 800;">
+          <td style="text-align: center; color: #0f766e;">${totalLeaveDays} يوم</td>
+          <td colspan="2" style="text-align: center; color: #334155;">إجمالي كشف الإجازات (${currentEmployeeLeavesList.length} سطر)</td>
+          <td style="text-align: center; color: #7c3aed;">${totalCashedDays} يوم</td>
+          <td style="text-align: center; color: #059669; direction: ltr;">${formatWageDecimals(totalCashValue, 2)}</td>
+          <td></td>
+        </tr>
+      `;
+    }
+  }
+}
+(window as any).recalcEmployeeLeavesSummaryUI = recalcEmployeeLeavesSummaryUI;
+
+function renderEmployeeLeavesTable() {
+  const tbody = document.getElementById('empLeavesStatementBody');
+  if (!tbody) return;
+
+  if (!Array.isArray(currentEmployeeLeavesList) || currentEmployeeLeavesList.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="6" style="text-align: center; padding: 1.1rem; color: #94a3b8;">لا توجد إجازات أو استبدالات نقدية مسجلة حالياً. اضغط (+ إضافة سطر إجازة / بدل نقدي) للتسجيل.</td></tr>';
+    recalcEmployeeLeavesSummaryUI();
+    return;
+  }
+
+  tbody.innerHTML = '';
+  currentEmployeeLeavesList.forEach((row: any) => {
+    const tr = document.createElement('tr');
+    const leaveDaysVal = Number(row.leave_days || 0);
+    const cashedDaysVal = Number(row.cashed_days || 0);
+    const cashVal = Number(row.cash_value || 0);
+
+    tr.innerHTML = `
+      <td style="text-align: center;">
+        <input type="number" step="any" min="0" class="form-input" id="empLeaveDays_${row.id}" value="${leaveDaysVal > 0 ? leaveDaysVal : ''}" placeholder="0" onchange="onEmployeeLeaveRowChange(${row.id}, 'leave_days', this.value)" style="text-align: center; font-weight: 700; color: #0f766e; direction: ltr;">
+      </td>
+      <td style="text-align: center;">
+        <input type="date" class="form-input" id="empLeaveFrom_${row.id}" value="${escapeHtml(row.from_date || '')}" onchange="onEmployeeLeaveRowChange(${row.id}, 'from_date', this.value)" style="text-align: center; font-weight: 600;">
+      </td>
+      <td style="text-align: center;">
+        <input type="date" class="form-input" id="empLeaveTo_${row.id}" value="${escapeHtml(row.to_date || '')}" onchange="onEmployeeLeaveRowChange(${row.id}, 'to_date', this.value)" style="text-align: center; font-weight: 600;">
+      </td>
+      <td style="text-align: center;">
+        <input type="number" step="any" min="0" class="form-input" id="empLeaveCashed_${row.id}" value="${cashedDaysVal > 0 ? cashedDaysVal : ''}" placeholder="0" onchange="onEmployeeLeaveRowChange(${row.id}, 'cashed_days', this.value)" style="text-align: center; font-weight: 700; color: #7c3aed; direction: ltr;">
+      </td>
+      <td style="text-align: center;">
+        <input type="number" step="any" min="0" class="form-input" id="empLeaveCashVal_${row.id}" value="${cashVal > 0 ? cashVal.toFixed(2) : ''}" placeholder="0.00" onchange="onEmployeeLeaveRowChange(${row.id}, 'cash_value', this.value)" style="text-align: center; font-weight: 800; color: #059669; direction: ltr;">
+      </td>
+      <td style="text-align: center;">
+        <button type="button" class="btn-del-row" title="حذف السطر" onclick="deleteEmployeeLeaveRow(${row.id})">✕</button>
+      </td>
+    `;
+    tbody.appendChild(tr);
+  });
+
+  recalcEmployeeLeavesSummaryUI();
+}
+
+async function loadEmployeeLeaves(empId: any) {
+  try {
+    const res = await fetch('/api/modules/employees/' + empId + '/leaves');
+    if (!res.ok) throw new Error('تعذر جلب الإجازات');
+    const data = await res.json();
+    currentEmployeeLeavesMeta = data?.meta || null;
+    currentEmployeeLeavesList = Array.isArray(data?.leaves) ? data.leaves : [];
+
+    const startInput = document.getElementById('empLeaveStartDate') as HTMLInputElement | null;
+    const carryoverInput = document.getElementById('empLeaveCarryover') as HTMLInputElement | null;
+    if (startInput) startInput.value = currentEmployeeLeavesMeta?.hire_date || '';
+    if (carryoverInput) {
+      const carryNum = Number(currentEmployeeLeavesMeta?.leave_carryover_days || 0);
+      carryoverInput.value = carryNum > 0 ? String(carryNum) : '0';
+    }
+
+    const target = currentEmployeesList.find(item => Number(item.id) === Number(empId));
+    if (target && currentEmployeeLeavesMeta) {
+      target.hire_date = currentEmployeeLeavesMeta.hire_date || '';
+      target.official_hire_date = currentEmployeeLeavesMeta.official_hire_date || '';
+      target.leave_carryover_days = Number(currentEmployeeLeavesMeta.leave_carryover_days || 0);
+      target.leave_carryover_year = Number(currentEmployeeLeavesMeta.leave_carryover_year || new Date().getFullYear());
+    }
+
+    renderEmployeeLeavesTable();
+    if (currentEmployeeLeavesMeta?.auto_rolled_over) {
+      notifyToastSafe('تم ترحيل رصيد الإجازات السنوية المتبقية تلقائياً للعام الجديد!');
+    }
+  } catch (err) {
+    console.error('Error loading employee leaves:', err);
+    currentEmployeeLeavesList = [];
+    renderEmployeeLeavesTable();
+  }
+}
+(window as any).loadEmployeeLeaves = loadEmployeeLeaves;
+
+async function saveEmployeeLeaveMeta() {
+  if (!activeEmployeeDetailId) return;
+  const startInput = document.getElementById('empLeaveStartDate') as HTMLInputElement | null;
+  const carryoverInput = document.getElementById('empLeaveCarryover') as HTMLInputElement | null;
+  const hireDate = String(startInput?.value || '').trim();
+  const officialHireDate = hireDate ? addMonthsToIsoDateClient(hireDate, 3) : '';
+  const carryoverDays = Math.max(0, parseFloat(carryoverInput?.value || '0') || 0);
+  const currentYear = new Date().getFullYear();
+
+  recalcEmployeeLeavesSummaryUI();
+
+  try {
+    const res = await fetch('/api/modules/employees/' + activeEmployeeDetailId, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        hire_date: hireDate,
+        official_hire_date: officialHireDate,
+        leave_carryover_days: carryoverDays,
+        leave_carryover_year: currentYear
+      })
+    });
+    if (!res.ok) throw new Error('تعذر حفظ بيانات الإجازات');
+    const updated = await res.json();
+    const target = currentEmployeesList.find(item => Number(item.id) === Number(activeEmployeeDetailId));
+    if (target) {
+      target.hire_date = updated?.hire_date ?? hireDate;
+      target.official_hire_date = updated?.official_hire_date ?? officialHireDate;
+      target.leave_carryover_days = Number(updated?.leave_carryover_days ?? carryoverDays);
+      target.leave_carryover_year = Number(updated?.leave_carryover_year ?? currentYear);
+    }
+    notifyToastSafe('تم حفظ بيانات مباشرة العمل ورصيد الإجازات بنجاح!');
+  } catch (err) {
+    console.error('Error saving employee leave meta:', err);
+    alert('حدث خطأ أثناء حفظ بيانات الإجازات');
+  }
+}
+(window as any).saveEmployeeLeaveMeta = saveEmployeeLeaveMeta;
+
+async function addEmployeeLeaveRow() {
+  if (!activeEmployeeDetailId) return;
+  try {
+    const res = await fetch('/api/modules/employees/' + activeEmployeeDetailId + '/leaves', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        leave_year: new Date().getFullYear(),
+        leave_days: 0,
+        from_date: '',
+        to_date: '',
+        cashed_days: 0,
+        cash_value: 0
+      })
+    });
+    if (!res.ok) throw new Error('تعذر إضافة سطر الإجازة');
+    const created = await res.json();
+    currentEmployeeLeavesList.push(created);
+    renderEmployeeLeavesTable();
+    const focusEl = document.getElementById(`empLeaveFrom_${created.id}`) as HTMLInputElement | null;
+    if (focusEl) focusEl.focus();
+  } catch (err) {
+    console.error('Error adding employee leave row:', err);
+    alert('حدث خطأ أثناء إضافة سطر إجازة جديد');
+  }
+}
+(window as any).addEmployeeLeaveRow = addEmployeeLeaveRow;
+
+async function onEmployeeLeaveRowChange(leaveId: number, field: string, rawValue: any) {
+  const row = currentEmployeeLeavesList.find((r: any) => Number(r.id) === Number(leaveId));
+  if (!row) return;
+
+  if (field === 'from_date' || field === 'to_date') {
+    row[field] = String(rawValue || '').trim();
+    const calcDays = computeInclusiveLeaveDays(row.from_date, row.to_date);
+    if (calcDays !== null) {
+      row.leave_days = calcDays;
+      const daysInput = document.getElementById(`empLeaveDays_${leaveId}`) as HTMLInputElement | null;
+      if (daysInput) daysInput.value = String(calcDays);
+    }
+    if (row.from_date && /^\d{4}/.test(row.from_date)) {
+      row.leave_year = parseInt(row.from_date.slice(0, 4), 10);
+    }
+  } else if (field === 'leave_days') {
+    row.leave_days = Math.max(0, parseFloat(rawValue) || 0);
+  } else if (field === 'cashed_days') {
+    const cDays = Math.max(0, parseFloat(rawValue) || 0);
+    row.cashed_days = cDays;
+    // احتساب قيمة الإجازات المستبدلة نقداً تلقائياً = عدد الأيام × أجر اليوم
+    const dailyWage = getActiveEmployeeDailyWageForLeaves();
+    const autoCashVal = Math.round(cDays * dailyWage * 100) / 100;
+    row.cash_value = autoCashVal;
+    const cashValInput = document.getElementById(`empLeaveCashVal_${leaveId}`) as HTMLInputElement | null;
+    if (cashValInput) cashValInput.value = autoCashVal > 0 ? autoCashVal.toFixed(2) : '';
+  } else if (field === 'cash_value') {
+    const valNum = Math.max(0, Math.round((parseFloat(rawValue) || 0) * 100) / 100);
+    row.cash_value = valNum;
+    const cashValInput = document.getElementById(`empLeaveCashVal_${leaveId}`) as HTMLInputElement | null;
+    if (cashValInput && valNum > 0) cashValInput.value = valNum.toFixed(2);
+  }
+
+  recalcEmployeeLeavesSummaryUI();
+
+  try {
+    const res = await fetch('/api/modules/employee-leaves/' + leaveId, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        leave_year: row.leave_year || new Date().getFullYear(),
+        leave_days: row.leave_days || 0,
+        from_date: row.from_date || '',
+        to_date: row.to_date || '',
+        cashed_days: row.cashed_days || 0,
+        cash_value: row.cash_value || 0
+      })
+    });
+    if (!res.ok) throw new Error('تعذر حفظ سجل الإجازة');
+    notifyToastSafe('تم حفظ سجل الإجازة بنجاح');
+  } catch (err) {
+    console.error('Error updating employee leave row:', err);
+    alert('حدث خطأ أثناء حفظ التعديل على الإجازة');
+  }
+}
+(window as any).onEmployeeLeaveRowChange = onEmployeeLeaveRowChange;
+
+async function deleteEmployeeLeaveRow(leaveId: number) {
+  if (!confirm('هل أنت متأكد من حذف هذا السطر من كشف الإجازات؟')) return;
+  try {
+    const res = await fetch('/api/modules/employee-leaves/' + leaveId, { method: 'DELETE' });
+    if (!res.ok) throw new Error('تعذر حذف سجل الإجازة');
+    currentEmployeeLeavesList = currentEmployeeLeavesList.filter((r: any) => Number(r.id) !== Number(leaveId));
+    renderEmployeeLeavesTable();
+    notifyToastSafe('تم حذف سطر الإجازة بنجاح');
+  } catch (err) {
+    console.error('Error deleting employee leave row:', err);
+    alert('حدث خطأ أثناء حذف السطر');
+  }
+}
+(window as any).deleteEmployeeLeaveRow = deleteEmployeeLeaveRow;
 
 function applyEmployeeDetailFilters() {
   const tbody = document.getElementById('empDetailTransactionsBody');

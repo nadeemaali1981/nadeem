@@ -365,6 +365,8 @@ async function initSchema() {
         employment_status TEXT DEFAULT 'على رأس عمله',
         termination_date TEXT DEFAULT '',
         social_security_status TEXT DEFAULT 'مستجد',
+        leave_carryover_days NUMERIC DEFAULT 0,
+        leave_carryover_year INTEGER DEFAULT 0,
         overtime_purpose_hours TEXT DEFAULT '',
         social_security_salary NUMERIC DEFAULT 0,
         notes TEXT,
@@ -381,6 +383,20 @@ async function initSchema() {
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
       CREATE INDEX IF NOT EXISTS idx_employee_files_emp ON employee_files(employee_id);
+
+      CREATE TABLE IF NOT EXISTS employee_leaves (
+        id SERIAL PRIMARY KEY,
+        employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+        leave_year INTEGER NOT NULL DEFAULT 2026,
+        leave_days NUMERIC DEFAULT 0,
+        from_date TEXT DEFAULT '',
+        to_date TEXT DEFAULT '',
+        cashed_days NUMERIC DEFAULT 0,
+        cash_value NUMERIC DEFAULT 0,
+        notes TEXT DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_employee_leaves_emp ON employee_leaves(employee_id);
 
       
       
@@ -493,6 +509,8 @@ async function initSchema() {
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS termination_date TEXT DEFAULT '';
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS social_security_status TEXT DEFAULT 'مستجد';
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS extra_allowance NUMERIC DEFAULT 0;
+        ALTER TABLE employees ADD COLUMN IF NOT EXISTS leave_carryover_days NUMERIC DEFAULT 0;
+        ALTER TABLE employees ADD COLUMN IF NOT EXISTS leave_carryover_year INTEGER DEFAULT 0;
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS overtime_purpose_hours TEXT DEFAULT '';
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS social_security_salary NUMERIC DEFAULT 0;
         UPDATE employees SET current_year_start_date = hire_date WHERE (current_year_start_date IS NULL OR current_year_start_date = '') AND hire_date IS NOT NULL AND hire_date != '';
@@ -2961,6 +2979,184 @@ async function addEmployeeFiles(empId, files) {
   return inserted;
 }
 
+function addMonthsToIsoDate(isoDate, months) {
+  const s = String(isoDate || '').trim();
+  const match = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return '';
+  const y = parseInt(match[1], 10);
+  const m = parseInt(match[2], 10) - 1;
+  const d = parseInt(match[3], 10);
+  const targetMonthIndex = m + months;
+  const targetYear = y + Math.floor(targetMonthIndex / 12);
+  const targetMonth = ((targetMonthIndex % 12) + 12) % 12;
+  const lastDayOfTargetMonth = new Date(Date.UTC(targetYear, targetMonth + 1, 0)).getUTCDate();
+  const clampedDay = Math.min(d, lastDayOfTargetMonth);
+  const pad = n => String(n).padStart(2, '0');
+  return `${targetYear}-${pad(targetMonth + 1)}-${pad(clampedDay)}`;
+}
+
+function getAnnualLeaveEntitlementDays(officialHireDate, refIsoDate) {
+  const off = String(officialHireDate || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(off)) return 14;
+  const fiveYearsDate = addMonthsToIsoDate(off, 60);
+  const ref = String(refIsoDate || new Date().toISOString().split('T')[0]).trim();
+  if (!fiveYearsDate) return 14;
+  // إذا كانت فترة عمل الموظف من تاريخ التعيين الرسمي 5 سنوات فأكثر => 21 يوماً، وأقل من ذلك (5 سنوات فأقل) => 14 يوماً
+  return ref >= fiveYearsDate ? 21 : 14;
+}
+
+async function getEmployeeLeaves(empId) {
+  await initSchema();
+  const idNum = Number(empId);
+  const emp = await get('SELECT * FROM employees WHERE id = ?', [idNum]);
+  if (!emp) throw new Error('الموظف غير موجود');
+
+  let leaves = await all(
+    `SELECT id, employee_id, leave_year, leave_days, from_date, to_date, cashed_days, cash_value, notes, created_at
+     FROM employee_leaves
+     WHERE employee_id = ?
+     ORDER BY COALESCE(NULLIF(from_date, ''), CAST(leave_year AS TEXT)) ASC, id ASC`,
+    [idNum]
+  );
+  leaves = Array.isArray(leaves) ? leaves : [];
+
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  let hireDate = String(emp.hire_date || emp.current_year_start_date || '').trim();
+  let officialHireDate = String(emp.official_hire_date || '').trim();
+  if (hireDate && !officialHireDate) {
+    officialHireDate = addMonthsToIsoDate(hireDate, 3);
+  }
+
+  let carryoverDays = Math.max(0, Number(emp.leave_carryover_days || 0));
+  let carryoverYear = parseInt(emp.leave_carryover_year, 10) || 0;
+  let autoRolledOver = false;
+
+  // ترحيل تلقائي لرصيد الإجازات المتبقية عند بداية عام جديد
+  if (carryoverYear === 0) {
+    carryoverYear = currentYear;
+    await run(
+      'UPDATE employees SET leave_carryover_year = ? WHERE id = ?',
+      [carryoverYear, idNum]
+    );
+  } else if (carryoverYear < currentYear) {
+    for (let yr = carryoverYear; yr < currentYear; yr++) {
+      const yearEndRef = `${yr}-12-31`;
+      const annualEnt = getAnnualLeaveEntitlementDays(officialHireDate, yearEndRef);
+      const yearRows = leaves.filter(l => {
+        const rowYear = (l.from_date && /^\d{4}/.test(String(l.from_date)))
+          ? parseInt(String(l.from_date).slice(0, 4), 10)
+          : (parseInt(l.leave_year, 10) || yr);
+        return rowYear === yr;
+      });
+      const usedDays = yearRows.reduce((acc, r) => acc + (Number(r.leave_days || 0) + Number(r.cashed_days || 0)), 0);
+      carryoverDays = Math.max(0, Math.round((carryoverDays + annualEnt - usedDays) * 100) / 100);
+    }
+    carryoverYear = currentYear;
+    autoRolledOver = true;
+    await run(
+      'UPDATE employees SET leave_carryover_days = ?, leave_carryover_year = ? WHERE id = ?',
+      [carryoverDays, carryoverYear, idNum]
+    );
+  }
+
+  return {
+    meta: {
+      employee_id: idNum,
+      hire_date: hireDate,
+      official_hire_date: officialHireDate,
+      leave_carryover_days: carryoverDays,
+      leave_carryover_year: carryoverYear,
+      current_year: currentYear,
+      auto_rolled_over: autoRolledOver
+    },
+    leaves
+  };
+}
+
+async function createEmployeeLeave(empId, data = {}) {
+  await initSchema();
+  const idNum = Number(empId);
+  const emp = await get('SELECT id FROM employees WHERE id = ?', [idNum]);
+  if (!emp) throw new Error('الموظف غير موجود');
+
+  const fromDate = String(data.from_date || '').trim();
+  const toDate = String(data.to_date || '').trim();
+  const leaveDays = Math.max(0, Number(data.leave_days || 0));
+  const cashedDays = Math.max(0, Number(data.cashed_days || 0));
+  const cashValue = Math.max(0, Math.round(Number(data.cash_value || 0) * 100) / 100);
+  const leaveYear = /^\d{4}/.test(fromDate)
+    ? parseInt(fromDate.slice(0, 4), 10)
+    : (parseInt(data.leave_year, 10) || new Date().getFullYear());
+  const notes = String(data.notes || '').trim();
+
+  const res = await run(
+    `INSERT INTO employee_leaves (employee_id, leave_year, leave_days, from_date, to_date, cashed_days, cash_value, notes)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [idNum, leaveYear, leaveDays, fromDate, toDate, cashedDays, cashValue, notes]
+  );
+
+  return {
+    id: res.lastInsertRowid,
+    employee_id: idNum,
+    leave_year: leaveYear,
+    leave_days: leaveDays,
+    from_date: fromDate,
+    to_date: toDate,
+    cashed_days: cashedDays,
+    cash_value: cashValue,
+    notes
+  };
+}
+
+async function updateEmployeeLeave(leaveId, data = {}) {
+  await initSchema();
+  const idNum = Number(leaveId);
+  const existing = await get('SELECT * FROM employee_leaves WHERE id = ?', [idNum]);
+  if (!existing) throw new Error('سجل الإجازة غير موجود');
+
+  const fromDate = data.from_date !== undefined ? String(data.from_date).trim() : (existing.from_date || '');
+  const toDate = data.to_date !== undefined ? String(data.to_date).trim() : (existing.to_date || '');
+  const leaveDays = data.leave_days !== undefined && data.leave_days !== '' ? Math.max(0, Number(data.leave_days)) : Number(existing.leave_days || 0);
+  const cashedDays = data.cashed_days !== undefined && data.cashed_days !== '' ? Math.max(0, Number(data.cashed_days)) : Number(existing.cashed_days || 0);
+  const cashValue = data.cash_value !== undefined && data.cash_value !== '' ? Math.max(0, Math.round(Number(data.cash_value) * 100) / 100) : Number(existing.cash_value || 0);
+  const leaveYear = /^\d{4}/.test(fromDate)
+    ? parseInt(fromDate.slice(0, 4), 10)
+    : (data.leave_year ? parseInt(data.leave_year, 10) : (parseInt(existing.leave_year, 10) || new Date().getFullYear()));
+  const notes = data.notes !== undefined ? String(data.notes).trim() : (existing.notes || '');
+
+  await run(
+    `UPDATE employee_leaves SET
+      leave_year = ?,
+      leave_days = ?,
+      from_date = ?,
+      to_date = ?,
+      cashed_days = ?,
+      cash_value = ?,
+      notes = ?
+     WHERE id = ?`,
+    [leaveYear, leaveDays, fromDate, toDate, cashedDays, cashValue, notes, idNum]
+  );
+
+  return {
+    id: idNum,
+    employee_id: existing.employee_id,
+    leave_year: leaveYear,
+    leave_days: leaveDays,
+    from_date: fromDate,
+    to_date: toDate,
+    cashed_days: cashedDays,
+    cash_value: cashValue,
+    notes
+  };
+}
+
+async function deleteEmployeeLeave(leaveId) {
+  await initSchema();
+  await run('DELETE FROM employee_leaves WHERE id = ?', [Number(leaveId)]);
+  return { success: true };
+}
+
 async function deleteEmployeeFile(fileId) {
   await initSchema();
   await run('DELETE FROM employee_files WHERE id = ?', [Number(fileId)]);
@@ -3052,8 +3248,16 @@ async function updateEmployee(id, data) {
     : (data.extra_allowance === '' ? 0 : Number(existing.extra_allowance || 0));
   const newCurrentYearDate = data.current_year_start_date !== undefined && data.current_year_start_date !== ''
     ? String(data.current_year_start_date)
-    : (data.hire_date !== undefined && data.hire_date !== '' ? String(data.hire_date) : (existing.current_year_start_date || existing.hire_date || ''));
-  const newOfficialHireDate = data.official_hire_date !== undefined ? String(data.official_hire_date) : (existing.official_hire_date || '');
+    : (data.hire_date !== undefined ? String(data.hire_date).trim() : (existing.current_year_start_date || existing.hire_date || ''));
+  const newOfficialHireDate = data.official_hire_date !== undefined
+    ? String(data.official_hire_date).trim()
+    : (data.hire_date !== undefined ? addMonthsToIsoDate(newCurrentYearDate, 3) : (existing.official_hire_date || ''));
+  const newLeaveCarryoverDays = data.leave_carryover_days !== undefined && data.leave_carryover_days !== ''
+    ? Math.max(0, Number(data.leave_carryover_days))
+    : (data.leave_carryover_days === '' ? 0 : Number(existing.leave_carryover_days || 0));
+  const newLeaveCarryoverYear = data.leave_carryover_year !== undefined && data.leave_carryover_year !== ''
+    ? parseInt(data.leave_carryover_year, 10)
+    : (parseInt(existing.leave_carryover_year, 10) || new Date().getFullYear());
   const newDailyHours = data.daily_working_hours !== undefined && data.daily_working_hours !== ''
     ? Number(data.daily_working_hours)
     : (data.daily_working_hours === '' ? 0 : Number(existing.daily_working_hours ?? 8));
@@ -3092,6 +3296,8 @@ async function updateEmployee(id, data) {
       employment_status = ?,
       termination_date = ?,
       social_security_status = ?,
+      leave_carryover_days = ?,
+      leave_carryover_year = ?,
       overtime_purpose_hours = ?,
       social_security_salary = ?
     WHERE id = ?`,
@@ -3111,6 +3317,8 @@ async function updateEmployee(id, data) {
       newEmploymentStatus,
       newTerminationDate,
       newSocialSecurityStatus,
+      newLeaveCarryoverDays,
+      newLeaveCarryoverYear,
       newOvertimePurpose,
       newSocialSecuritySalary,
       Number(id)
@@ -3141,6 +3349,8 @@ async function updateEmployee(id, data) {
     employment_status: newEmploymentStatus,
     termination_date: newTerminationDate,
     social_security_status: newSocialSecurityStatus,
+    leave_carryover_days: newLeaveCarryoverDays,
+    leave_carryover_year: newLeaveCarryoverYear,
     overtime_purpose_hours: newOvertimePurpose,
     social_security_salary: newSocialSecuritySalary
   };
@@ -3234,6 +3444,7 @@ async function getEmployeeStatement(empId, empName) {
 
 async function deleteEmployee(id) {
   await initSchema();
+  await run('DELETE FROM employee_leaves WHERE employee_id = ?', [Number(id)]);
   await run('DELETE FROM employee_files WHERE employee_id = ?', [Number(id)]);
   await run('DELETE FROM employees WHERE id = ?', [Number(id)]);
   return { success: true };
@@ -4874,6 +5085,10 @@ const db = {
   getEmployeeFileById,
   addEmployeeFiles,
   deleteEmployeeFile,
+  getEmployeeLeaves,
+  createEmployeeLeave,
+  updateEmployeeLeave,
+  deleteEmployeeLeave,
   createEmployee,
   updateEmployee,
   deleteEmployee,

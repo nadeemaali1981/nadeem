@@ -282,6 +282,34 @@ app.delete('/api/modules/employee-files/:fileId', async (c) => {
   const fileId = parseInt(c.req.param('fileId'), 10);
   return c.json(await db.deleteEmployeeFile(fileId));
 });
+app.get('/api/modules/employees/:id/leaves', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    return c.json(await db.getEmployeeLeaves(id));
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر جلب سجل الإجازات' }, 400);
+  }
+});
+app.post('/api/modules/employees/:id/leaves', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    return c.json(await db.createEmployeeLeave(id, await c.req.json()), 201);
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر إضافة سجل الإجازة' }, 400);
+  }
+});
+app.put('/api/modules/employee-leaves/:leaveId', async (c) => {
+  try {
+    const leaveId = parseInt(c.req.param('leaveId'), 10);
+    return c.json(await db.updateEmployeeLeave(leaveId, await c.req.json()));
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر تعديل سجل الإجازة' }, 400);
+  }
+});
+app.delete('/api/modules/employee-leaves/:leaveId', async (c) => {
+  const leaveId = parseInt(c.req.param('leaveId'), 10);
+  return c.json(await db.deleteEmployeeLeave(leaveId));
+});
 app.post('/api/modules/employees', async (c) => c.json(await db.createEmployee(await c.req.json()), 201));
 app.put('/api/modules/employees/:id', async (c) => c.json(await db.updateEmployee(parseInt(c.req.param('id'), 10), await c.req.json())));
 app.patch('/api/modules/employees/:id', async (c) => c.json(await db.updateEmployee(parseInt(c.req.param('id'), 10), await c.req.json())));
