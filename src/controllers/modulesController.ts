@@ -3028,6 +3028,135 @@ async function deleteEmployeeLeaveRow(leaveId: number) {
 // ============================================================================
 // كشف الدوام والحضور والمغادرات لكل موظف
 // ============================================================================
+// ============================================================================
+// العطل الرسمية المعتمدة حكومياً في المملكة الأردنية الهاشمية
+// ============================================================================
+const JORDAN_OFFICIAL_HOLIDAY_OPTIONS: string[] = [
+  'رأس السنة الميلادية',
+  'عيد الفطر السعيد',
+  'عيد العمال العالمي',
+  'عيد الاستقلال',
+  'وقفة عرفة',
+  'عيد الأضحى المبارك',
+  'رأس السنة الهجرية',
+  'المولد النبوي الشريف',
+  'عيد الميلاد المجيد',
+  'عطلة رسمية أخرى'
+];
+
+// تواريخ العطل الرسمية الهجرية المعلنة من رئاسة الوزراء الأردنية (2025 - 2027)
+// ولأي أعوام أخرى يتم الاحتساب تلقائياً عبر تقويم أم القرى الهجري
+const JORDAN_DECLARED_HIJRI_HOLIDAYS: Record<string, string> = {
+  // 2025
+  '2025-03-30': 'عيد الفطر السعيد',
+  '2025-03-31': 'عيد الفطر السعيد',
+  '2025-04-01': 'عيد الفطر السعيد',
+  '2025-04-02': 'عيد الفطر السعيد',
+  '2025-06-05': 'وقفة عرفة',
+  '2025-06-06': 'عيد الأضحى المبارك',
+  '2025-06-07': 'عيد الأضحى المبارك',
+  '2025-06-08': 'عيد الأضحى المبارك',
+  '2025-06-09': 'عيد الأضحى المبارك',
+  '2025-06-26': 'رأس السنة الهجرية',
+  '2025-09-04': 'المولد النبوي الشريف',
+  // 2026
+  '2026-03-20': 'عيد الفطر السعيد',
+  '2026-03-21': 'عيد الفطر السعيد',
+  '2026-03-22': 'عيد الفطر السعيد',
+  '2026-03-23': 'عيد الفطر السعيد',
+  '2026-05-26': 'وقفة عرفة',
+  '2026-05-27': 'عيد الأضحى المبارك',
+  '2026-05-28': 'عيد الأضحى المبارك',
+  '2026-05-29': 'عيد الأضحى المبارك',
+  '2026-05-30': 'عيد الأضحى المبارك',
+  '2026-06-16': 'رأس السنة الهجرية',
+  '2026-08-25': 'المولد النبوي الشريف',
+  // 2027
+  '2027-03-09': 'عيد الفطر السعيد',
+  '2027-03-10': 'عيد الفطر السعيد',
+  '2027-03-11': 'عيد الفطر السعيد',
+  '2027-03-12': 'عيد الفطر السعيد',
+  '2027-05-15': 'وقفة عرفة',
+  '2027-05-16': 'عيد الأضحى المبارك',
+  '2027-05-17': 'عيد الأضحى المبارك',
+  '2027-05-18': 'عيد الأضحى المبارك',
+  '2027-05-19': 'عيد الأضحى المبارك',
+  '2027-06-06': 'رأس السنة الهجرية',
+  '2027-08-14': 'المولد النبوي الشريف'
+};
+
+function getJordanOfficialHolidayName(isoDate: string): string {
+  const s = String(isoDate || '').trim();
+  const match = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return '';
+
+  const year = parseInt(match[1], 10);
+  const mmdd = `${match[2]}-${match[3]}`;
+
+  // 1. العطل الميلادية الثابتة سنوياً في المملكة الأردنية الهاشمية
+  if (mmdd === '01-01') return 'رأس السنة الميلادية';
+  if (mmdd === '05-01') return 'عيد العمال العالمي';
+  if (mmdd === '05-25') return 'عيد الاستقلال';
+  if (mmdd === '12-25') return 'عيد الميلاد المجيد';
+
+  // 2. العطل الهجرية الرسمية المعلنة للأعوام 2025-2027
+  if (JORDAN_DECLARED_HIJRI_HOLIDAYS[s]) {
+    return JORDAN_DECLARED_HIJRI_HOLIDAYS[s];
+  }
+  if (year >= 2025 && year <= 2027) {
+    return '';
+  }
+
+  // 3. احتساب تلقائي للعطل الهجرية في الأعوام الأخرى (2028 وما بعدها وغيرها)
+  try {
+    const utcDate = new Date(Date.UTC(year, parseInt(match[2], 10) - 1, parseInt(match[3], 10), 12, 0, 0));
+    const parts = new Intl.DateTimeFormat('en-u-ca-islamic-umalqura', {
+      month: 'numeric',
+      day: 'numeric',
+      timeZone: 'UTC'
+    }).formatToParts(utcDate);
+    const hMonth = parseInt(parts.find(p => p.type === 'month')?.value || '0', 10);
+    const hDay = parseInt(parts.find(p => p.type === 'day')?.value || '0', 10);
+
+    if (hMonth === 1 && hDay === 1) return 'رأس السنة الهجرية';
+    if (hMonth === 3 && hDay === 12) return 'المولد النبوي الشريف';
+    if (hMonth === 10 && hDay >= 1 && hDay <= 4) return 'عيد الفطر السعيد';
+    if (hMonth === 12 && hDay === 9) return 'وقفة عرفة';
+    if (hMonth === 12 && hDay >= 10 && hDay <= 13) return 'عيد الأضحى المبارك';
+  } catch (e) {
+    // fallback silently
+  }
+  return '';
+}
+
+function buildOfficialHolidayOptionsHtml(selectedVal: string): string {
+  const cleanSel = String(selectedVal || '').trim();
+  let html = `<option value="" ${!cleanSel ? 'selected' : ''}>—</option>`;
+  let found = !cleanSel;
+  JORDAN_OFFICIAL_HOLIDAY_OPTIONS.forEach(opt => {
+    const isSel = cleanSel === opt;
+    if (isSel) found = true;
+    html += `<option value="${escapeHtml(opt)}" ${isSel ? 'selected' : ''}>${escapeHtml(opt)}</option>`;
+  });
+  if (!found && cleanSel) {
+    html += `<option value="${escapeHtml(cleanSel)}" selected>${escapeHtml(cleanSel)}</option>`;
+  }
+  return html;
+}
+
+function styleOfficialHolidaySelect(selectEl: HTMLSelectElement | null) {
+  if (!selectEl) return;
+  if (String(selectEl.value || '').trim()) {
+    selectEl.style.color = '#0369a1';
+    selectEl.style.backgroundColor = '#e0f2fe';
+    selectEl.style.borderColor = '#7dd3fc';
+  } else {
+    selectEl.style.color = '#334155';
+    selectEl.style.backgroundColor = '#ffffff';
+    selectEl.style.borderColor = '';
+  }
+}
+
 function getArabicWeekdayForDate(isoDate: string): string {
   const s = String(isoDate || '').trim();
   const match = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
@@ -3133,6 +3262,10 @@ function renderEmployeeAttendanceTable() {
     const offHol = String(row.official_holiday || '').trim();
     const lvStat = String(row.leave_status || '').trim();
 
+    const holidayStyle = offHol
+      ? 'text-align: center; font-weight: 700; color: #0369a1; background-color: #e0f2fe; border-color: #7dd3fc;'
+      : 'text-align: center; font-weight: 700;';
+
     tr.innerHTML = `
       <td>
         <input type="date" class="form-input" id="empAttDate_${row.id}" value="${escapeHtml(row.work_date || '')}" onchange="onEmployeeAttendanceRowChange(${row.id}, 'work_date', this.value)" style="font-weight: 700; text-align: center;">
@@ -3151,9 +3284,8 @@ function renderEmployeeAttendanceTable() {
         <input type="time" class="form-input" id="empAttOut_${row.id}" value="${escapeHtml(row.check_out || '')}" onchange="onEmployeeAttendanceRowChange(${row.id}, 'check_out', this.value)" style="text-align: center; direction: ltr;">
       </td>
       <td>
-        <select class="form-input" id="empAttHoliday_${row.id}" onchange="onEmployeeAttendanceRowChange(${row.id}, 'official_holiday', this.value)" style="text-align: center; font-weight: 700;">
-          <option value="" ${!offHol ? 'selected' : ''}>—</option>
-          <option value="عطلة رسمية" ${offHol === 'عطلة رسمية' ? 'selected' : ''}>عطلة رسمية</option>
+        <select class="form-input" id="empAttHoliday_${row.id}" onchange="onEmployeeAttendanceRowChange(${row.id}, 'official_holiday', this.value)" style="${holidayStyle}" title="${escapeHtml(offHol || 'تُضاف العطلة الرسمية الأردنية تلقائياً عند تسجيل الدخول')}">
+          ${buildOfficialHolidayOptionsHtml(offHol)}
         </select>
       </td>
       <td>
@@ -3207,6 +3339,35 @@ async function loadEmployeeAttendance(empId: any) {
     if (!res.ok) throw new Error('تعذر جلب سجل الدوام');
     const rows = await res.json();
     currentEmployeeAttendanceList = Array.isArray(rows) ? rows : [];
+
+    // فحص وتعبئة العطل الرسمية الأردنية تلقائياً لأي يوم فيه تسجيل دخول ولم تُسجّل عطلته بعد
+    const autoUpdates: Array<Promise<any>> = [];
+    currentEmployeeAttendanceList.forEach((row: any) => {
+      const hasCheckIn = Boolean(String(row.check_in || '').trim());
+      if (hasCheckIn && row.work_date && !String(row.official_holiday || '').trim()) {
+        const joHoliday = getJordanOfficialHolidayName(row.work_date);
+        if (joHoliday) {
+          row.official_holiday = joHoliday;
+          if (Number(row.holiday_hours || 0) === 0 && Number(row.final_work_hours || 0) > 0) {
+            row.holiday_hours = Number(row.final_work_hours || 0);
+          }
+          autoUpdates.push(
+            fetch('/api/modules/employee-attendance/' + row.id, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                official_holiday: row.official_holiday,
+                holiday_hours: row.holiday_hours || 0
+              })
+            }).catch(() => {})
+          );
+        }
+      }
+    });
+    if (autoUpdates.length > 0) {
+      Promise.all(autoUpdates).catch(() => {});
+    }
+
     renderEmployeeAttendanceTable();
   } catch (err) {
     console.error('Error loading employee attendance:', err);
@@ -3289,10 +3450,59 @@ async function onEmployeeAttendanceRowChange(attId: number, field: string, rawVa
   const row = currentEmployeeAttendanceList.find((r: any) => Number(r.id) === Number(attId));
   if (!row) return;
 
+  let autoHolidayToast = '';
+
+  const applyJordanOfficialHolidayAuto = (prevDate?: string) => {
+    const hasCheckIn = Boolean(String(row.check_in || '').trim());
+    const detectedHoliday = getJordanOfficialHolidayName(row.work_date || '');
+    const holSel = document.getElementById(`empAttHoliday_${attId}`) as HTMLSelectElement | null;
+    const holInp = document.getElementById(`empAttHolidayHrs_${attId}`) as HTMLInputElement | null;
+
+    if (hasCheckIn && detectedHoliday) {
+      if (row.official_holiday !== detectedHoliday) {
+        row.official_holiday = detectedHoliday;
+        autoHolidayToast = `تم إضافة العطلة الرسمية تلقائياً: ${detectedHoliday}`;
+      }
+      if (holSel) {
+        holSel.innerHTML = buildOfficialHolidayOptionsHtml(row.official_holiday);
+        holSel.value = row.official_holiday;
+        holSel.title = row.official_holiday;
+        styleOfficialHolidaySelect(holSel);
+      }
+    } else if (!hasCheckIn) {
+      // في حال حذف تسجيل الدخول ليوم عطلة رسمية يتم تفريغ العطلة التلقائية
+      if (detectedHoliday && row.official_holiday === detectedHoliday) {
+        row.official_holiday = '';
+        row.holiday_hours = 0;
+        if (holSel) {
+          holSel.value = '';
+          holSel.title = 'تُضاف العطلة الرسمية الأردنية تلقائياً عند تسجيل الدخول';
+          styleOfficialHolidaySelect(holSel);
+        }
+        if (holInp) holInp.value = '';
+      }
+    } else if (prevDate) {
+      // في حال تغيير التاريخ من يوم عطلة إلى يوم عادي
+      const prevDetected = getJordanOfficialHolidayName(prevDate);
+      if (prevDetected && row.official_holiday === prevDetected && !detectedHoliday) {
+        row.official_holiday = '';
+        row.holiday_hours = 0;
+        if (holSel) {
+          holSel.value = '';
+          holSel.title = 'تُضاف العطلة الرسمية الأردنية تلقائياً عند تسجيل الدخول';
+          styleOfficialHolidaySelect(holSel);
+        }
+        if (holInp) holInp.value = '';
+      }
+    }
+  };
+
   if (field === 'work_date') {
+    const prevDate = row.work_date || '';
     row.work_date = String(rawValue || '').trim();
     const dayEl = document.getElementById(`empAttDayName_${attId}`);
     if (dayEl) dayEl.textContent = getArabicWeekdayForDate(row.work_date) || '-';
+    applyJordanOfficialHolidayAuto(prevDate);
   } else if (field === 'check_in' || field === 'check_out') {
     row[field] = String(rawValue || '').trim();
     const diff = computeHoursDiffBetweenTimes(row.check_in, row.check_out);
@@ -3300,6 +3510,9 @@ async function onEmployeeAttendanceRowChange(attId: number, field: string, rawVa
       row.work_hours = diff;
       const workInp = document.getElementById(`empAttWorkHrs_${attId}`) as HTMLInputElement | null;
       if (workInp) workInp.value = diff > 0 ? diff.toFixed(2) : '';
+    }
+    if (field === 'check_in') {
+      applyJordanOfficialHolidayAuto();
     }
   } else if (field === 'break_out' || field === 'break_in') {
     row[field] = String(rawValue || '').trim();
@@ -3311,7 +3524,12 @@ async function onEmployeeAttendanceRowChange(attId: number, field: string, rawVa
     }
   } else if (field === 'official_holiday') {
     row.official_holiday = String(rawValue || '').trim();
-    if (row.official_holiday === 'عطلة رسمية') {
+    const holSel = document.getElementById(`empAttHoliday_${attId}`) as HTMLSelectElement | null;
+    if (holSel) {
+      holSel.title = row.official_holiday || 'تُضاف العطلة الرسمية الأردنية تلقائياً عند تسجيل الدخول';
+      styleOfficialHolidaySelect(holSel);
+    }
+    if (row.official_holiday) {
       const currentFinal = Math.max(0, Math.round(((Number(row.work_hours || 0)) - (Number(row.first_leave_hours || 0)) - (Number(row.second_leave_hours || 0))) * 100) / 100);
       if (Number(row.holiday_hours || 0) === 0 && currentFinal > 0) {
         row.holiday_hours = currentFinal;
@@ -3347,14 +3565,17 @@ async function onEmployeeAttendanceRowChange(attId: number, field: string, rawVa
   const finalEl = document.getElementById(`empAttFinal_${attId}`);
   if (finalEl) finalEl.textContent = formatWageDecimals(finalHours, 2);
 
-  // تحديث ساعات العطلة الرسمية تلقائياً إن كانت عطلة رسمية وتغيرت أوقات الدوام
-  if ((field === 'check_in' || field === 'check_out' || field === 'break_out' || field === 'break_in') && row.official_holiday === 'عطلة رسمية') {
+  // تحديث ساعات العطلة الرسمية تلقائياً إن كانت هناك عطلة رسمية وتغيرت أوقات الدوام أو التاريخ
+  if ((field === 'check_in' || field === 'check_out' || field === 'break_out' || field === 'break_in' || field === 'work_date') && String(row.official_holiday || '').trim()) {
     row.holiday_hours = finalHours;
     const holInp = document.getElementById(`empAttHolidayHrs_${attId}`) as HTMLInputElement | null;
     if (holInp) holInp.value = finalHours > 0 ? finalHours.toFixed(2) : '';
   }
 
   updateEmployeeAttendanceSummaryUI();
+  if (autoHolidayToast) {
+    notifyToastSafe(autoHolidayToast);
+  }
 
   try {
     const res = await fetch('/api/modules/employee-attendance/' + attId, {
