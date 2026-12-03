@@ -354,6 +354,7 @@ async function initSchema() {
         job_title TEXT DEFAULT 'موظف مبيعات',
         phone TEXT,
         salary REAL DEFAULT 0,
+        extra_allowance NUMERIC DEFAULT 0,
         hire_date TEXT,
         current_year_start_date TEXT DEFAULT '',
         official_hire_date TEXT DEFAULT '',
@@ -491,6 +492,7 @@ async function initSchema() {
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS employment_status TEXT DEFAULT 'على رأس عمله';
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS termination_date TEXT DEFAULT '';
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS social_security_status TEXT DEFAULT 'مستجد';
+        ALTER TABLE employees ADD COLUMN IF NOT EXISTS extra_allowance NUMERIC DEFAULT 0;
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS overtime_purpose_hours TEXT DEFAULT '';
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS social_security_salary NUMERIC DEFAULT 0;
         UPDATE employees SET current_year_start_date = hire_date WHERE (current_year_start_date IS NULL OR current_year_start_date = '') AND hire_date IS NOT NULL AND hire_date != '';
@@ -2972,21 +2974,23 @@ async function createEmployee(data) {
   const socialSecurityStatus = allowedSSStatuses.includes(rawSSStatus) ? rawSSStatus : 'مستجد';
   const overtimePurpose = data.overtime_purpose_hours !== undefined ? String(data.overtime_purpose_hours) : '';
   const socialSecurity = data.social_security_salary !== undefined && data.social_security_salary !== '' ? Number(data.social_security_salary) : 0;
+  const extraAllowance = data.extra_allowance !== undefined && data.extra_allowance !== '' ? Number(data.extra_allowance) : 0;
 
   const res = await run(
     `INSERT INTO employees (
-      employee_id, name, job_title, phone, salary,
+      employee_id, name, job_title, phone, salary, extra_allowance,
       hire_date, current_year_start_date, official_hire_date,
       daily_working_hours, monthly_working_hours, home_address, emergency_phone, employment_status,
       termination_date, social_security_status,
       overtime_purpose_hours, social_security_salary, notes
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       nextId,
       String(data.name || '').trim(),
       data.job_title || 'موظف مبيعات',
       String(data.phone || '').trim(),
       Number(data.salary || 0),
+      extraAllowance,
       hireDate,
       currentYearDate,
       officialHireDate,
@@ -3008,6 +3012,7 @@ async function createEmployee(data) {
     ...data,
     name: String(data.name || '').trim(),
     phone: String(data.phone || '').trim(),
+    extra_allowance: extraAllowance,
     hire_date: hireDate,
     current_year_start_date: currentYearDate,
     official_hire_date: officialHireDate,
@@ -3032,6 +3037,9 @@ async function updateEmployee(id, data) {
   const newEmpId = String(data.employee_id !== undefined ? data.employee_id : existing.employee_id).trim() || existing.employee_id;
   const newPhone = data.phone !== undefined ? String(data.phone).trim() : (existing.phone || '');
   const newSalary = data.salary !== undefined && data.salary !== '' ? Number(data.salary) : (data.salary === '' ? 0 : Number(existing.salary || 0));
+  const newExtraAllowance = data.extra_allowance !== undefined && data.extra_allowance !== ''
+    ? Number(data.extra_allowance)
+    : (data.extra_allowance === '' ? 0 : Number(existing.extra_allowance || 0));
   const newCurrentYearDate = data.current_year_start_date !== undefined && data.current_year_start_date !== ''
     ? String(data.current_year_start_date)
     : (data.hire_date !== undefined && data.hire_date !== '' ? String(data.hire_date) : (existing.current_year_start_date || existing.hire_date || ''));
@@ -3063,6 +3071,7 @@ async function updateEmployee(id, data) {
       name = ?,
       phone = ?,
       salary = ?,
+      extra_allowance = ?,
       hire_date = ?,
       current_year_start_date = ?,
       official_hire_date = ?,
@@ -3081,6 +3090,7 @@ async function updateEmployee(id, data) {
       newName,
       newPhone,
       newSalary,
+      newExtraAllowance,
       newCurrentYearDate,
       newCurrentYearDate,
       newOfficialHireDate,
@@ -3110,6 +3120,7 @@ async function updateEmployee(id, data) {
     name: newName,
     phone: newPhone,
     salary: newSalary,
+    extra_allowance: newExtraAllowance,
     hire_date: newCurrentYearDate,
     current_year_start_date: newCurrentYearDate,
     official_hire_date: newOfficialHireDate,

@@ -1779,6 +1779,50 @@ input, select, textarea, button {
   border-bottom: none !important;
 }
 
+/* Compact non-scrolling layout for Employee Entitlements & Wages table (all 13 columns visible at once) */
+#employeeDetailView .emp-entitlements-wrap {
+  overflow-x: visible;
+}
+#employeeDetailView .emp-entitlements-table {
+  width: 100% !important;
+  table-layout: fixed !important;
+}
+#employeeDetailView .emp-entitlements-table thead th {
+  font-size: 8.8pt !important;
+  padding: 0.35rem 0.2rem !important;
+  line-height: 1.25 !important;
+  white-space: normal !important;
+  word-break: break-word !important;
+  vertical-align: middle !important;
+  text-align: center !important;
+}
+#employeeDetailView .emp-entitlements-table tbody td {
+  font-size: 9.5pt !important;
+  padding: 0.35rem 0.2rem !important;
+  text-align: center !important;
+  vertical-align: middle !important;
+  white-space: nowrap !important;
+}
+#employeeDetailView .emp-entitlements-table tbody td input.form-input,
+#employeeDetailView .emp-entitlements-table tbody td select.form-input {
+  width: 100% !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  height: 30px !important;
+  padding: 0.15rem 0.2rem !important;
+  font-size: 9.2pt !important;
+  box-sizing: border-box !important;
+}
+@media (max-width: 900px) {
+  #employeeDetailView .emp-entitlements-wrap {
+    overflow-x: auto;
+  }
+  #employeeDetailView .emp-entitlements-table {
+    table-layout: auto !important;
+    min-width: 860px;
+  }
+}
+
 .module-view .card-header.mod-header-slate {
   background: #334155 !important;
   border-bottom: 2px solid #1e293b !important;

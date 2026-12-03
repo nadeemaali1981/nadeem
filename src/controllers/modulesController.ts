@@ -2297,12 +2297,15 @@ function formatWageDecimals(val: number, decimals: number = 2): string {
   });
 }
 
-function calculateEmployeeEntitlements(basicSalary: number, dailyHours: number) {
+function calculateEmployeeEntitlements(basicSalary: number, dailyHours: number, extraAllowance: number = 0) {
   const B = Math.max(0, Number(basicSalary) || 0);
+  const A = Math.max(0, Number(extraAllowance) || 0);
   const H = Math.max(0, Number(dailyHours) || 0);
-  if (B <= 0 || H <= 0) {
+  const baseSum = B + A;
+  if (baseSum <= 0 || H <= 0) {
     return {
       basicSalary: B,
+      extraAllowance: A,
       dailyHours: H,
       extraMultiplier: 0,
       dailyWage: 0,
@@ -2313,7 +2316,7 @@ function calculateEmployeeEntitlements(basicSalary: number, dailyHours: number) 
       ministerialDiff: 0,
       holidayHourly: 0,
       holidayMinute: 0,
-      totalSalary: B
+      totalSalary: baseSum
     };
   }
 
@@ -2326,8 +2329,9 @@ function calculateEmployeeEntitlements(basicSalary: number, dailyHours: number) 
     else extraMultiplier = (H - 8) * 26;
   }
 
+  // إجمالي الراتب = الراتب الأساسي + مساعدات إضافية + فروقات أجور الساعات الإضافية الوزارية
   const ratio = extraMultiplier > 0 ? (1.25 * extraMultiplier) / (30 * H) : 0;
-  const totalSalary = ratio < 1 ? B / (1 - ratio) : B;
+  const totalSalary = ratio < 1 ? baseSum / (1 - ratio) : baseSum;
   const dailyWage = totalSalary / 30;
   const hourlyWage = dailyWage / H;
   const minuteWage = hourlyWage / 60;
@@ -2339,6 +2343,7 @@ function calculateEmployeeEntitlements(basicSalary: number, dailyHours: number) 
 
   return {
     basicSalary: B,
+    extraAllowance: A,
     dailyHours: H,
     extraMultiplier,
     dailyWage,
@@ -2377,13 +2382,15 @@ function recalcEmployeeEntitlementsUI() {
     : 8;
 
   const salInput = document.getElementById('empEntSalary') as HTMLInputElement | null;
+  const extraAllowanceInput = document.getElementById('empEntExtraAllowance') as HTMLInputElement | null;
   const socialInput = document.getElementById('empEntSocialSalary') as HTMLInputElement | null;
   const socialStatusEl = document.getElementById('empEntSocialStatus') as HTMLSelectElement | null;
   const basicSal = parseFloat(salInput?.value || '0') || 0;
+  const extraAllowance = parseFloat(extraAllowanceInput?.value || '0') || 0;
   const socialSal = parseFloat(socialInput?.value || '0') || 0;
 
   styleSocialSecurityStatusSelect(socialStatusEl);
-  const calc = calculateEmployeeEntitlements(basicSal, dailyHours);
+  const calc = calculateEmployeeEntitlements(basicSal, dailyHours, extraAllowance);
 
   const setTxt = (id: string, txt: string) => {
     const el = document.getElementById(id);
@@ -2391,21 +2398,21 @@ function recalcEmployeeEntitlementsUI() {
   };
 
   setTxt('empEntDailyWage', formatWageDecimals(calc.dailyWage, 2));
-  setTxt('empEntHourlyWage', formatWageDecimals(calc.hourlyWage, 3));
-  setTxt('empEntMinuteWage', formatWageDecimals(calc.minuteWage, 4));
-  setTxt('empEntOvertimeHourly', formatWageDecimals(calc.overtimeHourly, 3));
-  setTxt('empEntOvertimeMinute', formatWageDecimals(calc.overtimeMinute, 4));
+  setTxt('empEntHourlyWage', formatWageDecimals(calc.hourlyWage, 2));
+  setTxt('empEntMinuteWage', formatWageDecimals(calc.minuteWage, 2));
+  setTxt('empEntOvertimeHourly', formatWageDecimals(calc.overtimeHourly, 2));
+  setTxt('empEntOvertimeMinute', formatWageDecimals(calc.overtimeMinute, 2));
   setTxt('empEntMinisterialDiff', formatWageDecimals(calc.ministerialDiff, 2));
-  setTxt('empEntHolidayHourly', formatWageDecimals(calc.holidayHourly, 3));
-  setTxt('empEntHolidayMinute', formatWageDecimals(calc.holidayMinute, 4));
+  setTxt('empEntHolidayHourly', formatWageDecimals(calc.holidayHourly, 2));
+  setTxt('empEntHolidayMinute', formatWageDecimals(calc.holidayMinute, 2));
   setTxt('empEntTotalSalary', formatWageDecimals(calc.totalSalary, 2));
   setTxt('empEntTotalPill', formatWageDecimals(calc.totalSalary, 2));
 
   const noteEl = document.getElementById('empEntFormulaNote');
   if (noteEl) {
     noteEl.textContent = calc.extraMultiplier > 0
-      ? `محتسبة تلقائياً على أساس ${dailyHours} ساعات عمل يومية (فروقات الوزاري = أجر الساعة الإضافي × ${calc.extraMultiplier})`
-      : `محتسبة تلقائياً على أساس ${dailyHours} ساعات عمل يومية (فروقات الوزاري = 0 لأن الساعات 8 أو أقل)`;
+      ? `محتسبة تلقائياً على أساس ${dailyHours} ساعات يومياً (إجمالي الراتب = الأساسي + المساعدات الإضافية + فروقات الوزاري × ${calc.extraMultiplier})`
+      : `محتسبة تلقائياً على أساس ${dailyHours} ساعات يومياً (إجمالي الراتب = الأساسي + المساعدات الإضافية، وفروقات الوزاري = 0.00)`;
   }
 
   // تحديث مؤشرات KPI في الأعلى بشكل متزامن
@@ -2426,12 +2433,18 @@ function recalcEmployeeEntitlementsUI() {
 async function saveEmployeeEntitlements(showExplicitToast: boolean = false) {
   if (!activeEmployeeDetailId) return;
   const salInput = document.getElementById('empEntSalary') as HTMLInputElement | null;
+  const extraAllowanceInput = document.getElementById('empEntExtraAllowance') as HTMLInputElement | null;
   const socialInput = document.getElementById('empEntSocialSalary') as HTMLInputElement | null;
   const socialStatusEl = document.getElementById('empEntSocialStatus') as HTMLSelectElement | null;
 
-  const salaryVal = parseFloat(salInput?.value || '0') || 0;
-  const socialVal = parseFloat(socialInput?.value || '0') || 0;
+  const salaryVal = Math.round((parseFloat(salInput?.value || '0') || 0) * 100) / 100;
+  const extraAllowanceVal = Math.round((parseFloat(extraAllowanceInput?.value || '0') || 0) * 100) / 100;
+  const socialVal = Math.round((parseFloat(socialInput?.value || '0') || 0) * 100) / 100;
   const socialStatusVal = socialStatusEl?.value || 'مستجد';
+
+  if (salInput && salaryVal > 0) salInput.value = salaryVal.toFixed(2);
+  if (extraAllowanceInput && extraAllowanceVal > 0) extraAllowanceInput.value = extraAllowanceVal.toFixed(2);
+  if (socialInput && socialVal > 0) socialInput.value = socialVal.toFixed(2);
 
   recalcEmployeeEntitlementsUI();
 
@@ -2441,6 +2454,7 @@ async function saveEmployeeEntitlements(showExplicitToast: boolean = false) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         salary: salaryVal,
+        extra_allowance: extraAllowanceVal,
         social_security_salary: socialVal,
         social_security_status: socialStatusVal
       })
@@ -2450,6 +2464,7 @@ async function saveEmployeeEntitlements(showExplicitToast: boolean = false) {
     const target = currentEmployeesList.find(item => Number(item.id) === Number(activeEmployeeDetailId));
     if (target) {
       target.salary = Number(updated?.salary ?? salaryVal);
+      target.extra_allowance = Number(updated?.extra_allowance ?? extraAllowanceVal);
       target.social_security_salary = Number(updated?.social_security_salary ?? socialVal);
       target.social_security_status = updated?.social_security_status || socialStatusVal;
     }
@@ -2611,10 +2626,13 @@ async function openEmployeeDetailPage(empId: any, preserveCollapseState: boolean
 
   // تعبئة جدول "المستحقات والأجور" وإعادة احتساب كافة المعادلات
   const entSalaryInput = document.getElementById('empEntSalary') as HTMLInputElement | null;
+  const entExtraAllowanceInput = document.getElementById('empEntExtraAllowance') as HTMLInputElement | null;
   const entSocialInput = document.getElementById('empEntSocialSalary') as HTMLInputElement | null;
   const entSocialStatus = document.getElementById('empEntSocialStatus') as HTMLSelectElement | null;
-  if (entSalaryInput) entSalaryInput.value = basicSal > 0 ? String(basicSal) : '';
-  if (entSocialInput) entSocialInput.value = socialSal > 0 ? String(socialSal) : '';
+  const extraAllowVal = Number(emp.extra_allowance || 0);
+  if (entSalaryInput) entSalaryInput.value = basicSal > 0 ? basicSal.toFixed(2) : '';
+  if (entExtraAllowanceInput) entExtraAllowanceInput.value = extraAllowVal > 0 ? extraAllowVal.toFixed(2) : '';
+  if (entSocialInput) entSocialInput.value = socialSal > 0 ? socialSal.toFixed(2) : '';
   if (entSocialStatus) {
     const allowedSS = ['مستجد', 'مسجّل', 'مسجّل مدفوع'];
     const rawSS = String(emp.social_security_status || '').trim();
@@ -2680,10 +2698,11 @@ function applyEmployeeDetailFilters() {
   // Update Employee Detail KPIs dynamically based on active filters
   const activeEmp = currentEmployeesList.find(item => Number(item.id) === Number(activeEmployeeDetailId));
   const basicSal = Number(activeEmp?.salary || 0);
+  const extraAllow = Number(activeEmp?.extra_allowance || 0);
   const activeDailyHours = activeEmp && activeEmp.daily_working_hours !== undefined && activeEmp.daily_working_hours !== null && activeEmp.daily_working_hours !== ''
     ? Number(activeEmp.daily_working_hours)
     : 8;
-  const totalSalCalc = calculateEmployeeEntitlements(basicSal, activeDailyHours).totalSalary;
+  const totalSalCalc = calculateEmployeeEntitlements(basicSal, activeDailyHours, extraAllow).totalSalary;
   const kpiSales = document.getElementById('empDetKpiSales');
   const kpiAdvances = document.getElementById('empDetKpiAdvances');
   const kpiNet = document.getElementById('empDetKpiNet');
