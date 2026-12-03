@@ -2,6 +2,7 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import db from './db';
+import { parseAttendanceWorkbook } from './attendanceParser';
 
 export const app = new Hono();
 
@@ -328,6 +329,54 @@ app.post('/api/modules/employees/:id/attendance', async (c) => {
     return c.json(await db.createEmployeeAttendance(id, body), 201);
   } catch (err: any) {
     return c.json({ error: err?.message || 'تعذر إضافة سجل الدوام' }, 400);
+  }
+});
+app.post('/api/modules/employees/:id/attendance/import', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    const body = await c.req.json();
+    const fileName = String(body?.file_name || 'attendance.xlsx');
+    const fileData = String(body?.file_data || '');
+    const defaultYear = parseInt(body?.default_year, 10) || new Date().getFullYear();
+    const employeeName = String(body?.employee_name || '');
+    const employeeCode = String(body?.employee_code || '');
+
+    if (!fileData) {
+      return c.json({ error: 'لم يتم استلام بيانات الملف المرفق.' }, 400);
+    }
+
+    const base64Match = fileData.match(/^data:[^;]*;base64,(.+)$/);
+    const base64Str = base64Match ? base64Match[1] : fileData;
+    const buffer = Buffer.from(base64Str, 'base64');
+
+    const parsed = parseAttendanceWorkbook(buffer, fileName, {
+      employeeName,
+      employeeCode,
+      defaultYear
+    });
+
+    if (!parsed.rows || parsed.rows.length === 0) {
+      return c.json({
+        error: 'تعذر استخراج أيام دوام من الملف المرفق. يرجى التأكد من أن الملف يحتوي على عمود التاريخ وبيانات الدوام.'
+      }, 400);
+    }
+
+    const { saved, skipped_after_termination } = await db.upsertEmployeeAttendanceBulk(id, parsed.rows);
+    const allRows = await db.getEmployeeAttendance(id);
+    const years = Array.from(new Set(saved.map((r: any) => String(r.work_date || '').slice(0, 4)).filter(Boolean))).sort();
+
+    return c.json({
+      success: true,
+      imported_count: saved.length,
+      skipped_after_termination,
+      sheet_name: parsed.sheetName,
+      detected_columns: parsed.detectedColumns,
+      years,
+      rows: allRows
+    }, 201);
+  } catch (err: any) {
+    console.error('Attendance import error:', err);
+    return c.json({ error: err?.message || 'حدث خطأ أثناء تحليل واستيراد ملف الجدول' }, 400);
   }
 });
 app.put('/api/modules/employee-attendance/:attId', async (c) => {

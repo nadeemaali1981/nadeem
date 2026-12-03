@@ -3326,6 +3326,51 @@ async function updateEmployeeAttendance(attId, data = {}) {
   };
 }
 
+async function upsertEmployeeAttendanceBulk(empId, rows = []) {
+  await initSchema();
+  const idNum = Number(empId);
+  const emp = await get('SELECT * FROM employees WHERE id = ?', [idNum]);
+  if (!emp) throw new Error('الموظف غير موجود');
+
+  const isTerminated = String(emp.employment_status || '').trim() === 'منقطع عن العمل';
+  const termDate = isTerminated && /^\d{4}-\d{2}-\d{2}$/.test(String(emp.termination_date || '').trim())
+    ? String(emp.termination_date).trim()
+    : '';
+
+  const existingRows = await all('SELECT id, work_date FROM employee_attendance WHERE employee_id = ?', [idNum]);
+  const existingByDate = new Map();
+  (existingRows || []).forEach(r => {
+    const wd = String(r.work_date || '').trim();
+    if (wd) existingByDate.set(wd, Number(r.id));
+  });
+
+  const saved = [];
+  let skippedAfterTermination = 0;
+
+  for (const row of (Array.isArray(rows) ? rows : [])) {
+    const wd = String(row?.work_date || '').trim();
+    if (!wd) continue;
+    if (termDate && wd > termDate) {
+      skippedAfterTermination++;
+      continue;
+    }
+    const existingId = existingByDate.get(wd);
+    if (existingId) {
+      const updated = await updateEmployeeAttendance(existingId, row);
+      saved.push(updated);
+    } else {
+      const created = await createEmployeeAttendance(idNum, row);
+      existingByDate.set(wd, Number(created.id));
+      saved.push(created);
+    }
+  }
+
+  return {
+    saved,
+    skipped_after_termination: skippedAfterTermination
+  };
+}
+
 async function deleteEmployeeAttendance(attId) {
   await initSchema();
   await run('DELETE FROM employee_attendance WHERE id = ?', [Number(attId)]);
@@ -5268,6 +5313,7 @@ const db = {
   getEmployeeAttendance,
   createEmployeeAttendance,
   createEmployeeAttendanceBulk,
+  upsertEmployeeAttendanceBulk,
   updateEmployeeAttendance,
   deleteEmployeeAttendance,
   createEmployee,
