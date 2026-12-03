@@ -3205,11 +3205,11 @@ async function createEmployeeAttendance(empId, data = {}) {
   const checkOut = String(data.check_out || '').trim();
   const officialHoliday = String(data.official_holiday || '').trim();
   const leaveStatus = String(data.leave_status || '').trim();
-  const holidayHours = Math.max(0, Math.round((Number(data.holiday_hours) || 0) * 100) / 100);
-  const workHours = Math.max(0, Math.round((Number(data.work_hours) || 0) * 100) / 100);
-  const firstLeaveHours = Math.max(0, Math.round((Number(data.first_leave_hours) || 0) * 100) / 100);
-  const secondLeaveHours = Math.max(0, Math.round((Number(data.second_leave_hours) || 0) * 100) / 100);
-  const finalWorkHours = Math.max(0, Math.round((Number(data.final_work_hours) || 0) * 100) / 100);
+  const holidayHours = Math.max(0, Math.round((Number(data.holiday_hours) || 0) * 10000) / 10000);
+  const workHours = Math.max(0, Math.round((Number(data.work_hours) || 0) * 10000) / 10000);
+  const firstLeaveHours = Math.max(0, Math.round((Number(data.first_leave_hours) || 0) * 10000) / 10000);
+  const secondLeaveHours = Math.max(0, Math.round((Number(data.second_leave_hours) || 0) * 10000) / 10000);
+  const finalWorkHours = Math.max(0, Math.round((Number(data.final_work_hours) || 0) * 10000) / 10000);
   const notes = String(data.notes || '').trim();
 
   const res = await run(
@@ -3277,11 +3277,11 @@ async function updateEmployeeAttendance(attId, data = {}) {
   const checkOut = data.check_out !== undefined ? String(data.check_out).trim() : (existing.check_out || '');
   const officialHoliday = data.official_holiday !== undefined ? String(data.official_holiday).trim() : (existing.official_holiday || '');
   const leaveStatus = data.leave_status !== undefined ? String(data.leave_status).trim() : (existing.leave_status || '');
-  const holidayHours = data.holiday_hours !== undefined && data.holiday_hours !== '' ? Math.max(0, Math.round(Number(data.holiday_hours) * 100) / 100) : Number(existing.holiday_hours || 0);
-  const workHours = data.work_hours !== undefined && data.work_hours !== '' ? Math.max(0, Math.round(Number(data.work_hours) * 100) / 100) : Number(existing.work_hours || 0);
-  const firstLeaveHours = data.first_leave_hours !== undefined && data.first_leave_hours !== '' ? Math.max(0, Math.round(Number(data.first_leave_hours) * 100) / 100) : Number(existing.first_leave_hours || 0);
-  const secondLeaveHours = data.second_leave_hours !== undefined && data.second_leave_hours !== '' ? Math.max(0, Math.round(Number(data.second_leave_hours) * 100) / 100) : Number(existing.second_leave_hours || 0);
-  const finalWorkHours = data.final_work_hours !== undefined && data.final_work_hours !== '' ? Math.max(0, Math.round(Number(data.final_work_hours) * 100) / 100) : Number(existing.final_work_hours || 0);
+  const holidayHours = data.holiday_hours !== undefined && data.holiday_hours !== '' ? Math.max(0, Math.round(Number(data.holiday_hours) * 10000) / 10000) : Number(existing.holiday_hours || 0);
+  const workHours = data.work_hours !== undefined && data.work_hours !== '' ? Math.max(0, Math.round(Number(data.work_hours) * 10000) / 10000) : Number(existing.work_hours || 0);
+  const firstLeaveHours = data.first_leave_hours !== undefined && data.first_leave_hours !== '' ? Math.max(0, Math.round(Number(data.first_leave_hours) * 10000) / 10000) : Number(existing.first_leave_hours || 0);
+  const secondLeaveHours = data.second_leave_hours !== undefined && data.second_leave_hours !== '' ? Math.max(0, Math.round(Number(data.second_leave_hours) * 10000) / 10000) : Number(existing.second_leave_hours || 0);
+  const finalWorkHours = data.final_work_hours !== undefined && data.final_work_hours !== '' ? Math.max(0, Math.round(Number(data.final_work_hours) * 10000) / 10000) : Number(existing.final_work_hours || 0);
   const notes = data.notes !== undefined ? String(data.notes).trim() : (existing.notes || '');
 
   await run(
