@@ -358,10 +358,12 @@ async function initSchema() {
         current_year_start_date TEXT DEFAULT '',
         official_hire_date TEXT DEFAULT '',
         daily_working_hours NUMERIC DEFAULT 8,
-        monthly_working_hours NUMERIC DEFAULT 0,
+        monthly_working_hours NUMERIC DEFAULT 240,
         home_address TEXT DEFAULT '',
         emergency_phone TEXT DEFAULT '',
         employment_status TEXT DEFAULT 'على رأس عمله',
+        termination_date TEXT DEFAULT '',
+        social_security_status TEXT DEFAULT 'مستجد',
         overtime_purpose_hours TEXT DEFAULT '',
         social_security_salary NUMERIC DEFAULT 0,
         notes TEXT,
@@ -483,14 +485,18 @@ async function initSchema() {
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS current_year_start_date TEXT DEFAULT '';
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS official_hire_date TEXT DEFAULT '';
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS daily_working_hours NUMERIC DEFAULT 8;
-        ALTER TABLE employees ADD COLUMN IF NOT EXISTS monthly_working_hours NUMERIC DEFAULT 0;
+        ALTER TABLE employees ADD COLUMN IF NOT EXISTS monthly_working_hours NUMERIC DEFAULT 240;
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS home_address TEXT DEFAULT '';
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS emergency_phone TEXT DEFAULT '';
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS employment_status TEXT DEFAULT 'على رأس عمله';
+        ALTER TABLE employees ADD COLUMN IF NOT EXISTS termination_date TEXT DEFAULT '';
+        ALTER TABLE employees ADD COLUMN IF NOT EXISTS social_security_status TEXT DEFAULT 'مستجد';
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS overtime_purpose_hours TEXT DEFAULT '';
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS social_security_salary NUMERIC DEFAULT 0;
         UPDATE employees SET current_year_start_date = hire_date WHERE (current_year_start_date IS NULL OR current_year_start_date = '') AND hire_date IS NOT NULL AND hire_date != '';
         UPDATE employees SET employment_status = 'على رأس عمله' WHERE employment_status IS NULL OR employment_status = '';
+        UPDATE employees SET social_security_status = 'مستجد' WHERE social_security_status IS NULL OR social_security_status = '';
+        UPDATE employees SET monthly_working_hours = COALESCE(daily_working_hours, 8) * 30 WHERE COALESCE(daily_working_hours, 0) > 0;
         ALTER TABLE checks ADD COLUMN IF NOT EXISTS section TEXT DEFAULT 'suppliers';
         ALTER TABLE checks ADD COLUMN IF NOT EXISTS paid_amount NUMERIC DEFAULT 0;
         ALTER TABLE checks ADD COLUMN IF NOT EXISTS day_name TEXT DEFAULT '';
@@ -2956,10 +2962,14 @@ async function createEmployee(data) {
   const currentYearDate = data.current_year_start_date || hireDate;
   const officialHireDate = data.official_hire_date || '';
   const dailyHours = data.daily_working_hours !== undefined && data.daily_working_hours !== '' ? Number(data.daily_working_hours) : 8;
-  const monthlyHours = data.monthly_working_hours !== undefined && data.monthly_working_hours !== '' ? Number(data.monthly_working_hours) : 0;
+  const monthlyHours = Math.round(dailyHours * 30 * 100) / 100;
   const homeAddress = data.home_address !== undefined ? String(data.home_address).trim() : '';
   const emergencyPhone = data.emergency_phone !== undefined ? String(data.emergency_phone).trim() : '';
   const employmentStatus = String(data.employment_status || '').trim() === 'منقطع عن العمل' ? 'منقطع عن العمل' : 'على رأس عمله';
+  const terminationDate = employmentStatus === 'منقطع عن العمل' && data.termination_date !== undefined ? String(data.termination_date).trim() : '';
+  const allowedSSStatuses = ['مستجد', 'مسجّل', 'مسجّل مدفوع'];
+  const rawSSStatus = String(data.social_security_status || '').trim();
+  const socialSecurityStatus = allowedSSStatuses.includes(rawSSStatus) ? rawSSStatus : 'مستجد';
   const overtimePurpose = data.overtime_purpose_hours !== undefined ? String(data.overtime_purpose_hours) : '';
   const socialSecurity = data.social_security_salary !== undefined && data.social_security_salary !== '' ? Number(data.social_security_salary) : 0;
 
@@ -2968,8 +2978,9 @@ async function createEmployee(data) {
       employee_id, name, job_title, phone, salary,
       hire_date, current_year_start_date, official_hire_date,
       daily_working_hours, monthly_working_hours, home_address, emergency_phone, employment_status,
+      termination_date, social_security_status,
       overtime_purpose_hours, social_security_salary, notes
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       nextId,
       String(data.name || '').trim(),
@@ -2984,6 +2995,8 @@ async function createEmployee(data) {
       homeAddress,
       emergencyPhone,
       employmentStatus,
+      terminationDate,
+      socialSecurityStatus,
       overtimePurpose,
       socialSecurity,
       data.notes || ''
@@ -3003,6 +3016,8 @@ async function createEmployee(data) {
     home_address: homeAddress,
     emergency_phone: emergencyPhone,
     employment_status: employmentStatus,
+    termination_date: terminationDate,
+    social_security_status: socialSecurityStatus,
     overtime_purpose_hours: overtimePurpose,
     social_security_salary: socialSecurity
   };
@@ -3016,7 +3031,7 @@ async function updateEmployee(id, data) {
   const newName = String(data.name !== undefined ? data.name : existing.name).trim();
   const newEmpId = String(data.employee_id !== undefined ? data.employee_id : existing.employee_id).trim() || existing.employee_id;
   const newPhone = data.phone !== undefined ? String(data.phone).trim() : (existing.phone || '');
-  const newSalary = data.salary !== undefined && data.salary !== '' ? Number(data.salary) : Number(existing.salary || 0);
+  const newSalary = data.salary !== undefined && data.salary !== '' ? Number(data.salary) : (data.salary === '' ? 0 : Number(existing.salary || 0));
   const newCurrentYearDate = data.current_year_start_date !== undefined && data.current_year_start_date !== ''
     ? String(data.current_year_start_date)
     : (data.hire_date !== undefined && data.hire_date !== '' ? String(data.hire_date) : (existing.current_year_start_date || existing.hire_date || ''));
@@ -3024,16 +3039,23 @@ async function updateEmployee(id, data) {
   const newDailyHours = data.daily_working_hours !== undefined && data.daily_working_hours !== ''
     ? Number(data.daily_working_hours)
     : (data.daily_working_hours === '' ? 0 : Number(existing.daily_working_hours ?? 8));
-  const newMonthlyHours = data.monthly_working_hours !== undefined && data.monthly_working_hours !== ''
-    ? Number(data.monthly_working_hours)
-    : (data.monthly_working_hours === '' ? 0 : Number(existing.monthly_working_hours || 0));
+  const newMonthlyHours = Math.round(newDailyHours * 30 * 100) / 100;
   const newHomeAddress = data.home_address !== undefined ? String(data.home_address).trim() : (existing.home_address || '');
   const newEmergencyPhone = data.emergency_phone !== undefined ? String(data.emergency_phone).trim() : (existing.emergency_phone || '');
   const newEmploymentStatus = data.employment_status !== undefined
     ? (String(data.employment_status).trim() === 'منقطع عن العمل' ? 'منقطع عن العمل' : 'على رأس عمله')
     : (existing.employment_status || 'على رأس عمله');
+  const newTerminationDate = newEmploymentStatus === 'منقطع عن العمل'
+    ? (data.termination_date !== undefined ? String(data.termination_date).trim() : (existing.termination_date || ''))
+    : '';
+  const allowedSSStatuses = ['مستجد', 'مسجّل', 'مسجّل مدفوع'];
+  const newSocialSecurityStatus = data.social_security_status !== undefined
+    ? (allowedSSStatuses.includes(String(data.social_security_status).trim()) ? String(data.social_security_status).trim() : 'مستجد')
+    : (allowedSSStatuses.includes(String(existing.social_security_status || '').trim()) ? String(existing.social_security_status).trim() : 'مستجد');
   const newOvertimePurpose = data.overtime_purpose_hours !== undefined ? String(data.overtime_purpose_hours) : (existing.overtime_purpose_hours || '');
-  const newSocialSecuritySalary = data.social_security_salary !== undefined && data.social_security_salary !== '' ? Number(data.social_security_salary) : Number(existing.social_security_salary || 0);
+  const newSocialSecuritySalary = data.social_security_salary !== undefined && data.social_security_salary !== ''
+    ? Number(data.social_security_salary)
+    : (data.social_security_salary === '' ? 0 : Number(existing.social_security_salary || 0));
 
   await run(
     `UPDATE employees SET
@@ -3049,6 +3071,8 @@ async function updateEmployee(id, data) {
       home_address = ?,
       emergency_phone = ?,
       employment_status = ?,
+      termination_date = ?,
+      social_security_status = ?,
       overtime_purpose_hours = ?,
       social_security_salary = ?
     WHERE id = ?`,
@@ -3065,6 +3089,8 @@ async function updateEmployee(id, data) {
       newHomeAddress,
       newEmergencyPhone,
       newEmploymentStatus,
+      newTerminationDate,
+      newSocialSecurityStatus,
       newOvertimePurpose,
       newSocialSecuritySalary,
       Number(id)
@@ -3092,6 +3118,8 @@ async function updateEmployee(id, data) {
     home_address: newHomeAddress,
     emergency_phone: newEmergencyPhone,
     employment_status: newEmploymentStatus,
+    termination_date: newTerminationDate,
+    social_security_status: newSocialSecurityStatus,
     overtime_purpose_hours: newOvertimePurpose,
     social_security_salary: newSocialSecuritySalary
   };
