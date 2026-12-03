@@ -364,6 +364,17 @@ async function initSchema() {
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
 
+      CREATE TABLE IF NOT EXISTS employee_files (
+        id SERIAL PRIMARY KEY,
+        employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+        file_name TEXT NOT NULL,
+        mime_type TEXT DEFAULT 'application/octet-stream',
+        file_size INTEGER DEFAULT 0,
+        file_data TEXT NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_employee_files_emp ON employee_files(employee_id);
+
       
       
       CREATE TABLE IF NOT EXISTS perfume_opening_movements (
@@ -2781,6 +2792,11 @@ async function deleteSupplier(id, supplierName = '') {
 async function getEmployeesList() {
   await initSchema();
   const emps = await all('SELECT * FROM employees ORDER BY id ASC');
+  const fileCountsRows = await all('SELECT employee_id, COUNT(*) as cnt FROM employee_files GROUP BY employee_id');
+  const fileCountsMap = new Map();
+  (fileCountsRows || []).forEach(r => {
+    fileCountsMap.set(Number(r.employee_id), Number(r.cnt || 0));
+  });
   const result = [];
 
   for (const e of emps) {
@@ -2800,6 +2816,7 @@ async function getEmployeesList() {
     const totalSales = Number(sales?.total_sales || 0);
     result.push({
       ...e,
+      files_count: fileCountsMap.get(Number(e.id)) || 0,
       total_sales: Math.round(totalSales * 100) / 100,
       total_advances: Math.round(totalAdv * 100) / 100,
       net_remaining_salary: Math.round((Number(e.salary || 0) - totalAdv) * 100) / 100
@@ -2814,6 +2831,113 @@ async function getEmployeesList() {
     return aId.localeCompare(bId, undefined, { numeric: true, sensitivity: 'base' });
   });
   return result;
+}
+
+async function getAllEmployeeTransactions() {
+  await initSchema();
+  const emps = await all('SELECT id, employee_id, name FROM employees ORDER BY id ASC');
+  const empList = Array.isArray(emps) ? emps : [];
+
+  const matchEmployee = (rawName, rawCode, isAdvance) => {
+    const n = String(rawName || '').trim();
+    const c = String(rawCode || '').trim();
+    if (n) {
+      const exact = empList.find(e => String(e.name || '').trim() === n);
+      if (exact) return exact;
+    }
+    if (c) {
+      const byCode = empList.find(e => String(e.employee_id || '').trim() === c);
+      if (byCode) return byCode;
+    }
+    if (isAdvance && n) {
+      const partial = empList.find(e => e.name && n.includes(String(e.name).trim()));
+      if (partial) return partial;
+    }
+    return null;
+  };
+
+  const rows = await all(`
+    SELECT i.id, s.sheet_date as date, i.category, i.col1, i.col2, i.col3, i.col4, i.amount1 as amount
+    FROM daily_sheet_items i
+    JOIN daily_sheets s ON s.id = i.sheet_id
+    WHERE i.category IN ('employee_advance', 'employee_advances', 'employee_sale', 'employee_sales')
+      AND COALESCE(i.amount1, 0) > 0
+    ORDER BY s.sheet_date DESC, i.id DESC
+  `);
+
+  return (rows || []).map(r => {
+    const isAdvance = r.category === 'employee_advance' || r.category === 'employee_advances';
+    const rawName = String(r.col1 || '').trim();
+    const rawCode = isAdvance ? '' : String(r.col2 || '').trim();
+    const matched = matchEmployee(rawName, rawCode, isAdvance);
+    const notesParts = isAdvance
+      ? [r.col2, r.col3, r.col4].map(v => String(v || '').trim()).filter(Boolean)
+      : [r.col3].map(v => String(v || '').trim()).filter(Boolean);
+
+    return {
+      id: r.id,
+      date: r.date || '',
+      type: isAdvance ? 'advance' : 'sale',
+      type_label: isAdvance ? 'سلفة / مسحوبات' : 'مبيعات يومية',
+      employee_db_id: matched ? Number(matched.id) : null,
+      employee_code: matched ? (matched.employee_id || '') : rawCode,
+      employee_name: matched ? matched.name : (rawName || 'غير محدد'),
+      raw_name: rawName,
+      amount: Math.round(Number(r.amount || 0) * 100) / 100,
+      notes: notesParts.length > 0 ? notesParts.join(' — ') : (isAdvance ? 'سلفة موظف' : 'مبيعات موظف')
+    };
+  });
+}
+
+async function getEmployeeFiles(empId) {
+  await initSchema();
+  const rows = await all(
+    `SELECT id, employee_id, file_name, mime_type, file_size, created_at
+     FROM employee_files
+     WHERE employee_id = ?
+     ORDER BY id DESC`,
+    [Number(empId)]
+  );
+  return rows || [];
+}
+
+async function getEmployeeFileById(fileId) {
+  await initSchema();
+  return await get('SELECT * FROM employee_files WHERE id = ?', [Number(fileId)]);
+}
+
+async function addEmployeeFiles(empId, files) {
+  await initSchema();
+  const emp = await get('SELECT id FROM employees WHERE id = ?', [Number(empId)]);
+  if (!emp) throw new Error('الموظف غير موجود');
+  const list = Array.isArray(files) ? files : [];
+  const inserted = [];
+  for (const f of list) {
+    const fileName = String(f?.file_name || '').trim();
+    const fileData = String(f?.file_data || '');
+    if (!fileName || !fileData) continue;
+    const mimeType = String(f?.mime_type || 'application/octet-stream');
+    const fileSize = Number(f?.file_size || 0);
+    const res = await run(
+      `INSERT INTO employee_files (employee_id, file_name, mime_type, file_size, file_data)
+       VALUES (?, ?, ?, ?, ?)`,
+      [Number(empId), fileName, mimeType, fileSize, fileData]
+    );
+    inserted.push({
+      id: res.lastInsertRowid,
+      employee_id: Number(empId),
+      file_name: fileName,
+      mime_type: mimeType,
+      file_size: fileSize
+    });
+  }
+  return inserted;
+}
+
+async function deleteEmployeeFile(fileId) {
+  await initSchema();
+  await run('DELETE FROM employee_files WHERE id = ?', [Number(fileId)]);
+  return { success: true };
 }
 
 async function createEmployee(data) {
@@ -3015,7 +3139,8 @@ async function getEmployeeStatement(empId, empName) {
 
 async function deleteEmployee(id) {
   await initSchema();
-  await run('DELETE FROM employees WHERE id = ?', [id]);
+  await run('DELETE FROM employee_files WHERE employee_id = ?', [Number(id)]);
+  await run('DELETE FROM employees WHERE id = ?', [Number(id)]);
   return { success: true };
 }
 
@@ -4649,6 +4774,11 @@ const db = {
   deleteSupplierInvoice,
   deleteSupplier,
   getEmployeesList,
+  getAllEmployeeTransactions,
+  getEmployeeFiles,
+  getEmployeeFileById,
+  addEmployeeFiles,
+  deleteEmployeeFile,
   createEmployee,
   updateEmployee,
   deleteEmployee,

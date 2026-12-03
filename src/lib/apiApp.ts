@@ -240,10 +240,47 @@ app.delete('/api/modules/suppliers/:id', async (c) => {
   }
 });
 app.get('/api/modules/employees', async (c) => c.json(await db.getEmployeesList()));
+app.get('/api/modules/employees/transactions', async (c) => c.json(await db.getAllEmployeeTransactions()));
 app.get('/api/modules/employees/:id/statement', async (c) => {
   const id = parseInt(c.req.param('id'), 10);
   const name = c.req.query('name') || '';
   return c.json(await db.getEmployeeStatement(id, name));
+});
+app.get('/api/modules/employees/:id/files', async (c) => {
+  const id = parseInt(c.req.param('id'), 10);
+  return c.json(await db.getEmployeeFiles(id));
+});
+app.post('/api/modules/employees/:id/files', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    const body = await c.req.json();
+    const files = Array.isArray(body?.files) ? body.files : (body?.file_name ? [body] : []);
+    return c.json(await db.addEmployeeFiles(id, files), 201);
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر رفع الملفات' }, 400);
+  }
+});
+app.get('/api/modules/employee-files/:fileId/raw', async (c) => {
+  const fileId = parseInt(c.req.param('fileId'), 10);
+  const file = await db.getEmployeeFileById(fileId);
+  if (!file || !file.file_data) return c.json({ error: 'الملف غير موجود' }, 404);
+  const match = String(file.file_data).match(/^data:([^;]+);base64,(.+)$/);
+  if (!match) return c.json({ error: 'بيانات الملف غير صالحة' }, 400);
+  const binary = Buffer.from(match[2], 'base64');
+  const isDownload = c.req.query('download') === '1';
+  const safeName = encodeURIComponent(file.file_name || 'file');
+  return new Response(binary, {
+    status: 200,
+    headers: {
+      'Content-Type': file.mime_type || match[1] || 'application/octet-stream',
+      'Content-Disposition': `${isDownload ? 'attachment' : 'inline'}; filename*=UTF-8''${safeName}`,
+      'Cache-Control': 'private, max-age=3600'
+    }
+  });
+});
+app.delete('/api/modules/employee-files/:fileId', async (c) => {
+  const fileId = parseInt(c.req.param('fileId'), 10);
+  return c.json(await db.deleteEmployeeFile(fileId));
 });
 app.post('/api/modules/employees', async (c) => c.json(await db.createEmployee(await c.req.json()), 201));
 app.put('/api/modules/employees/:id', async (c) => c.json(await db.updateEmployee(parseInt(c.req.param('id'), 10), await c.req.json())));

@@ -1534,8 +1534,229 @@ function openModalAddSupplierInvoice() {
 
 // 4. Employees Module
 let currentEmployeesList: any[] = [];
+let currentEmployeeAllTransactions: any[] = [];
+let currentEmployeeDetailTransactions: any[] = [];
 let editingEmployeeId: number | null = null;
 let activeEmployeeDetailId: any = null;
+let pendingEmployeeFormFiles: Array<{ file_name: string; mime_type: string; file_size: number; file_data: string }> = [];
+let existingEmployeeFormFiles: any[] = [];
+
+function formatEmployeeFileSize(bytes: number): string {
+  const b = Number(bytes || 0);
+  if (b < 1024) return b + ' B';
+  if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
+  return (b / (1024 * 1024)).toFixed(2) + ' MB';
+}
+
+function getEmployeeFileIcon(mimeType: string, fileName: string): string {
+  const m = String(mimeType || '').toLowerCase();
+  const n = String(fileName || '').toLowerCase();
+  if (m.startsWith('image/') || /\.(png|jpg|jpeg|webp|gif|bmp)$/i.test(n)) return '🖼️';
+  if (m.includes('pdf') || n.endsWith('.pdf')) return '📕';
+  if (m.includes('word') || /\.(doc|docx)$/i.test(n)) return '📝';
+  if (m.includes('sheet') || m.includes('excel') || /\.(xls|xlsx|csv)$/i.test(n)) return '📊';
+  return '📎';
+}
+
+function readEmployeeFileAsDataURL(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('تعذر قراءة الملف: ' + file.name));
+    reader.readAsDataURL(file);
+  });
+}
+
+function renderEmpFormFilesList() {
+  const container = document.getElementById('empFormFilesList');
+  if (!container) return;
+  if (existingEmployeeFormFiles.length === 0 && pendingEmployeeFormFiles.length === 0) {
+    container.innerHTML = '<div style="font-size:0.8rem; color:#94a3b8; padding:0.25rem 0;">لم يتم اختيار أي ملفات بعد.</div>';
+    return;
+  }
+
+  let html = '';
+  existingEmployeeFormFiles.forEach((f: any) => {
+    const icon = getEmployeeFileIcon(f.mime_type, f.file_name);
+    html += `
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; background:#ffffff; border:1px solid #cbd5e1; border-radius:6px; padding:0.4rem 0.65rem;">
+        <div style="display:flex; align-items:center; gap:0.45rem; min-width:0; flex:1;">
+          <span>${icon}</span>
+          <span style="font-weight:700; color:#1e293b; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(f.file_name)}">${escapeHtml(f.file_name)}</span>
+          <span style="font-size:0.75rem; color:#64748b; white-space:nowrap;">(${formatEmployeeFileSize(f.file_size)})</span>
+          <span style="font-size:0.72rem; background:#dcfce7; color:#166534; padding:1px 6px; border-radius:999px; font-weight:700;">محفوظ</span>
+        </div>
+        <div style="display:flex; align-items:center; gap:0.3rem; flex-shrink:0;">
+          <a href="/api/modules/employee-files/${f.id}/raw" target="_blank" rel="noopener" class="btn btn-secondary btn-sm" style="padding:2px 8px; font-size:0.75rem; text-decoration:none;">عرض</a>
+          <a href="/api/modules/employee-files/${f.id}/raw?download=1" class="btn btn-secondary btn-sm" style="padding:2px 8px; font-size:0.75rem; text-decoration:none;">تحميل</a>
+          <button type="button" class="btn-del-row" title="حذف الملف" onclick="deleteSavedEmployeeFile(${f.id}, true)">✕</button>
+        </div>
+      </div>
+    `;
+  });
+
+  pendingEmployeeFormFiles.forEach((f, idx) => {
+    const icon = getEmployeeFileIcon(f.mime_type, f.file_name);
+    html += `
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:0.5rem; background:#eff6ff; border:1px solid #bfdbfe; border-radius:6px; padding:0.4rem 0.65rem;">
+        <div style="display:flex; align-items:center; gap:0.45rem; min-width:0; flex:1;">
+          <span>${icon}</span>
+          <span style="font-weight:700; color:#1e3a5f; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(f.file_name)}">${escapeHtml(f.file_name)}</span>
+          <span style="font-size:0.75rem; color:#475569; white-space:nowrap;">(${formatEmployeeFileSize(f.file_size)})</span>
+          <span style="font-size:0.72rem; background:#dbeafe; color:#1d4ed8; padding:1px 6px; border-radius:999px; font-weight:700;">جديد</span>
+        </div>
+        <button type="button" class="btn-del-row" title="إزالة الملف قبل الحفظ" onclick="removePendingEmpFormFile(${idx})">✕</button>
+      </div>
+    `;
+  });
+
+  container.innerHTML = html;
+}
+
+async function handleEmpFormFilesSelected(event: any) {
+  const input = event?.target as HTMLInputElement | null;
+  const files = input?.files ? Array.from(input.files) : [];
+  if (files.length === 0) return;
+
+  const MAX_SIZE = 15 * 1024 * 1024;
+  for (const file of files) {
+    if (file.size > MAX_SIZE) {
+      alert(`الملف "${file.name}" أكبر من الحد الأقصى المسموح (15 MB).`);
+      continue;
+    }
+    try {
+      const dataUrl = await readEmployeeFileAsDataURL(file);
+      pendingEmployeeFormFiles.push({
+        file_name: file.name,
+        mime_type: file.type || 'application/octet-stream',
+        file_size: file.size,
+        file_data: dataUrl
+      });
+    } catch (err) {
+      console.error(err);
+      alert('تعذر قراءة الملف: ' + file.name);
+    }
+  }
+  if (input) input.value = '';
+  renderEmpFormFilesList();
+}
+(window as any).handleEmpFormFilesSelected = handleEmpFormFilesSelected;
+
+function removePendingEmpFormFile(idx: number) {
+  pendingEmployeeFormFiles.splice(idx, 1);
+  renderEmpFormFilesList();
+}
+(window as any).removePendingEmpFormFile = removePendingEmpFormFile;
+
+async function deleteSavedEmployeeFile(fileId: number, fromModal: boolean = false) {
+  if (!confirm('هل أنت متأكد من حذف هذا الملف الخاص بالموظف؟')) return;
+  try {
+    const res = await fetch('/api/modules/employee-files/' + fileId, { method: 'DELETE' });
+    if (!res.ok) throw new Error('تعذر حذف الملف');
+    existingEmployeeFormFiles = existingEmployeeFormFiles.filter((f: any) => Number(f.id) !== Number(fileId));
+    if (fromModal) renderEmpFormFilesList();
+    if (activeEmployeeDetailId) {
+      await loadEmployeeDetailFiles(activeEmployeeDetailId);
+    }
+    await loadEmployeesTab(true);
+    notifyToastSafe('تم حذف الملف بنجاح');
+  } catch (err) {
+    console.error(err);
+    alert('حدث خطأ أثناء حذف الملف');
+  }
+}
+(window as any).deleteSavedEmployeeFile = deleteSavedEmployeeFile;
+
+async function loadEmployeeDetailFiles(empId: any) {
+  const container = document.getElementById('empDetailFilesContainer');
+  const countEl = document.getElementById('empDetFilesCount');
+  if (!container) return;
+  container.innerHTML = '<div style="text-align:center; color:#64748b; padding:0.75rem;">جاري تحميل ملفات الموظف...</div>';
+
+  try {
+    const res = await fetch('/api/modules/employees/' + empId + '/files');
+    const files = await res.json();
+    const list = Array.isArray(files) ? files : [];
+    if (countEl) countEl.textContent = list.length + ' ملف';
+
+    if (list.length === 0) {
+      container.innerHTML = '<div style="text-align:center; color:#94a3b8; padding:0.75rem;">لا توجد ملفات مرفقة لهذا الموظف حالياً. اضغط على (+ إضافة ملفات) لرفع ملف أو أكثر.</div>';
+      return;
+    }
+
+    let html = '<div style="display:flex; flex-direction:column; gap:0.45rem;">';
+    list.forEach((f: any) => {
+      const icon = getEmployeeFileIcon(f.mime_type, f.file_name);
+      const dateLabel = f.created_at ? String(f.created_at).slice(0, 10) : '';
+      html += `
+        <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:0.5rem; background:#f8fafc; border:1px solid #d5dde7; border-radius:8px; padding:0.5rem 0.8rem;">
+          <div style="display:flex; align-items:center; gap:0.5rem; min-width:0; flex:1;">
+            <span style="font-size:1.1rem;">${icon}</span>
+            <div style="min-width:0;">
+              <div style="font-weight:700; color:#152b47; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(f.file_name)}</div>
+              <div style="font-size:0.78rem; color:#64748b;">الحجم: ${formatEmployeeFileSize(f.file_size)}${dateLabel ? ' | تاريخ الرفع: ' + escapeHtml(dateLabel) : ''}</div>
+            </div>
+          </div>
+          <div style="display:flex; align-items:center; gap:0.35rem; flex-shrink:0;">
+            <a href="/api/modules/employee-files/${f.id}/raw" target="_blank" rel="noopener" class="btn btn-secondary btn-sm" style="text-decoration:none;">👁️ عرض</a>
+            <a href="/api/modules/employee-files/${f.id}/raw?download=1" class="btn btn-secondary btn-sm" style="text-decoration:none;">⬇️ تحميل</a>
+            <button type="button" class="btn btn-danger btn-sm" onclick="deleteSavedEmployeeFile(${f.id}, false)">🗑️ حذف</button>
+          </div>
+        </div>
+      `;
+    });
+    html += '</div>';
+    container.innerHTML = html;
+  } catch (err) {
+    console.error('Error loading employee files:', err);
+    container.innerHTML = '<div style="text-align:center; color:#dc2626; padding:0.75rem;">تعذر تحميل ملفات الموظف</div>';
+  }
+}
+(window as any).loadEmployeeDetailFiles = loadEmployeeDetailFiles;
+
+async function handleEmpDetailDirectFilesUpload(event: any) {
+  const input = event?.target as HTMLInputElement | null;
+  const files = input?.files ? Array.from(input.files) : [];
+  if (!activeEmployeeDetailId || files.length === 0) return;
+
+  const MAX_SIZE = 15 * 1024 * 1024;
+  const payloadFiles: Array<{ file_name: string; mime_type: string; file_size: number; file_data: string }> = [];
+  for (const file of files) {
+    if (file.size > MAX_SIZE) {
+      alert(`الملف "${file.name}" أكبر من الحد الأقصى المسموح (15 MB).`);
+      continue;
+    }
+    try {
+      const dataUrl = await readEmployeeFileAsDataURL(file);
+      payloadFiles.push({
+        file_name: file.name,
+        mime_type: file.type || 'application/octet-stream',
+        file_size: file.size,
+        file_data: dataUrl
+      });
+    } catch (err) {
+      console.error(err);
+    }
+  }
+  if (input) input.value = '';
+  if (payloadFiles.length === 0) return;
+
+  try {
+    const res = await fetch('/api/modules/employees/' + activeEmployeeDetailId + '/files', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ files: payloadFiles })
+    });
+    if (!res.ok) throw new Error('تعذر رفع الملفات');
+    notifyToastSafe(`تم رفع ${payloadFiles.length} ملف بنجاح!`);
+    await loadEmployeeDetailFiles(activeEmployeeDetailId);
+    await loadEmployeesTab(true);
+  } catch (err) {
+    console.error(err);
+    alert('حدث خطأ أثناء رفع الملفات');
+  }
+}
+(window as any).handleEmpDetailDirectFilesUpload = handleEmpDetailDirectFilesUpload;
 
 function syncEmployeesPageToDailyDropdown(employeesList: any[]) {
   try {
@@ -1626,10 +1847,312 @@ function showEmployeesOverview() {
 }
 (window as any).showEmployeesOverview = showEmployeesOverview;
 
-async function loadEmployeesTab() {
+function populateEmployeesFilterDropdown(employees: any[]) {
+  const select = document.getElementById('empFilterEmployee') as HTMLSelectElement | null;
+  if (!select) return;
+  const prevVal = select.value || 'all';
+  let html = '<option value="all">كل الموظفين</option>';
+  (employees || []).forEach(e => {
+    const label = (e.employee_id ? e.employee_id + ' - ' : '') + (e.name || '');
+    html += `<option value="${escapeHtml(String(e.id))}">${escapeHtml(label)}</option>`;
+  });
+  select.innerHTML = html;
+  if (prevVal !== 'all' && Array.from(select.options).some(o => o.value === prevVal)) {
+    select.value = prevVal;
+  } else {
+    select.value = 'all';
+  }
+}
+
+function applyEmployeesFilters() {
+  const empSelect = document.getElementById('empFilterEmployee') as HTMLSelectElement | null;
+  const typeSelect = document.getElementById('empFilterType') as HTMLSelectElement | null;
+  const fromInput = document.getElementById('empFilterFrom') as HTMLInputElement | null;
+  const toInput = document.getElementById('empFilterTo') as HTMLInputElement | null;
+  const searchInput = document.getElementById('empFilterSearch') as HTMLInputElement | null;
+
+  const selectedEmpVal = empSelect ? empSelect.value : 'all';
+  const selectedType = typeSelect ? typeSelect.value : 'all';
+  const fromDate = fromInput ? String(fromInput.value || '').trim() : '';
+  const toDate = toInput ? String(toInput.value || '').trim() : '';
+  const searchText = searchInput ? String(searchInput.value || '').trim().toLowerCase() : '';
+
+  const selectedEmpObj = selectedEmpVal !== 'all'
+    ? currentEmployeesList.find(e => String(e.id) === String(selectedEmpVal))
+    : null;
+
+  const hasDateFilter = Boolean(fromDate || toDate);
+
+  // 1. Filter all employee transactions (sales + advances)
+  const filteredTx = (currentEmployeeAllTransactions || []).filter(tx => {
+    if (selectedEmpObj) {
+      const matchById = tx.employee_db_id !== null && Number(tx.employee_db_id) === Number(selectedEmpObj.id);
+      const matchByName = String(tx.employee_name || '').trim() === String(selectedEmpObj.name || '').trim();
+      if (!matchById && !matchByName) return false;
+    }
+    if (selectedType !== 'all' && tx.type !== selectedType) return false;
+    if (fromDate && String(tx.date || '') < fromDate) return false;
+    if (toDate && String(tx.date || '') > toDate) return false;
+    if (searchText) {
+      const hay = [
+        tx.employee_name,
+        tx.employee_code,
+        tx.notes,
+        tx.date,
+        tx.type_label
+      ].map(v => String(v || '').toLowerCase()).join(' ');
+      if (!hay.includes(searchText)) return false;
+    }
+    return true;
+  });
+
+  // Compute per-employee filtered sales/advances from transactions matching the date/search filter
+  const empSalesMap = new Map<number, number>();
+  const empAdvMap = new Map<number, number>();
+  const matchedEmpIdsFromTx = new Set<number>();
+  filteredTx.forEach(tx => {
+    let empId: number | null = tx.employee_db_id !== null ? Number(tx.employee_db_id) : null;
+    if (empId === null) {
+      const found = currentEmployeesList.find(e => String(e.name || '').trim() === String(tx.employee_name || '').trim());
+      if (found) empId = Number(found.id);
+    }
+    if (empId !== null) {
+      matchedEmpIdsFromTx.add(empId);
+      if (tx.type === 'sale') {
+        empSalesMap.set(empId, (empSalesMap.get(empId) || 0) + Number(tx.amount || 0));
+      } else if (tx.type === 'advance') {
+        empAdvMap.set(empId, (empAdvMap.get(empId) || 0) + Number(tx.amount || 0));
+      }
+    }
+  });
+
+  // 2. Filter summary employee rows
+  const filteredEmps = (currentEmployeesList || []).filter(e => {
+    if (selectedEmpObj && Number(e.id) !== Number(selectedEmpObj.id)) return false;
+    if (searchText) {
+      const empHay = [e.employee_id, e.name, e.phone, e.job_title].map(v => String(v || '').toLowerCase()).join(' ');
+      if (!empHay.includes(searchText) && !matchedEmpIdsFromTx.has(Number(e.id))) return false;
+    }
+    return true;
+  });
+
+  // Period pill label
+  const periodPill = document.getElementById('empOverviewPeriodPill');
+  if (periodPill) {
+    const parts: string[] = [];
+    if (fromDate && toDate) parts.push(`من ${fromDate} إلى ${toDate}`);
+    else if (fromDate) parts.push(`من ${fromDate}`);
+    else if (toDate) parts.push(`حتى ${toDate}`);
+    else parts.push('كامل الفترة');
+    if (selectedType === 'sale') parts.push('المبيعات فقط');
+    else if (selectedType === 'advance') parts.push('السلف فقط');
+    periodPill.textContent = parts.join(' • ');
+  }
+
+  // Compute totals for KPI cards
+  let totalFilteredSales = 0;
+  let totalFilteredAdvances = 0;
+  if (hasDateFilter || selectedType !== 'all' || searchText || selectedEmpObj) {
+    filteredTx.forEach(tx => {
+      if (tx.type === 'sale') totalFilteredSales += Number(tx.amount || 0);
+      else if (tx.type === 'advance') totalFilteredAdvances += Number(tx.amount || 0);
+    });
+  } else {
+    filteredEmps.forEach(e => {
+      totalFilteredSales += Number(e.total_sales || 0);
+      totalFilteredAdvances += Number(e.total_advances || 0);
+    });
+  }
+
+  const totalEl = document.getElementById('empKpiTotal');
+  const totalSalesEl = document.getElementById('empKpiTotalSales');
+  const totalAdvEl = document.getElementById('empKpiTotalAdvances');
+  const txCountEl = document.getElementById('empKpiFilteredTxCount');
+  if (totalEl) totalEl.textContent = String(filteredEmps.length);
+  if (totalSalesEl) totalSalesEl.textContent = formatCurrency(totalFilteredSales);
+  if (totalAdvEl) totalAdvEl.textContent = formatCurrency(totalFilteredAdvances);
+  if (txCountEl) txCountEl.textContent = String(filteredTx.length);
+
+  // Render summary table
+  const tbody = document.getElementById('employeesTableBody');
+  const tfoot = document.getElementById('employeesTableFoot');
+  const useTxTotals = hasDateFilter || selectedType !== 'all' || Boolean(searchText);
+  if (tbody) {
+    if (filteredEmps.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; padding:1.5rem; color:#64748b;">لا توجد نتائج مطابقة للفلاتر المحددة.</td></tr>';
+      if (tfoot) tfoot.innerHTML = '';
+    } else {
+      tbody.innerHTML = '';
+      let footSalary = 0;
+      let footSales = 0;
+      let footAdv = 0;
+      let footFiles = 0;
+
+      filteredEmps.forEach(e => {
+        const dispSales = useTxTotals ? (empSalesMap.get(Number(e.id)) || 0) : Number(e.total_sales || 0);
+        const dispAdv = useTxTotals ? (empAdvMap.get(Number(e.id)) || 0) : Number(e.total_advances || 0);
+        const filesCount = Number(e.files_count || 0);
+        footSalary += Number(e.salary || 0);
+        footSales += dispSales;
+        footAdv += dispAdv;
+        footFiles += filesCount;
+
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td style="text-align:center; font-weight:700; color:#0f766e;">${escapeHtml(e.employee_id || '-')}</td>
+          <td style="text-align:center; font-weight:700;">
+            <a href="javascript:void(0)" onclick="openEmployeeDetailPage(${e.id})" style="color:#0f766e; text-decoration:underline; cursor:pointer;" title="عرض صفحة الموظف">
+              ${escapeHtml(e.name)}
+            </a>
+          </td>
+          <td style="text-align:center;">${escapeHtml(e.phone || '-')}</td>
+          <td style="text-align:center; font-weight:600;">${formatCurrency(e.salary)}</td>
+          <td style="text-align:center; font-weight:700; color:#059669;">${formatCurrency(dispSales)}</td>
+          <td style="text-align:center; font-weight:700; color:#dc2626;">${formatCurrency(dispAdv)}</td>
+          <td style="text-align:center;">
+            <a href="javascript:void(0)" onclick="openEmployeeDetailPage(${e.id})" style="display:inline-flex; align-items:center; gap:3px; font-weight:700; color:#1e3a5f; text-decoration:none; background:#eef2f7; padding:2px 8px; border-radius:999px;" title="عرض ملفات الموظف">
+              📎 ${filesCount}
+            </a>
+          </td>
+          <td style="text-align:center; white-space:nowrap;">
+            <div style="display:inline-flex; align-items:center; justify-content:center; gap:6px;">
+              <button type="button" class="btn-del-row" style="color:#0f766e;" title="الصفحة الخاصة بالموظف" onclick="openEmployeeDetailPage(${e.id})">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
+              </button>
+              <button type="button" class="btn-del-row" style="color:#0284c7;" title="تعديل بيانات الموظف" onclick="openEditEmployeeModal(${e.id})">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+              </button>
+              <button type="button" class="btn-del-row" title="حذف الموظف" onclick="deleteModuleItem('/api/modules/employees/${e.id}', loadEmployeesTab)">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18m-2 0v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6m3 0V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+              </button>
+            </div>
+          </td>
+        `;
+        tbody.appendChild(tr);
+      });
+
+      if (tfoot) {
+        tfoot.innerHTML = `
+          <tr style="background:#f1f5f9; font-weight:800;">
+            <td colspan="3" style="text-align:center;">الإجمالي (${filteredEmps.length} موظف)</td>
+            <td style="text-align:center;">${formatCurrency(footSalary)}</td>
+            <td style="text-align:center; color:#059669;">${formatCurrency(footSales)}</td>
+            <td style="text-align:center; color:#dc2626;">${formatCurrency(footAdv)}</td>
+            <td style="text-align:center;">📎 ${footFiles}</td>
+            <td></td>
+          </tr>
+        `;
+      }
+    }
+  }
+
+  // 3. Render detailed filtered transactions table (sales + advances)
+  const txBody = document.getElementById('employeesAllTransactionsBody');
+  const txFoot = document.getElementById('employeesAllTransactionsFoot');
+  const txPill = document.getElementById('empAllTxCountPill');
+  if (txPill) txPill.textContent = filteredTx.length + ' حركة';
+
+  if (txBody) {
+    if (filteredTx.length === 0) {
+      txBody.innerHTML = '<tr><td colspan="6" style="text-align:center; padding:1.25rem; color:#94a3b8;">لا توجد حركات مبيعات أو سلف مطابقة للفلاتر المحددة.</td></tr>';
+      if (txFoot) txFoot.innerHTML = '';
+    } else {
+      txBody.innerHTML = '';
+      let sumSalesTx = 0;
+      let sumAdvTx = 0;
+      filteredTx.forEach(tx => {
+        const isAdvance = tx.type === 'advance';
+        if (isAdvance) sumAdvTx += Number(tx.amount || 0);
+        else sumSalesTx += Number(tx.amount || 0);
+        const badgeClass = isAdvance ? 'badge-bounced' : 'badge-completed';
+        const badgeText = isAdvance ? 'سلفة / مسحوبات' : 'مبيعات يومية';
+        const amtColor = isAdvance ? '#dc2626' : '#059669';
+        const nameCell = tx.employee_db_id
+          ? `<a href="javascript:void(0)" onclick="openEmployeeDetailPage(${tx.employee_db_id})" style="color:#0f766e; font-weight:700; text-decoration:underline;">${escapeHtml(tx.employee_name)}</a>`
+          : `<span style="font-weight:700; color:#334155;">${escapeHtml(tx.employee_name)}</span>`;
+
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td style="text-align:center; font-weight:600; white-space:nowrap;">${escapeHtml(tx.date || '-')}</td>
+          <td style="text-align:center; font-weight:700; color:#475569;">${escapeHtml(tx.employee_code || '-')}</td>
+          <td style="text-align:center;">${nameCell}</td>
+          <td style="text-align:center;"><span class="badge-status ${badgeClass}">${badgeText}</span></td>
+          <td style="text-align:center; font-weight:800; color:${amtColor}; direction:ltr;">${formatCurrency(tx.amount)}</td>
+          <td style="text-align:right; color:#334155;">${escapeHtml(tx.notes || '-')}</td>
+        `;
+        txBody.appendChild(tr);
+      });
+
+      if (txFoot) {
+        txFoot.innerHTML = `
+          <tr style="background:#f1f5f9; font-weight:800;">
+            <td colspan="4" style="text-align:right; padding:8px 12px;">
+              إجمالي المبيعات المفلترة: <span style="color:#059669;">${formatCurrency(sumSalesTx)}</span>
+              &nbsp;|&nbsp;
+              إجمالي السلف المفلترة: <span style="color:#dc2626;">${formatCurrency(sumAdvTx)}</span>
+            </td>
+            <td style="text-align:center; direction:ltr;">${formatCurrency(selectedType === 'sale' ? sumSalesTx : selectedType === 'advance' ? sumAdvTx : (sumSalesTx + sumAdvTx))}</td>
+            <td style="text-align:right; color:#475569;">${filteredTx.length} حركة</td>
+          </tr>
+        `;
+      }
+    }
+  }
+}
+(window as any).applyEmployeesFilters = applyEmployeesFilters;
+
+function setEmployeesDateQuick(range: string) {
+  const fromInput = document.getElementById('empFilterFrom') as HTMLInputElement | null;
+  const toInput = document.getElementById('empFilterTo') as HTMLInputElement | null;
+  if (!fromInput || !toInput) return;
+  const now = new Date();
+  const fmt = (d: Date) => {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+  const todayStr = fmt(now);
+  if (range === 'today') {
+    fromInput.value = todayStr;
+    toInput.value = todayStr;
+  } else if (range === 'week') {
+    const start = new Date(now);
+    start.setDate(now.getDate() - 6);
+    fromInput.value = fmt(start);
+    toInput.value = todayStr;
+  } else if (range === 'month') {
+    const start = new Date(now.getFullYear(), now.getMonth(), 1);
+    fromInput.value = fmt(start);
+    toInput.value = todayStr;
+  }
+  applyEmployeesFilters();
+}
+(window as any).setEmployeesDateQuick = setEmployeesDateQuick;
+
+function clearEmployeesFilters() {
+  const empSelect = document.getElementById('empFilterEmployee') as HTMLSelectElement | null;
+  const typeSelect = document.getElementById('empFilterType') as HTMLSelectElement | null;
+  const fromInput = document.getElementById('empFilterFrom') as HTMLInputElement | null;
+  const toInput = document.getElementById('empFilterTo') as HTMLInputElement | null;
+  const searchInput = document.getElementById('empFilterSearch') as HTMLInputElement | null;
+  if (empSelect) empSelect.value = 'all';
+  if (typeSelect) typeSelect.value = 'all';
+  if (fromInput) fromInput.value = '';
+  if (toInput) toInput.value = '';
+  if (searchInput) searchInput.value = '';
+  applyEmployeesFilters();
+}
+(window as any).clearEmployeesFilters = clearEmployeesFilters;
+
+async function loadEmployeesTab(skipReopenDetail: boolean = false) {
   try {
-    const res = await fetch('/api/modules/employees');
-    const rawEmployees = await res.json();
+    const [resEmps, resTx] = await Promise.all([
+      fetch('/api/modules/employees'),
+      fetch('/api/modules/employees/transactions')
+    ]);
+    const rawEmployees = await resEmps.json();
+    const rawTx = resTx.ok ? await resTx.json() : [];
     const employees = (Array.isArray(rawEmployees) ? [...rawEmployees] : []).sort((a, b) => {
       const aId = String(a?.employee_id || '').trim();
       const bId = String(b?.employee_id || '').trim();
@@ -1639,62 +2162,13 @@ async function loadEmployeesTab() {
       return aId.localeCompare(bId, undefined, { numeric: true, sensitivity: 'base' });
     });
     currentEmployeesList = employees;
+    currentEmployeeAllTransactions = Array.isArray(rawTx) ? rawTx : [];
     syncEmployeesPageToDailyDropdown(employees);
-
-    const totalEl = document.getElementById('empKpiTotal');
-    if (totalEl) totalEl.textContent = String(employees.length);
-    let sumSales = 0;
-    let sumAdvances = 0;
-    employees.forEach(e => {
-      sumSales += (Number(e.total_sales) || 0);
-      sumAdvances += (Number(e.total_advances) || 0);
-    });
-    const totalSalesEl = document.getElementById('empKpiTotalSales');
-    const totalAdvEl = document.getElementById('empKpiTotalAdvances');
-    if (totalSalesEl) totalSalesEl.textContent = formatCurrency(sumSales);
-    if (totalAdvEl) totalAdvEl.textContent = formatCurrency(sumAdvances);
-
+    populateEmployeesFilterDropdown(employees);
     renderEmployeesNavTabs(employees);
+    applyEmployeesFilters();
 
-    const tbody = document.getElementById('employeesTableBody');
-    if (tbody) {
-      if (employees.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="7" style="text-align:center; padding:1.5rem;">لا يوجد موظفون مسجلون. انقر فوق (+ إضافة موظف جديد)</td></tr>';
-      } else {
-        tbody.innerHTML = '';
-        employees.forEach(e => {
-          const tr = document.createElement('tr');
-          tr.innerHTML = `
-            <td style="text-align:center; font-weight:700; color:#0f766e;">${escapeHtml(e.employee_id || '-')}</td>
-            <td style="text-align:center; font-weight:700;">
-              <a href="javascript:void(0)" onclick="openEmployeeDetailPage(${e.id})" style="color:#0f766e; text-decoration:underline; cursor:pointer;" title="عرض صفحة الموظف">
-                ${escapeHtml(e.name)}
-              </a>
-            </td>
-            <td style="text-align:center;">${escapeHtml(e.phone || '-')}</td>
-            <td style="text-align:center; font-weight:600;">${formatCurrency(e.salary)}</td>
-            <td style="text-align:center; font-weight:700; color:#059669;">${formatCurrency(e.total_sales)}</td>
-            <td style="text-align:center; font-weight:700; color:#dc2626;">${formatCurrency(e.total_advances)}</td>
-            <td style="text-align:center; white-space:nowrap;">
-              <div style="display:inline-flex; align-items:center; justify-content:center; gap:6px;">
-                <button type="button" class="btn-del-row" style="color:#0f766e;" title="الصفحة الخاصة بالموظف" onclick="openEmployeeDetailPage(${e.id})">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-                </button>
-                <button type="button" class="btn-del-row" style="color:#0284c7;" title="تعديل بيانات الموظف" onclick="openEditEmployeeModal(${e.id})">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
-                </button>
-                <button type="button" class="btn-del-row" title="حذف الموظف" onclick="deleteModuleItem('/api/modules/employees/${e.id}', loadEmployeesTab)">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18m-2 0v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6m3 0V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
-                </button>
-              </div>
-            </td>
-          `;
-          tbody.appendChild(tr);
-        });
-      }
-    }
-
-    if (activeEmployeeDetailId) {
+    if (activeEmployeeDetailId && !skipReopenDetail) {
       openEmployeeDetailPage(activeEmployeeDetailId);
     }
   } catch (err) {
@@ -1782,14 +2256,148 @@ async function openEmployeeDetailPage(empId: any) {
     }
   }
 
-  // Load Transactions Statement for this employee
-  await loadEmployeeTransactions(emp.id, emp.name);
+  // Reset detail filters when opening employee profile
+  const dType = document.getElementById('empDetFilterType') as HTMLSelectElement | null;
+  const dFrom = document.getElementById('empDetFilterFrom') as HTMLInputElement | null;
+  const dTo = document.getElementById('empDetFilterTo') as HTMLInputElement | null;
+  const dSearch = document.getElementById('empDetFilterSearch') as HTMLInputElement | null;
+  if (dType) dType.value = 'all';
+  if (dFrom) dFrom.value = '';
+  if (dTo) dTo.value = '';
+  if (dSearch) dSearch.value = '';
+
+  // Load Files & Transactions Statement for this employee in parallel
+  await Promise.all([
+    loadEmployeeDetailFiles(emp.id),
+    loadEmployeeTransactions(emp.id, emp.name)
+  ]);
 }
 (window as any).openEmployeeDetailPage = openEmployeeDetailPage;
 
+function applyEmployeeDetailFilters() {
+  const tbody = document.getElementById('empDetailTransactionsBody');
+  const tfoot = document.getElementById('empDetailTransactionsFoot');
+  const rowsCountEl = document.getElementById('empDetRowsCount');
+  if (!tbody) return;
+
+  const typeSelect = document.getElementById('empDetFilterType') as HTMLSelectElement | null;
+  const fromInput = document.getElementById('empDetFilterFrom') as HTMLInputElement | null;
+  const toInput = document.getElementById('empDetFilterTo') as HTMLInputElement | null;
+  const searchInput = document.getElementById('empDetFilterSearch') as HTMLInputElement | null;
+
+  const fType = typeSelect ? typeSelect.value : 'all';
+  const fFrom = fromInput ? String(fromInput.value || '').trim() : '';
+  const fTo = toInput ? String(toInput.value || '').trim() : '';
+  const fSearch = searchInput ? String(searchInput.value || '').trim().toLowerCase() : '';
+
+  const filtered = (currentEmployeeDetailTransactions || []).filter((tx: any) => {
+    if (fType !== 'all' && tx.type !== fType) return false;
+    if (fFrom && String(tx.date || '') < fFrom) return false;
+    if (fTo && String(tx.date || '') > fTo) return false;
+    if (fSearch) {
+      const hay = [tx.date, tx.notes, tx.type_label].map(v => String(v || '').toLowerCase()).join(' ');
+      if (!hay.includes(fSearch)) return false;
+    }
+    return true;
+  });
+
+  if (rowsCountEl) rowsCountEl.textContent = filtered.length + ' حركة مسجلة';
+
+  let sumSales = 0;
+  let sumAdv = 0;
+  filtered.forEach((tx: any) => {
+    if (tx.type === 'advance') sumAdv += Number(tx.amount || 0);
+    else sumSales += Number(tx.amount || 0);
+  });
+
+  // Update Employee Detail KPIs dynamically based on active filters
+  const activeEmp = currentEmployeesList.find(item => Number(item.id) === Number(activeEmployeeDetailId));
+  const basicSal = Number(activeEmp?.salary || 0);
+  const kpiSales = document.getElementById('empDetKpiSales');
+  const kpiAdvances = document.getElementById('empDetKpiAdvances');
+  const kpiNet = document.getElementById('empDetKpiNet');
+  if (kpiSales) kpiSales.textContent = formatCurrency(sumSales);
+  if (kpiAdvances) kpiAdvances.textContent = formatCurrency(sumAdv);
+  if (kpiNet) {
+    const netRem = basicSal - sumAdv;
+    kpiNet.textContent = formatCurrency(netRem);
+    kpiNet.style.color = netRem < 0 ? '#dc2626' : '#059669';
+  }
+
+  if (filtered.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; padding:1.25rem; color:#94a3b8;">لا توجد سلف أو مبيعات مطابقة للفلاتر المحددة.</td></tr>';
+    if (tfoot) tfoot.innerHTML = '';
+    return;
+  }
+
+  tbody.innerHTML = '';
+  filtered.forEach((tx: any) => {
+    const tr = document.createElement('tr');
+    const isAdvance = tx.type === 'advance';
+    const badgeClass = isAdvance ? 'badge-bounced' : 'badge-completed';
+    const badgeText = isAdvance ? 'سلفة / مسحوبات' : 'مبيعات يومية';
+    const amtColor = isAdvance ? '#dc2626' : '#059669';
+
+    tr.innerHTML = `
+      <td style="text-align:center; font-weight:600; white-space:nowrap;">${escapeHtml(tx.date)}</td>
+      <td style="text-align:center;"><span class="badge-status ${badgeClass}">${badgeText}</span></td>
+      <td style="text-align:center; font-weight:800; color:${amtColor}; direction:ltr;">${formatCurrency(tx.amount)}</td>
+      <td style="text-align:right; font-weight:600; color:#334155;">${escapeHtml(tx.notes || '-')}</td>
+    `;
+    tbody.appendChild(tr);
+  });
+
+  if (tfoot) {
+    tfoot.innerHTML = `
+      <tr style="background:#f1f5f9; font-weight:800;">
+        <td colspan="2" style="text-align:right; padding:8px 12px;">
+          مجموع المبيعات: <span style="color:#059669;">${formatCurrency(sumSales)}</span>
+        </td>
+        <td style="text-align:center; color:#dc2626;">
+          السلف: ${formatCurrency(sumAdv)}
+        </td>
+        <td style="text-align:right; color:#475569;">${filtered.length} حركة مطابقة</td>
+      </tr>
+    `;
+  }
+}
+(window as any).applyEmployeeDetailFilters = applyEmployeeDetailFilters;
+
+function setEmpDetailDateQuick(range: string) {
+  const fromInput = document.getElementById('empDetFilterFrom') as HTMLInputElement | null;
+  const toInput = document.getElementById('empDetFilterTo') as HTMLInputElement | null;
+  if (!fromInput || !toInput) return;
+  const now = new Date();
+  const fmt = (d: Date) => {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+  const todayStr = fmt(now);
+  if (range === 'month') {
+    fromInput.value = fmt(new Date(now.getFullYear(), now.getMonth(), 1));
+    toInput.value = todayStr;
+  }
+  applyEmployeeDetailFilters();
+}
+(window as any).setEmpDetailDateQuick = setEmpDetailDateQuick;
+
+function clearEmpDetailFilters() {
+  const dType = document.getElementById('empDetFilterType') as HTMLSelectElement | null;
+  const dFrom = document.getElementById('empDetFilterFrom') as HTMLInputElement | null;
+  const dTo = document.getElementById('empDetFilterTo') as HTMLInputElement | null;
+  const dSearch = document.getElementById('empDetFilterSearch') as HTMLInputElement | null;
+  if (dType) dType.value = 'all';
+  if (dFrom) dFrom.value = '';
+  if (dTo) dTo.value = '';
+  if (dSearch) dSearch.value = '';
+  applyEmployeeDetailFilters();
+}
+(window as any).clearEmpDetailFilters = clearEmpDetailFilters;
+
 async function loadEmployeeTransactions(empId: any, empName: string) {
   const tbody = document.getElementById('empDetailTransactionsBody');
-  const rowsCountEl = document.getElementById('empDetRowsCount');
   if (!tbody) return;
 
   tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; padding:1.25rem; color:#64748b;">جاري تحميل سجل حركات الموظف...</td></tr>';
@@ -1797,33 +2405,11 @@ async function loadEmployeeTransactions(empId: any, empName: string) {
   try {
     const res = await fetch('/api/modules/employees/' + empId + '/statement?name=' + encodeURIComponent(empName));
     const data = await res.json();
-    const transactions = data?.statement?.transactions || [];
-
-    if (rowsCountEl) rowsCountEl.textContent = transactions.length + ' حركة مسجلة';
-
-    if (transactions.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; padding:1.25rem; color:#94a3b8;">لا توجد سلف أو مبيعات مسجلة لهذا الموظف في دفاتر اليومية.</td></tr>';
-      return;
-    }
-
-    tbody.innerHTML = '';
-    transactions.forEach((tx: any) => {
-      const tr = document.createElement('tr');
-      const isAdvance = tx.type === 'advance';
-      const badgeClass = isAdvance ? 'badge-bounced' : 'badge-completed';
-      const badgeText = isAdvance ? 'سلفة / مسحوبات' : 'مبيعات يومية';
-      const amtColor = isAdvance ? '#dc2626' : '#059669';
-
-      tr.innerHTML = `
-        <td style="text-align:center; font-weight:600; white-space:nowrap;">${escapeHtml(tx.date)}</td>
-        <td style="text-align:center;"><span class="badge-status ${badgeClass}">${badgeText}</span></td>
-        <td style="text-align:center; font-weight:800; color:${amtColor}; direction:ltr;">${formatCurrency(tx.amount)}</td>
-        <td style="text-align:right; font-weight:600; color:#334155;">${escapeHtml(tx.notes || '-')}</td>
-      `;
-      tbody.appendChild(tr);
-    });
+    currentEmployeeDetailTransactions = data?.statement?.transactions || [];
+    applyEmployeeDetailFilters();
   } catch (err) {
     console.error('Error loading employee transactions:', err);
+    currentEmployeeDetailTransactions = [];
     tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; padding:1.25rem; color:#dc2626;">تعذر جلب سجل الحركات</td></tr>';
   }
 }
@@ -1899,6 +2485,19 @@ window.openEditEmployeeModal = function(empId: number) {
   if (overtimeInput && emp.overtime_purpose_hours) {
     overtimeInput.value = emp.overtime_purpose_hours;
   }
+
+  pendingEmployeeFormFiles = [];
+  existingEmployeeFormFiles = [];
+  const filesInput = document.getElementById('empFormFilesInput') as HTMLInputElement | null;
+  if (filesInput) filesInput.value = '';
+  renderEmpFormFilesList();
+  fetch('/api/modules/employees/' + emp.id + '/files')
+    .then(r => r.ok ? r.json() : [])
+    .then(files => {
+      existingEmployeeFormFiles = Array.isArray(files) ? files : [];
+      renderEmpFormFilesList();
+    })
+    .catch(() => {});
 
   modal.classList.add('open');
   setTimeout(() => {
@@ -3068,8 +3667,13 @@ window.deleteModuleItem = async function(url, reloadFn) {
 window.openModal = function(modalId) {
   if (modalId === 'modalAddEmployee') {
     editingEmployeeId = null;
+    pendingEmployeeFormFiles = [];
+    existingEmployeeFormFiles = [];
     const form = document.getElementById('formAddEmployee') as HTMLFormElement;
     if (form) form.reset();
+    const filesInput = document.getElementById('empFormFilesInput') as HTMLInputElement | null;
+    if (filesInput) filesInput.value = '';
+    renderEmpFormFilesList();
     const modal = document.getElementById('modalAddEmployee');
     const titleEl = modal?.querySelector('.modal-header h3');
     if (titleEl) titleEl.textContent = '+ إضافة موظف جديد';
@@ -3086,6 +3690,8 @@ window.openModal = function(modalId) {
 window.closeModal = function(modalId) {
   if (modalId === 'modalAddEmployee') {
     editingEmployeeId = null;
+    pendingEmployeeFormFiles = [];
+    existingEmployeeFormFiles = [];
   }
   const m = document.getElementById(modalId);
   if (m) m.classList.remove('open');
@@ -3145,6 +3751,17 @@ window.submitAddEmployee = async function(e) {
         body: JSON.stringify(data)
       });
       if (res.ok) {
+        if (pendingEmployeeFormFiles.length > 0) {
+          try {
+            await fetch('/api/modules/employees/' + updatedId + '/files', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ files: pendingEmployeeFormFiles })
+            });
+          } catch (uploadErr) {
+            console.error('Error uploading employee files:', uploadErr);
+          }
+        }
         if (oldEmp && Array.isArray(expenseSettingsState.employees)) {
           expenseSettingsState.employees.forEach(row => {
             if (String(row.name || '').trim() === String(oldEmp.name || '').trim()) {
@@ -3157,6 +3774,8 @@ window.submitAddEmployee = async function(e) {
           if (typeof window.renderExpenseSettingsTables === 'function') window.renderExpenseSettingsTables();
         }
         editingEmployeeId = null;
+        pendingEmployeeFormFiles = [];
+        existingEmployeeFormFiles = [];
         form.reset();
         closeModal('modalAddEmployee');
         showToast('تم تعديل بيانات الموظف بنجاح!');
@@ -3183,6 +3802,19 @@ window.submitAddEmployee = async function(e) {
     });
     if (res.ok) {
       const newEmp = await res.json();
+      if (newEmp && newEmp.id && pendingEmployeeFormFiles.length > 0) {
+        try {
+          await fetch('/api/modules/employees/' + newEmp.id + '/files', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ files: pendingEmployeeFormFiles })
+          });
+        } catch (uploadErr) {
+          console.error('Error uploading employee files:', uploadErr);
+        }
+      }
+      pendingEmployeeFormFiles = [];
+      existingEmployeeFormFiles = [];
       form.reset();
       closeModal('modalAddEmployee');
       showToast('تمت إضافة الموظف بنجاح!');
