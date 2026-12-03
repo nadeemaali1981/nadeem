@@ -3426,7 +3426,7 @@ function renderEmployeeAttendanceTable() {
             <option value="إجازة سنوية" ${lvStat === 'إجازة سنوية' ? 'selected' : ''}>إجازة سنوية</option>
             <option value="إجازة مرضية" ${lvStat === 'إجازة مرضية' ? 'selected' : ''}>إجازة مرضية</option>
             <option value="إجازة بدون راتب" ${lvStat === 'إجازة بدون راتب' ? 'selected' : ''}>بدون راتب</option>
-            <option value="غياب" ${lvStat === 'غياب' ? 'selected' : ''}>غياب</option>
+            <option value="إجازة أسبوعية مدفوعة" ${lvStat === 'إجازة أسبوعية مدفوعة' ? 'selected' : ''}>إجازة أسبوعية مدفوعة</option>
           </select>
         </td>
         <td>
