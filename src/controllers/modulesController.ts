@@ -3047,54 +3047,53 @@ async function deleteEmployeeLeaveRow(leaveId: number) {
 // ============================================================================
 const JORDAN_OFFICIAL_HOLIDAY_OPTIONS: string[] = [
   'رأس السنة الميلادية',
-  'عيد الفطر السعيد',
+  'أول أيام عيد الفطر',
+  'ثاني أيام عيد الفطر',
+  'ثالث أيام عيد الفطر',
   'عيد العمال العالمي',
   'عيد الاستقلال',
-  'وقفة عرفة',
-  'عيد الأضحى المبارك',
+  'أول أيام عيد الأضحى',
+  'ثاني أيام عيد الأضحى',
+  'ثالث أيام عيد الأضحى',
+  'رابع أيام عيد الأضحى',
   'رأس السنة الهجرية',
   'المولد النبوي الشريف',
   'عيد الميلاد المجيد',
   'عطلة رسمية أخرى'
 ];
 
-// تواريخ العطل الرسمية الهجرية المعلنة من رئاسة الوزراء الأردنية (2025 - 2027)
+// تواريخ العطل الرسمية الهجرية المعلنة في المملكة الأردنية الهاشمية (2025 - 2027)
+// عيد الفطر: أول وثاني وثالث أيام العيد (3 أيام) | عيد الأضحى: أول وثاني وثالث ورابع أيام العيد (4 أيام) | بدون وقفة عرفة
 // ولأي أعوام أخرى يتم الاحتساب تلقائياً عبر تقويم أم القرى الهجري
 const JORDAN_DECLARED_HIJRI_HOLIDAYS: Record<string, string> = {
   // 2025
-  '2025-03-30': 'عيد الفطر السعيد',
-  '2025-03-31': 'عيد الفطر السعيد',
-  '2025-04-01': 'عيد الفطر السعيد',
-  '2025-04-02': 'عيد الفطر السعيد',
-  '2025-06-05': 'وقفة عرفة',
-  '2025-06-06': 'عيد الأضحى المبارك',
-  '2025-06-07': 'عيد الأضحى المبارك',
-  '2025-06-08': 'عيد الأضحى المبارك',
-  '2025-06-09': 'عيد الأضحى المبارك',
+  '2025-03-31': 'أول أيام عيد الفطر',
+  '2025-04-01': 'ثاني أيام عيد الفطر',
+  '2025-04-02': 'ثالث أيام عيد الفطر',
+  '2025-06-06': 'أول أيام عيد الأضحى',
+  '2025-06-07': 'ثاني أيام عيد الأضحى',
+  '2025-06-08': 'ثالث أيام عيد الأضحى',
+  '2025-06-09': 'رابع أيام عيد الأضحى',
   '2025-06-26': 'رأس السنة الهجرية',
   '2025-09-04': 'المولد النبوي الشريف',
   // 2026
-  '2026-03-20': 'عيد الفطر السعيد',
-  '2026-03-21': 'عيد الفطر السعيد',
-  '2026-03-22': 'عيد الفطر السعيد',
-  '2026-03-23': 'عيد الفطر السعيد',
-  '2026-05-26': 'وقفة عرفة',
-  '2026-05-27': 'عيد الأضحى المبارك',
-  '2026-05-28': 'عيد الأضحى المبارك',
-  '2026-05-29': 'عيد الأضحى المبارك',
-  '2026-05-30': 'عيد الأضحى المبارك',
+  '2026-03-20': 'أول أيام عيد الفطر',
+  '2026-03-21': 'ثاني أيام عيد الفطر',
+  '2026-03-22': 'ثالث أيام عيد الفطر',
+  '2026-05-27': 'أول أيام عيد الأضحى',
+  '2026-05-28': 'ثاني أيام عيد الأضحى',
+  '2026-05-29': 'ثالث أيام عيد الأضحى',
+  '2026-05-30': 'رابع أيام عيد الأضحى',
   '2026-06-16': 'رأس السنة الهجرية',
   '2026-08-25': 'المولد النبوي الشريف',
   // 2027
-  '2027-03-09': 'عيد الفطر السعيد',
-  '2027-03-10': 'عيد الفطر السعيد',
-  '2027-03-11': 'عيد الفطر السعيد',
-  '2027-03-12': 'عيد الفطر السعيد',
-  '2027-05-15': 'وقفة عرفة',
-  '2027-05-16': 'عيد الأضحى المبارك',
-  '2027-05-17': 'عيد الأضحى المبارك',
-  '2027-05-18': 'عيد الأضحى المبارك',
-  '2027-05-19': 'عيد الأضحى المبارك',
+  '2027-03-09': 'أول أيام عيد الفطر',
+  '2027-03-10': 'ثاني أيام عيد الفطر',
+  '2027-03-11': 'ثالث أيام عيد الفطر',
+  '2027-05-16': 'أول أيام عيد الأضحى',
+  '2027-05-17': 'ثاني أيام عيد الأضحى',
+  '2027-05-18': 'ثالث أيام عيد الأضحى',
+  '2027-05-19': 'رابع أيام عيد الأضحى',
   '2027-06-06': 'رأس السنة الهجرية',
   '2027-08-14': 'المولد النبوي الشريف'
 };
@@ -3134,9 +3133,13 @@ function getJordanOfficialHolidayName(isoDate: string): string {
 
     if (hMonth === 1 && hDay === 1) return 'رأس السنة الهجرية';
     if (hMonth === 3 && hDay === 12) return 'المولد النبوي الشريف';
-    if (hMonth === 10 && hDay >= 1 && hDay <= 4) return 'عيد الفطر السعيد';
-    if (hMonth === 12 && hDay === 9) return 'وقفة عرفة';
-    if (hMonth === 12 && hDay >= 10 && hDay <= 13) return 'عيد الأضحى المبارك';
+    if (hMonth === 10 && hDay === 1) return 'أول أيام عيد الفطر';
+    if (hMonth === 10 && hDay === 2) return 'ثاني أيام عيد الفطر';
+    if (hMonth === 10 && hDay === 3) return 'ثالث أيام عيد الفطر';
+    if (hMonth === 12 && hDay === 10) return 'أول أيام عيد الأضحى';
+    if (hMonth === 12 && hDay === 11) return 'ثاني أيام عيد الأضحى';
+    if (hMonth === 12 && hDay === 12) return 'ثالث أيام عيد الأضحى';
+    if (hMonth === 12 && hDay === 13) return 'رابع أيام عيد الأضحى';
   } catch (e) {
     // fallback silently
   }
@@ -3472,17 +3475,31 @@ async function loadEmployeeAttendance(empId: any) {
     const rows = await res.json();
     currentEmployeeAttendanceList = Array.isArray(rows) ? rows : [];
 
-    // فحص وتعبئة العطل الرسمية الأردنية تلقائياً لأي يوم فيه تسجيل دخول ولم تُسجّل عطلته بعد
+    // فحص وتحديث العطل الرسمية الأردنية تلقائياً لأي يوم فيه تسجيل دخول (مع إلغاء وقفة عرفة وتحديث مسميات أيام العيد)
     const autoUpdates: Array<Promise<any>> = [];
     currentEmployeeAttendanceList.forEach((row: any) => {
       const hasCheckIn = Boolean(String(row.check_in || '').trim());
-      if (hasCheckIn && row.work_date && !String(row.official_holiday || '').trim()) {
-        const joHoliday = getJordanOfficialHolidayName(row.work_date);
-        if (joHoliday) {
-          row.official_holiday = joHoliday;
-          if (Number(row.holiday_hours || 0) === 0 && Number(row.final_work_hours || 0) > 0) {
-            row.holiday_hours = Number(row.final_work_hours || 0);
-          }
+      const curHol = String(row.official_holiday || '').trim();
+      const joHoliday = row.work_date ? getJordanOfficialHolidayName(row.work_date) : '';
+
+      if (curHol === 'وقفة عرفة') {
+        row.official_holiday = '';
+        row.holiday_hours = 0;
+        if (row.id) {
+          autoUpdates.push(
+            fetch('/api/modules/employee-attendance/' + row.id, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ official_holiday: '', holiday_hours: 0 })
+            }).catch(() => {})
+          );
+        }
+      } else if (hasCheckIn && joHoliday && (!curHol || curHol === 'عيد الفطر السعيد' || curHol === 'عيد الأضحى المبارك')) {
+        row.official_holiday = joHoliday;
+        if (Number(row.holiday_hours || 0) === 0 && Number(row.final_work_hours || 0) > 0) {
+          row.holiday_hours = Number(row.final_work_hours || 0);
+        }
+        if (row.id) {
           autoUpdates.push(
             fetch('/api/modules/employee-attendance/' + row.id, {
               method: 'PUT',
@@ -3491,6 +3508,18 @@ async function loadEmployeeAttendance(empId: any) {
                 official_holiday: row.official_holiday,
                 holiday_hours: row.holiday_hours || 0
               })
+            }).catch(() => {})
+          );
+        }
+      } else if ((curHol === 'عيد الفطر السعيد' || curHol === 'عيد الأضحى المبارك') && !joHoliday) {
+        row.official_holiday = '';
+        row.holiday_hours = 0;
+        if (row.id) {
+          autoUpdates.push(
+            fetch('/api/modules/employee-attendance/' + row.id, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ official_holiday: '', holiday_hours: 0 })
             }).catch(() => {})
           );
         }
