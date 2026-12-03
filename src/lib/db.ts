@@ -1915,6 +1915,16 @@ async function getSalesSummary() {
         WHERE sheet_id = s.id AND category = 'daily_note'
       ), '') as notes
     FROM daily_sheets s
+    WHERE (
+      COALESCE(s.sales_cash, 0) > 0
+      OR COALESCE(s.sales_delivery, 0) > 0
+      OR COALESCE(s.sales_visa, 0) > 0
+      OR COALESCE(s.sales_ittihad, 0) > 0
+      OR COALESCE(s.sales_ittihad_qr, 0) > 0
+      OR COALESCE(s.sales_cliq, 0) > 0
+      OR COALESCE(s.sales_other, 0) > 0
+      OR COALESCE(s.sales_items_count, 0) > 0
+    )
     ORDER BY s.sheet_date ASC
   `);
 

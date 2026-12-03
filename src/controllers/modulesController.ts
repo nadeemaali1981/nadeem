@@ -50,6 +50,19 @@ window.applySalesFilters = function() {
   const notesQuery = (document.getElementById('salesFilterNotes')?.value || '').trim().toLowerCase();
 
   const filtered = salesDataCache.filter(r => {
+    // إظهار الأيام التي حدثت عليها عمليات بيع فقط
+    const hasSalesOps =
+      (parseFloat(r.sales_cash) || 0) > 0 ||
+      (parseFloat(r.sales_delivery) || 0) > 0 ||
+      (parseFloat(r.sales_visa) || 0) > 0 ||
+      (parseFloat(r.sales_ittihad) || 0) > 0 ||
+      (parseFloat(r.sales_ittihad_qr) || 0) > 0 ||
+      (parseFloat(r.sales_cliq) || 0) > 0 ||
+      (parseFloat(r.sales_other) || 0) > 0 ||
+      (parseFloat(r.day_total) || 0) > 0 ||
+      (parseInt(r.sales_items_count, 10) || 0) > 0;
+    if (!hasSalesOps) return false;
+
     const rDate = r.sheet_date || '';
     if (fromDate && rDate < fromDate) return false;
     if (toDate && rDate > toDate) return false;
@@ -212,28 +225,6 @@ window.applySalesFilters = function() {
       </tr>
     `;
   });
-
-  // إضافة سطور فارغة بتصميم جدول الإكسل إذا كان عدد السجلات قليلاً لمطابقة شكل الصورة المرفقة
-  const minRows = 10;
-  if (filtered.length < minRows) {
-    for (let i = filtered.length; i < minRows; i++) {
-      rowsHtml += `
-        <tr class="empty-sheet-row">
-          <td>&nbsp;</td>
-          <td>&nbsp;</td>
-          <td>&nbsp;</td>
-          <td>&nbsp;</td>
-          <td>&nbsp;</td>
-          <td>&nbsp;</td>
-          <td>&nbsp;</td>
-          <td>&nbsp;</td>
-          <td>&nbsp;</td>
-          <td>&nbsp;</td>
-          <td>&nbsp;</td>
-        </tr>
-      `;
-    }
-  }
 
   tbody.innerHTML = rowsHtml;
 
@@ -3525,7 +3516,7 @@ window.applyCustomFieldNames = function() {
   const kpiIttQr = document.getElementById('kpiTitleIttihadQr');
   if (kpiIttQr) kpiIttQr.textContent = ittihadQrName;
   const kpiCliq = document.getElementById('kpiTitleCliq');
-  if (kpiCliq) kpiCliq.textContent = cliqName;
+  if (kpiCliq) kpiCliq.textContent = cliqName === 'كليك' ? 'كليك / QLIC' : cliqName;
   const kpiOther = document.getElementById('kpiTitleOther');
   if (kpiOther) kpiOther.textContent = otherName;
 };
