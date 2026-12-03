@@ -1823,6 +1823,47 @@ input, select, textarea, button {
   }
 }
 
+/* Compact layout for Employee Attendance & Leaves table */
+#employeeDetailView .emp-attendance-wrap {
+  overflow-x: auto;
+}
+#employeeDetailView .emp-attendance-table {
+  width: 100% !important;
+  table-layout: fixed !important;
+}
+#employeeDetailView .emp-attendance-table thead th {
+  font-size: 8.4pt !important;
+  padding: 0.32rem 0.18rem !important;
+  line-height: 1.25 !important;
+  white-space: normal !important;
+  word-break: break-word !important;
+  vertical-align: middle !important;
+  text-align: center !important;
+}
+#employeeDetailView .emp-attendance-table tbody td,
+#employeeDetailView .emp-attendance-table tfoot td {
+  font-size: 8.8pt !important;
+  padding: 0.28rem 0.16rem !important;
+  text-align: center !important;
+  vertical-align: middle !important;
+}
+#employeeDetailView .emp-attendance-table tbody td input.form-input,
+#employeeDetailView .emp-attendance-table tbody td select.form-input {
+  width: 100% !important;
+  min-width: 0 !important;
+  max-width: 100% !important;
+  height: 29px !important;
+  padding: 0.12rem 0.16rem !important;
+  font-size: 8.5pt !important;
+  box-sizing: border-box !important;
+}
+@media (max-width: 1180px) {
+  #employeeDetailView .emp-attendance-table {
+    table-layout: auto !important;
+    min-width: 1100px;
+  }
+}
+
 .module-view .card-header.mod-header-slate {
   background: #334155 !important;
   border-bottom: 2px solid #1e293b !important;

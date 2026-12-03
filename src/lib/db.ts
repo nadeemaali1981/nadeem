@@ -398,6 +398,26 @@ async function initSchema() {
       );
       CREATE INDEX IF NOT EXISTS idx_employee_leaves_emp ON employee_leaves(employee_id);
 
+      CREATE TABLE IF NOT EXISTS employee_attendance (
+        id SERIAL PRIMARY KEY,
+        employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+        work_date TEXT DEFAULT '',
+        check_in TEXT DEFAULT '',
+        break_out TEXT DEFAULT '',
+        break_in TEXT DEFAULT '',
+        check_out TEXT DEFAULT '',
+        official_holiday TEXT DEFAULT '',
+        leave_status TEXT DEFAULT '',
+        holiday_hours NUMERIC DEFAULT 0,
+        work_hours NUMERIC DEFAULT 0,
+        first_leave_hours NUMERIC DEFAULT 0,
+        second_leave_hours NUMERIC DEFAULT 0,
+        final_work_hours NUMERIC DEFAULT 0,
+        notes TEXT DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_employee_attendance_emp_date ON employee_attendance(employee_id, work_date);
+
       
       
       CREATE TABLE IF NOT EXISTS perfume_opening_movements (
@@ -3157,6 +3177,161 @@ async function deleteEmployeeLeave(leaveId) {
   return { success: true };
 }
 
+async function getEmployeeAttendance(empId) {
+  await initSchema();
+  const idNum = Number(empId);
+  const rows = await all(
+    `SELECT id, employee_id, work_date, check_in, break_out, break_in, check_out,
+            official_holiday, leave_status, holiday_hours, work_hours,
+            first_leave_hours, second_leave_hours, final_work_hours, notes, created_at
+     FROM employee_attendance
+     WHERE employee_id = ?
+     ORDER BY COALESCE(NULLIF(work_date, ''), '9999-99-99') ASC, id ASC`,
+    [idNum]
+  );
+  return rows || [];
+}
+
+async function createEmployeeAttendance(empId, data = {}) {
+  await initSchema();
+  const idNum = Number(empId);
+  const emp = await get('SELECT id FROM employees WHERE id = ?', [idNum]);
+  if (!emp) throw new Error('الموظف غير موجود');
+
+  const workDate = String(data.work_date || '').trim();
+  const checkIn = String(data.check_in || '').trim();
+  const breakOut = String(data.break_out || '').trim();
+  const breakIn = String(data.break_in || '').trim();
+  const checkOut = String(data.check_out || '').trim();
+  const officialHoliday = String(data.official_holiday || '').trim();
+  const leaveStatus = String(data.leave_status || '').trim();
+  const holidayHours = Math.max(0, Math.round((Number(data.holiday_hours) || 0) * 100) / 100);
+  const workHours = Math.max(0, Math.round((Number(data.work_hours) || 0) * 100) / 100);
+  const firstLeaveHours = Math.max(0, Math.round((Number(data.first_leave_hours) || 0) * 100) / 100);
+  const secondLeaveHours = Math.max(0, Math.round((Number(data.second_leave_hours) || 0) * 100) / 100);
+  const finalWorkHours = Math.max(0, Math.round((Number(data.final_work_hours) || 0) * 100) / 100);
+  const notes = String(data.notes || '').trim();
+
+  const res = await run(
+    `INSERT INTO employee_attendance (
+      employee_id, work_date, check_in, break_out, break_in, check_out,
+      official_holiday, leave_status, holiday_hours, work_hours,
+      first_leave_hours, second_leave_hours, final_work_hours, notes
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      idNum, workDate, checkIn, breakOut, breakIn, checkOut,
+      officialHoliday, leaveStatus, holidayHours, workHours,
+      firstLeaveHours, secondLeaveHours, finalWorkHours, notes
+    ]
+  );
+
+  return {
+    id: res.lastInsertRowid,
+    employee_id: idNum,
+    work_date: workDate,
+    check_in: checkIn,
+    break_out: breakOut,
+    break_in: breakIn,
+    check_out: checkOut,
+    official_holiday: officialHoliday,
+    leave_status: leaveStatus,
+    holiday_hours: holidayHours,
+    work_hours: workHours,
+    first_leave_hours: firstLeaveHours,
+    second_leave_hours: secondLeaveHours,
+    final_work_hours: finalWorkHours,
+    notes
+  };
+}
+
+async function createEmployeeAttendanceBulk(empId, rows = []) {
+  await initSchema();
+  const idNum = Number(empId);
+  const emp = await get('SELECT id FROM employees WHERE id = ?', [idNum]);
+  if (!emp) throw new Error('الموظف غير موجود');
+
+  const existing = await all('SELECT work_date FROM employee_attendance WHERE employee_id = ?', [idNum]);
+  const existingDates = new Set((existing || []).map(r => String(r.work_date || '').trim()).filter(Boolean));
+  const inserted = [];
+
+  for (const row of (Array.isArray(rows) ? rows : [])) {
+    const wd = String(row?.work_date || '').trim();
+    if (wd && existingDates.has(wd)) continue;
+    const created = await createEmployeeAttendance(idNum, row);
+    if (wd) existingDates.add(wd);
+    inserted.push(created);
+  }
+  return inserted;
+}
+
+async function updateEmployeeAttendance(attId, data = {}) {
+  await initSchema();
+  const idNum = Number(attId);
+  const existing = await get('SELECT * FROM employee_attendance WHERE id = ?', [idNum]);
+  if (!existing) throw new Error('سجل الدوام غير موجود');
+
+  const workDate = data.work_date !== undefined ? String(data.work_date).trim() : (existing.work_date || '');
+  const checkIn = data.check_in !== undefined ? String(data.check_in).trim() : (existing.check_in || '');
+  const breakOut = data.break_out !== undefined ? String(data.break_out).trim() : (existing.break_out || '');
+  const breakIn = data.break_in !== undefined ? String(data.break_in).trim() : (existing.break_in || '');
+  const checkOut = data.check_out !== undefined ? String(data.check_out).trim() : (existing.check_out || '');
+  const officialHoliday = data.official_holiday !== undefined ? String(data.official_holiday).trim() : (existing.official_holiday || '');
+  const leaveStatus = data.leave_status !== undefined ? String(data.leave_status).trim() : (existing.leave_status || '');
+  const holidayHours = data.holiday_hours !== undefined && data.holiday_hours !== '' ? Math.max(0, Math.round(Number(data.holiday_hours) * 100) / 100) : Number(existing.holiday_hours || 0);
+  const workHours = data.work_hours !== undefined && data.work_hours !== '' ? Math.max(0, Math.round(Number(data.work_hours) * 100) / 100) : Number(existing.work_hours || 0);
+  const firstLeaveHours = data.first_leave_hours !== undefined && data.first_leave_hours !== '' ? Math.max(0, Math.round(Number(data.first_leave_hours) * 100) / 100) : Number(existing.first_leave_hours || 0);
+  const secondLeaveHours = data.second_leave_hours !== undefined && data.second_leave_hours !== '' ? Math.max(0, Math.round(Number(data.second_leave_hours) * 100) / 100) : Number(existing.second_leave_hours || 0);
+  const finalWorkHours = data.final_work_hours !== undefined && data.final_work_hours !== '' ? Math.max(0, Math.round(Number(data.final_work_hours) * 100) / 100) : Number(existing.final_work_hours || 0);
+  const notes = data.notes !== undefined ? String(data.notes).trim() : (existing.notes || '');
+
+  await run(
+    `UPDATE employee_attendance SET
+      work_date = ?,
+      check_in = ?,
+      break_out = ?,
+      break_in = ?,
+      check_out = ?,
+      official_holiday = ?,
+      leave_status = ?,
+      holiday_hours = ?,
+      work_hours = ?,
+      first_leave_hours = ?,
+      second_leave_hours = ?,
+      final_work_hours = ?,
+      notes = ?
+     WHERE id = ?`,
+    [
+      workDate, checkIn, breakOut, breakIn, checkOut,
+      officialHoliday, leaveStatus, holidayHours, workHours,
+      firstLeaveHours, secondLeaveHours, finalWorkHours, notes, idNum
+    ]
+  );
+
+  return {
+    id: idNum,
+    employee_id: existing.employee_id,
+    work_date: workDate,
+    check_in: checkIn,
+    break_out: breakOut,
+    break_in: breakIn,
+    check_out: checkOut,
+    official_holiday: officialHoliday,
+    leave_status: leaveStatus,
+    holiday_hours: holidayHours,
+    work_hours: workHours,
+    first_leave_hours: firstLeaveHours,
+    second_leave_hours: secondLeaveHours,
+    final_work_hours: finalWorkHours,
+    notes
+  };
+}
+
+async function deleteEmployeeAttendance(attId) {
+  await initSchema();
+  await run('DELETE FROM employee_attendance WHERE id = ?', [Number(attId)]);
+  return { success: true };
+}
+
 async function deleteEmployeeFile(fileId) {
   await initSchema();
   await run('DELETE FROM employee_files WHERE id = ?', [Number(fileId)]);
@@ -3444,6 +3619,7 @@ async function getEmployeeStatement(empId, empName) {
 
 async function deleteEmployee(id) {
   await initSchema();
+  await run('DELETE FROM employee_attendance WHERE employee_id = ?', [Number(id)]);
   await run('DELETE FROM employee_leaves WHERE employee_id = ?', [Number(id)]);
   await run('DELETE FROM employee_files WHERE employee_id = ?', [Number(id)]);
   await run('DELETE FROM employees WHERE id = ?', [Number(id)]);
@@ -5089,6 +5265,11 @@ const db = {
   createEmployeeLeave,
   updateEmployeeLeave,
   deleteEmployeeLeave,
+  getEmployeeAttendance,
+  createEmployeeAttendance,
+  createEmployeeAttendanceBulk,
+  updateEmployeeAttendance,
+  deleteEmployeeAttendance,
   createEmployee,
   updateEmployee,
   deleteEmployee,

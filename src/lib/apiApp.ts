@@ -310,6 +310,38 @@ app.delete('/api/modules/employee-leaves/:leaveId', async (c) => {
   const leaveId = parseInt(c.req.param('leaveId'), 10);
   return c.json(await db.deleteEmployeeLeave(leaveId));
 });
+app.get('/api/modules/employees/:id/attendance', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    return c.json(await db.getEmployeeAttendance(id));
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر جلب سجل الدوام' }, 400);
+  }
+});
+app.post('/api/modules/employees/:id/attendance', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    const body = await c.req.json();
+    if (Array.isArray(body?.rows)) {
+      return c.json(await db.createEmployeeAttendanceBulk(id, body.rows), 201);
+    }
+    return c.json(await db.createEmployeeAttendance(id, body), 201);
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر إضافة سجل الدوام' }, 400);
+  }
+});
+app.put('/api/modules/employee-attendance/:attId', async (c) => {
+  try {
+    const attId = parseInt(c.req.param('attId'), 10);
+    return c.json(await db.updateEmployeeAttendance(attId, await c.req.json()));
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر تعديل سجل الدوام' }, 400);
+  }
+});
+app.delete('/api/modules/employee-attendance/:attId', async (c) => {
+  const attId = parseInt(c.req.param('attId'), 10);
+  return c.json(await db.deleteEmployeeAttendance(attId));
+});
 app.post('/api/modules/employees', async (c) => c.json(await db.createEmployee(await c.req.json()), 201));
 app.put('/api/modules/employees/:id', async (c) => c.json(await db.updateEmployee(parseInt(c.req.param('id'), 10), await c.req.json())));
 app.patch('/api/modules/employees/:id', async (c) => c.json(await db.updateEmployee(parseInt(c.req.param('id'), 10), await c.req.json())));
