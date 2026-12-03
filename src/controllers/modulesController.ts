@@ -2498,6 +2498,8 @@ async function updateActiveEmployeeStatus(newStatus: string) {
       target.employment_status = updated?.employment_status || normalized;
       target.termination_date = updated?.termination_date ?? currentTermDate;
     }
+    renderEmployeeAttendanceTable();
+    recalcEmployeeLeavesSummaryUI();
     notifyToastSafe(`تم تحديث حالة الموظف إلى: ${normalized}`);
     if (normalized === 'منقطع عن العمل' && !currentTermDate) {
       const termInput = document.getElementById('empDetValTerminationDate') as HTMLInputElement | null;
@@ -2531,6 +2533,8 @@ async function updateActiveEmployeeTerminationDate(dateVal: string) {
       target.employment_status = 'منقطع عن العمل';
       target.termination_date = updated?.termination_date ?? cleanDate;
     }
+    renderEmployeeAttendanceTable();
+    recalcEmployeeLeavesSummaryUI();
     notifyToastSafe(cleanDate ? `تم تثبيت تاريخ الانقطاع عن العمل: ${cleanDate}` : 'تم مسح تاريخ الانقطاع عن العمل');
   } catch (err) {
     console.error('Error saving termination date:', err);
@@ -3188,24 +3192,101 @@ function computeHoursDiffBetweenTimes(startTime: string, endTime: string): numbe
   return Math.round(((endMin - startMin) / 60) * 100) / 100;
 }
 
-function getFilteredEmployeeAttendanceRows(): any[] {
-  const monthInput = document.getElementById('empAttendanceMonthFilter') as HTMLInputElement | null;
-  const monthVal = String(monthInput?.value || '').trim();
-  const list = Array.isArray(currentEmployeeAttendanceList) ? [...currentEmployeeAttendanceList] : [];
-  const filtered = monthVal
-    ? list.filter((r: any) => String(r.work_date || '').startsWith(monthVal))
-    : list;
-  filtered.sort((a: any, b: any) => {
-    const da = String(a.work_date || '9999-99-99');
-    const db = String(b.work_date || '9999-99-99');
-    if (da !== db) return da.localeCompare(db);
-    return Number(a.id || 0) - Number(b.id || 0);
-  });
-  return filtered;
+const attendanceDateSaveQueue = new Map<string, Promise<any>>();
+
+function getSelectedAttendanceYear(): number {
+  const yearEl = document.getElementById('empAttendanceYearFilter') as HTMLSelectElement | null;
+  const parsed = parseInt(yearEl?.value || '', 10);
+  if (!isNaN(parsed) && parsed >= 2000 && parsed <= 2100) return parsed;
+  return new Date().getFullYear();
 }
 
-function updateEmployeeAttendanceSummaryUI() {
-  const rows = getFilteredEmployeeAttendanceRows();
+function getActiveEmployeeAttendanceCutoff(): { isTerminated: boolean; terminationDate: string } {
+  const emp = currentEmployeesList.find(item => Number(item.id) === Number(activeEmployeeDetailId));
+  const isTerminated = String(emp?.employment_status || '').trim() === 'منقطع عن العمل';
+  const rawDate = String(emp?.termination_date || '').trim();
+  const terminationDate = isTerminated && /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : '';
+  return { isTerminated, terminationDate };
+}
+
+function getAttendanceByDateMap(): Map<string, any> {
+  const map = new Map<string, any>();
+  const list = Array.isArray(currentEmployeeAttendanceList) ? currentEmployeeAttendanceList : [];
+  const scoreRow = (r: any) => {
+    let s = 0;
+    if (String(r?.check_in || '').trim()) s += 4;
+    if (String(r?.check_out || '').trim()) s += 4;
+    if (Number(r?.work_hours || 0) > 0) s += 2;
+    if (String(r?.official_holiday || '').trim()) s += 2;
+    if (String(r?.leave_status || '').trim()) s += 2;
+    if (String(r?.notes || '').trim()) s += 1;
+    return s;
+  };
+  list.forEach((r: any) => {
+    const wd = String(r?.work_date || '').trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(wd)) return;
+    const prev = map.get(wd);
+    if (!prev || scoreRow(r) > scoreRow(prev) || (scoreRow(r) === scoreRow(prev) && Number(r.id || 0) > Number(prev.id || 0))) {
+      map.set(wd, r);
+    }
+  });
+  return map;
+}
+
+function getFilteredEmployeeAttendanceRows(): any[] {
+  const year = getSelectedAttendanceYear();
+  const monthEl = document.getElementById('empAttendanceMonthFilter') as HTMLSelectElement | null;
+  const monthFilter = String(monthEl?.value || 'all').trim();
+  const { isTerminated, terminationDate } = getActiveEmployeeAttendanceCutoff();
+  const savedByDate = getAttendanceByDateMap();
+
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const startMonth = monthFilter !== 'all' && /^\d{2}$/.test(monthFilter) ? parseInt(monthFilter, 10) : 1;
+  const endMonth = monthFilter !== 'all' && /^\d{2}$/.test(monthFilter) ? parseInt(monthFilter, 10) : 12;
+
+  const rows: any[] = [];
+  for (let m = startMonth; m <= endMonth; m++) {
+    const daysInMonth = new Date(Date.UTC(year, m, 0)).getUTCDate();
+    for (let d = 1; d <= daysInMonth; d++) {
+      const isoDate = `${year}-${pad(m)}-${pad(d)}`;
+      // في حال كان الموظف منقطعاً عن العمل نقف عند تاريخ انقطاعه ولا نُظهر الأيام التي تليه
+      if (isTerminated && terminationDate && isoDate > terminationDate) {
+        break;
+      }
+      const saved = savedByDate.get(isoDate);
+      if (saved) {
+        rows.push(saved);
+      } else {
+        rows.push({
+          id: null,
+          work_date: isoDate,
+          check_in: '',
+          break_out: '',
+          break_in: '',
+          check_out: '',
+          official_holiday: '',
+          leave_status: '',
+          holiday_hours: 0,
+          work_hours: 0,
+          first_leave_hours: 0,
+          second_leave_hours: 0,
+          final_work_hours: 0,
+          notes: ''
+        });
+      }
+    }
+    if (isTerminated && terminationDate && `${year}-${pad(m)}-01` > terminationDate) {
+      break;
+    }
+  }
+  return rows;
+}
+
+function updateEmployeeAttendanceSummaryUI(precomputedRows?: any[]) {
+  const rows = precomputedRows || getFilteredEmployeeAttendanceRows();
+  const year = getSelectedAttendanceYear();
+  const { isTerminated, terminationDate } = getActiveEmployeeAttendanceCutoff();
+
   let sumHolidayHours = 0;
   let sumWorkHours = 0;
   let sumFirstLeave = 0;
@@ -3213,19 +3294,35 @@ function updateEmployeeAttendanceSummaryUI() {
   let sumFinalHours = 0;
   let holidayDaysCount = 0;
   let leaveDaysCount = 0;
+  let workedDaysCount = 0;
 
   rows.forEach((r: any) => {
+    const fH = Number(r.final_work_hours || 0);
     sumHolidayHours += Number(r.holiday_hours || 0);
     sumWorkHours += Number(r.work_hours || 0);
     sumFirstLeave += Number(r.first_leave_hours || 0);
     sumSecondLeave += Number(r.second_leave_hours || 0);
-    sumFinalHours += Number(r.final_work_hours || 0);
+    sumFinalHours += fH;
     if (String(r.official_holiday || '').trim()) holidayDaysCount++;
     if (String(r.leave_status || '').trim()) leaveDaysCount++;
+    if (String(r.check_in || '').trim() || fH > 0) workedDaysCount++;
   });
 
   const pillEl = document.getElementById('empAttendanceTotalHoursPill');
   if (pillEl) pillEl.textContent = `${formatWageDecimals(sumFinalHours, 2)} ساعة`;
+
+  const rangeInfoEl = document.getElementById('empAttendanceRangeInfo');
+  if (rangeInfoEl) {
+    if (isTerminated && terminationDate) {
+      rangeInfoEl.textContent = `⛔ متوقف عند تاريخ الانقطاع: ${terminationDate} (${rows.length} يوم معروض | ${workedDaysCount} يوم دوام)`;
+      rangeInfoEl.style.background = '#fee2e2';
+      rangeInfoEl.style.color = '#991b1b';
+    } else {
+      rangeInfoEl.textContent = `📅 أيام عام ${year}: ${rows.length} يوم (${workedDaysCount} يوم دوام مسجّل)`;
+      rangeInfoEl.style.background = '#e2e8f0';
+      rangeInfoEl.style.color = '#1e3a5f';
+    }
+  }
 
   const tfoot = document.getElementById('empAttendanceFoot');
   if (tfoot) {
@@ -3234,7 +3331,7 @@ function updateEmployeeAttendanceSummaryUI() {
     } else {
       tfoot.innerHTML = `
         <tr style="background: #f1f5f9; font-weight: 800;">
-          <td colspan="5" style="text-align: center; color: #1e293b;">الإجمالي (${rows.length} يوم)</td>
+          <td colspan="5" style="text-align: center; color: #1e293b;">الإجمالي (${rows.length} يوم | دوام فعلي: ${workedDaysCount} يوم)</td>
           <td style="text-align: center; color: #0284c7;">${holidayDaysCount} يوم</td>
           <td style="text-align: center; color: #b45309;">${leaveDaysCount} يوم</td>
           <td style="text-align: center; color: #0284c7; direction: ltr;">${formatWageDecimals(sumHolidayHours, 2)}</td>
@@ -3254,16 +3351,22 @@ function renderEmployeeAttendanceTable() {
   if (!tbody) return;
 
   const rows = getFilteredEmployeeAttendanceRows();
+  const { isTerminated, terminationDate } = getActiveEmployeeAttendanceCutoff();
   if (rows.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="14" style="text-align: center; padding: 1.1rem; color: #94a3b8;">لا توجد سجلات دوام مسجلة. اضغط (+ إضافة يوم) أو (📅 توليد أيام الشهر).</td></tr>';
-    updateEmployeeAttendanceSummaryUI();
+    const emptyMsg = isTerminated && terminationDate
+      ? `الموظف منقطع عن العمل بتاريخ ${terminationDate} — لا توجد أيام تُعرض في الفترة المحددة بعد تاريخ الانقطاع.`
+      : 'لا توجد أيام في الفترة المحددة.';
+    tbody.innerHTML = `<tr><td colspan="14" style="text-align: center; padding: 1.25rem; color: #991b1b; font-weight: 700;">${emptyMsg}</td></tr>`;
+    updateEmployeeAttendanceSummaryUI(rows);
     return;
   }
 
-  tbody.innerHTML = '';
+  const htmlParts: string[] = [];
   rows.forEach((row: any) => {
-    const tr = document.createElement('tr');
-    const dayName = getArabicWeekdayForDate(row.work_date || '');
+    const wd = String(row.work_date || '');
+    const key = wd.replace(/[^0-9-]/g, '');
+    const dayName = getArabicWeekdayForDate(wd);
+    const isFriday = dayName === 'الجمعة';
     const hHours = Number(row.holiday_hours || 0);
     const wHours = Number(row.work_hours || 0);
     const fLeave = Number(row.first_leave_hours || 0);
@@ -3271,80 +3374,99 @@ function renderEmployeeAttendanceTable() {
     const finalH = Number(row.final_work_hours || 0);
     const offHol = String(row.official_holiday || '').trim();
     const lvStat = String(row.leave_status || '').trim();
+    const hasAnyData = Boolean(
+      row.id ||
+      row.check_in ||
+      row.check_out ||
+      row.break_out ||
+      row.break_in ||
+      offHol ||
+      lvStat ||
+      hHours > 0 ||
+      wHours > 0 ||
+      fLeave > 0 ||
+      sLeave > 0 ||
+      row.notes
+    );
 
+    const rowBgStyle = isFriday ? 'background-color: #fffbeb;' : '';
     const holidayStyle = offHol
       ? 'text-align: center; font-weight: 700; color: #0369a1; background-color: #e0f2fe; border-color: #7dd3fc;'
       : 'text-align: center; font-weight: 700;';
 
-    tr.innerHTML = `
-      <td>
-        <input type="date" class="form-input" id="empAttDate_${row.id}" value="${escapeHtml(row.work_date || '')}" onchange="onEmployeeAttendanceRowChange(${row.id}, 'work_date', this.value)" style="font-weight: 700; text-align: center;">
-        <div id="empAttDayName_${row.id}" style="font-size: 0.72rem; font-weight: 700; color: #475569; margin-top: 2px;">${escapeHtml(dayName || '-')}</div>
-      </td>
-      <td>
-        <input type="time" class="form-input" id="empAttIn_${row.id}" value="${escapeHtml(row.check_in || '')}" onchange="onEmployeeAttendanceRowChange(${row.id}, 'check_in', this.value)" style="text-align: center; direction: ltr;">
-      </td>
-      <td>
-        <input type="time" class="form-input" id="empAttBreakOut_${row.id}" value="${escapeHtml(row.break_out || '')}" onchange="onEmployeeAttendanceRowChange(${row.id}, 'break_out', this.value)" style="text-align: center; direction: ltr;">
-      </td>
-      <td>
-        <input type="time" class="form-input" id="empAttBreakIn_${row.id}" value="${escapeHtml(row.break_in || '')}" onchange="onEmployeeAttendanceRowChange(${row.id}, 'break_in', this.value)" style="text-align: center; direction: ltr;">
-      </td>
-      <td>
-        <input type="time" class="form-input" id="empAttOut_${row.id}" value="${escapeHtml(row.check_out || '')}" onchange="onEmployeeAttendanceRowChange(${row.id}, 'check_out', this.value)" style="text-align: center; direction: ltr;">
-      </td>
-      <td>
-        <select class="form-input" id="empAttHoliday_${row.id}" onchange="onEmployeeAttendanceRowChange(${row.id}, 'official_holiday', this.value)" style="${holidayStyle}" title="${escapeHtml(offHol || 'تُضاف العطلة الرسمية الأردنية تلقائياً عند تسجيل الدخول')}">
-          ${buildOfficialHolidayOptionsHtml(offHol)}
-        </select>
-      </td>
-      <td>
-        <select class="form-input" id="empAttLeave_${row.id}" onchange="onEmployeeAttendanceRowChange(${row.id}, 'leave_status', this.value)" style="text-align: center; font-weight: 700;">
-          <option value="" ${!lvStat ? 'selected' : ''}>—</option>
-          <option value="إجازة سنوية" ${lvStat === 'إجازة سنوية' ? 'selected' : ''}>إجازة سنوية</option>
-          <option value="إجازة مرضية" ${lvStat === 'إجازة مرضية' ? 'selected' : ''}>إجازة مرضية</option>
-          <option value="إجازة بدون راتب" ${lvStat === 'إجازة بدون راتب' ? 'selected' : ''}>بدون راتب</option>
-          <option value="غياب" ${lvStat === 'غياب' ? 'selected' : ''}>غياب</option>
-        </select>
-      </td>
-      <td>
-        <input type="number" step="any" min="0" class="form-input" id="empAttHolidayHrs_${row.id}" value="${hHours > 0 ? hHours.toFixed(2) : ''}" placeholder="0.00" onchange="onEmployeeAttendanceRowChange(${row.id}, 'holiday_hours', this.value)" style="text-align: center; font-weight: 700; color: #0284c7; direction: ltr;">
-      </td>
-      <td>
-        <input type="number" step="any" min="0" class="form-input" id="empAttWorkHrs_${row.id}" value="${wHours > 0 ? wHours.toFixed(2) : ''}" placeholder="0.00" onchange="onEmployeeAttendanceRowChange(${row.id}, 'work_hours', this.value)" style="text-align: center; font-weight: 700; color: #1e293b; direction: ltr;">
-      </td>
-      <td>
-        <input type="number" step="any" min="0" class="form-input" id="empAttFirstLeave_${row.id}" value="${fLeave > 0 ? fLeave.toFixed(2) : ''}" placeholder="0.00" onchange="onEmployeeAttendanceRowChange(${row.id}, 'first_leave_hours', this.value)" style="text-align: center; font-weight: 700; color: #7c3aed; direction: ltr;">
-      </td>
-      <td>
-        <input type="number" step="any" min="0" class="form-input" id="empAttSecondLeave_${row.id}" value="${sLeave > 0 ? sLeave.toFixed(2) : ''}" placeholder="0.00" onchange="onEmployeeAttendanceRowChange(${row.id}, 'second_leave_hours', this.value)" style="text-align: center; font-weight: 700; color: #7c3aed; direction: ltr;">
-      </td>
-      <td style="background: #ecfdf5; font-weight: 900; color: #065f46; direction: ltr;" id="empAttFinal_${row.id}">
-        ${formatWageDecimals(finalH, 2)}
-      </td>
-      <td>
-        <input type="text" class="form-input" id="empAttNotes_${row.id}" value="${escapeHtml(row.notes || '')}" placeholder="ملاحظات..." onchange="onEmployeeAttendanceRowChange(${row.id}, 'notes', this.value)">
-      </td>
-      <td>
-        <button type="button" class="btn-del-row" title="حذف السطر" onclick="deleteEmployeeAttendanceRow(${row.id})">✕</button>
-      </td>
-    `;
-    tbody.appendChild(tr);
+    htmlParts.push(`
+      <tr style="${rowBgStyle}">
+        <td style="white-space: nowrap;">
+          <div style="font-weight: 800; color: #1e293b; direction: ltr; font-size: 9.8pt;">${escapeHtml(wd)}</div>
+          <div style="font-size: 0.76rem; font-weight: 700; color: ${isFriday ? '#b45309' : '#475569'}; margin-top: 1px;">${escapeHtml(dayName || '-')}</div>
+        </td>
+        <td>
+          <input type="time" class="form-input" id="empAttIn_${key}" value="${escapeHtml(row.check_in || '')}" onchange="onEmployeeAttendanceDateChange('${key}', 'check_in', this.value)" style="text-align: center; direction: ltr;">
+        </td>
+        <td>
+          <input type="time" class="form-input" id="empAttBreakOut_${key}" value="${escapeHtml(row.break_out || '')}" onchange="onEmployeeAttendanceDateChange('${key}', 'break_out', this.value)" style="text-align: center; direction: ltr;">
+        </td>
+        <td>
+          <input type="time" class="form-input" id="empAttBreakIn_${key}" value="${escapeHtml(row.break_in || '')}" onchange="onEmployeeAttendanceDateChange('${key}', 'break_in', this.value)" style="text-align: center; direction: ltr;">
+        </td>
+        <td>
+          <input type="time" class="form-input" id="empAttOut_${key}" value="${escapeHtml(row.check_out || '')}" onchange="onEmployeeAttendanceDateChange('${key}', 'check_out', this.value)" style="text-align: center; direction: ltr;">
+        </td>
+        <td>
+          <select class="form-input" id="empAttHoliday_${key}" onchange="onEmployeeAttendanceDateChange('${key}', 'official_holiday', this.value)" style="${holidayStyle}" title="${escapeHtml(offHol || 'تُضاف العطلة الرسمية الأردنية تلقائياً عند تسجيل الدخول')}">
+            ${buildOfficialHolidayOptionsHtml(offHol)}
+          </select>
+        </td>
+        <td>
+          <select class="form-input" id="empAttLeave_${key}" onchange="onEmployeeAttendanceDateChange('${key}', 'leave_status', this.value)" style="text-align: center; font-weight: 700;">
+            <option value="" ${!lvStat ? 'selected' : ''}>—</option>
+            <option value="إجازة سنوية" ${lvStat === 'إجازة سنوية' ? 'selected' : ''}>إجازة سنوية</option>
+            <option value="إجازة مرضية" ${lvStat === 'إجازة مرضية' ? 'selected' : ''}>إجازة مرضية</option>
+            <option value="إجازة بدون راتب" ${lvStat === 'إجازة بدون راتب' ? 'selected' : ''}>بدون راتب</option>
+            <option value="غياب" ${lvStat === 'غياب' ? 'selected' : ''}>غياب</option>
+          </select>
+        </td>
+        <td>
+          <input type="number" step="any" min="0" class="form-input" id="empAttHolidayHrs_${key}" value="${hHours > 0 ? hHours.toFixed(2) : ''}" placeholder="0.00" onchange="onEmployeeAttendanceDateChange('${key}', 'holiday_hours', this.value)" style="text-align: center; font-weight: 700; color: #0284c7; direction: ltr;">
+        </td>
+        <td>
+          <input type="number" step="any" min="0" class="form-input" id="empAttWorkHrs_${key}" value="${wHours > 0 ? wHours.toFixed(2) : ''}" placeholder="0.00" onchange="onEmployeeAttendanceDateChange('${key}', 'work_hours', this.value)" style="text-align: center; font-weight: 700; color: #1e293b; direction: ltr;">
+        </td>
+        <td>
+          <input type="number" step="any" min="0" class="form-input" id="empAttFirstLeave_${key}" value="${fLeave > 0 ? fLeave.toFixed(2) : ''}" placeholder="0.00" onchange="onEmployeeAttendanceDateChange('${key}', 'first_leave_hours', this.value)" style="text-align: center; font-weight: 700; color: #7c3aed; direction: ltr;">
+        </td>
+        <td>
+          <input type="number" step="any" min="0" class="form-input" id="empAttSecondLeave_${key}" value="${sLeave > 0 ? sLeave.toFixed(2) : ''}" placeholder="0.00" onchange="onEmployeeAttendanceDateChange('${key}', 'second_leave_hours', this.value)" style="text-align: center; font-weight: 700; color: #7c3aed; direction: ltr;">
+        </td>
+        <td style="background: #ecfdf5; font-weight: 900; color: #065f46; direction: ltr;" id="empAttFinal_${key}">
+          ${formatWageDecimals(finalH, 2)}
+        </td>
+        <td>
+          <input type="text" class="form-input" id="empAttNotes_${key}" value="${escapeHtml(row.notes || '')}" placeholder="ملاحظات..." onchange="onEmployeeAttendanceDateChange('${key}', 'notes', this.value)">
+        </td>
+        <td id="empAttClear_${key}">
+          ${hasAnyData ? `<button type="button" class="btn-del-row" title="تفريغ بيانات هذا اليوم" onclick="clearEmployeeAttendanceDate('${key}')">✕</button>` : '<span style="color:#cbd5e1;">—</span>'}
+        </td>
+      </tr>
+    `);
   });
 
-  updateEmployeeAttendanceSummaryUI();
+  tbody.innerHTML = htmlParts.join('');
+  updateEmployeeAttendanceSummaryUI(rows);
 }
 (window as any).renderEmployeeAttendanceTable = renderEmployeeAttendanceTable;
 
-function clearEmployeeAttendanceMonthFilter() {
-  const monthInput = document.getElementById('empAttendanceMonthFilter') as HTMLInputElement | null;
-  if (monthInput) monthInput.value = '';
-  renderEmployeeAttendanceTable();
-}
-(window as any).clearEmployeeAttendanceMonthFilter = clearEmployeeAttendanceMonthFilter;
-
 async function loadEmployeeAttendance(empId: any) {
   try {
+    // ضبط السنة الافتراضية على السنة الحالية عند فتح صفحة الموظف
+    const yearEl = document.getElementById('empAttendanceYearFilter') as HTMLSelectElement | null;
+    const monthEl = document.getElementById('empAttendanceMonthFilter') as HTMLSelectElement | null;
+    const currentYearStr = String(new Date().getFullYear());
+    if (yearEl && Array.from(yearEl.options).some(o => o.value === currentYearStr)) {
+      yearEl.value = currentYearStr;
+    }
+    if (monthEl) monthEl.value = 'all';
+
     const res = await fetch('/api/modules/employees/' + empId + '/attendance');
     if (!res.ok) throw new Error('تعذر جلب سجل الدوام');
     const rows = await res.json();
@@ -3387,86 +3509,41 @@ async function loadEmployeeAttendance(empId: any) {
 }
 (window as any).loadEmployeeAttendance = loadEmployeeAttendance;
 
-async function addEmployeeAttendanceRow() {
+function onEmployeeAttendanceDateChange(workDate: string, field: string, rawValue: any) {
   if (!activeEmployeeDetailId) return;
-  const monthInput = document.getElementById('empAttendanceMonthFilter') as HTMLInputElement | null;
-  const monthVal = String(monthInput?.value || '').trim();
-  const todayIso = new Date().toISOString().split('T')[0];
-  const defaultDate = monthVal ? `${monthVal}-01` : todayIso;
+  const key = String(workDate || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(key)) return;
 
-  try {
-    const res = await fetch('/api/modules/employees/' + activeEmployeeDetailId + '/attendance', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ work_date: defaultDate })
-    });
-    if (!res.ok) throw new Error('تعذر إضافة سطر الدوام');
-    const created = await res.json();
-    currentEmployeeAttendanceList.push(created);
-    renderEmployeeAttendanceTable();
-    const dateInput = document.getElementById(`empAttDate_${created.id}`) as HTMLInputElement | null;
-    if (dateInput) dateInput.focus();
-  } catch (err) {
-    console.error('Error adding attendance row:', err);
-    alert('حدث خطأ أثناء إضافة يوم جديد');
+  // البحث عن سجل اليوم أو إنشاؤه في الذاكرة المحلية أولاً
+  let row = getAttendanceByDateMap().get(key);
+  if (!row) {
+    row = {
+      id: null,
+      employee_id: Number(activeEmployeeDetailId),
+      work_date: key,
+      check_in: '',
+      break_out: '',
+      break_in: '',
+      check_out: '',
+      official_holiday: '',
+      leave_status: '',
+      holiday_hours: 0,
+      work_hours: 0,
+      first_leave_hours: 0,
+      second_leave_hours: 0,
+      final_work_hours: 0,
+      notes: ''
+    };
+    currentEmployeeAttendanceList.push(row);
   }
-}
-(window as any).addEmployeeAttendanceRow = addEmployeeAttendanceRow;
-
-async function generateEmployeeAttendanceMonth() {
-  if (!activeEmployeeDetailId) return;
-  const monthInput = document.getElementById('empAttendanceMonthFilter') as HTMLInputElement | null;
-  const now = new Date();
-  const pad = (n: number) => String(n).padStart(2, '0');
-  let monthVal = String(monthInput?.value || '').trim();
-  if (!/^\d{4}-\d{2}$/.test(monthVal)) {
-    monthVal = `${now.getFullYear()}-${pad(now.getMonth() + 1)}`;
-    if (monthInput) monthInput.value = monthVal;
-  }
-
-  const [yStr, mStr] = monthVal.split('-');
-  const year = parseInt(yStr, 10);
-  const month = parseInt(mStr, 10);
-  const daysInMonth = new Date(year, month, 0).getDate();
-  const rowsToCreate: Array<{ work_date: string }> = [];
-  for (let d = 1; d <= daysInMonth; d++) {
-    rowsToCreate.push({ work_date: `${year}-${pad(month)}-${pad(d)}` });
-  }
-
-  try {
-    const res = await fetch('/api/modules/employees/' + activeEmployeeDetailId + '/attendance', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ rows: rowsToCreate })
-    });
-    if (!res.ok) throw new Error('تعذر توليد أيام الشهر');
-    const created = await res.json();
-    if (Array.isArray(created) && created.length > 0) {
-      currentEmployeeAttendanceList.push(...created);
-      renderEmployeeAttendanceTable();
-      notifyToastSafe(`تم توليد ${created.length} يوم لشهر ${monthVal} بنجاح!`);
-    } else {
-      renderEmployeeAttendanceTable();
-      notifyToastSafe(`جميع أيام شهر ${monthVal} موجودة مسبقاً`);
-    }
-  } catch (err) {
-    console.error('Error generating attendance month:', err);
-    alert('حدث خطأ أثناء توليد أيام الشهر');
-  }
-}
-(window as any).generateEmployeeAttendanceMonth = generateEmployeeAttendanceMonth;
-
-async function onEmployeeAttendanceRowChange(attId: number, field: string, rawValue: any) {
-  const row = currentEmployeeAttendanceList.find((r: any) => Number(r.id) === Number(attId));
-  if (!row) return;
 
   let autoHolidayToast = '';
 
-  const applyJordanOfficialHolidayAuto = (prevDate?: string) => {
+  const applyJordanOfficialHolidayAuto = () => {
     const hasCheckIn = Boolean(String(row.check_in || '').trim());
-    const detectedHoliday = getJordanOfficialHolidayName(row.work_date || '');
-    const holSel = document.getElementById(`empAttHoliday_${attId}`) as HTMLSelectElement | null;
-    const holInp = document.getElementById(`empAttHolidayHrs_${attId}`) as HTMLInputElement | null;
+    const detectedHoliday = getJordanOfficialHolidayName(key);
+    const holSel = document.getElementById(`empAttHoliday_${key}`) as HTMLSelectElement | null;
+    const holInp = document.getElementById(`empAttHolidayHrs_${key}`) as HTMLInputElement | null;
 
     if (hasCheckIn && detectedHoliday) {
       if (row.official_holiday !== detectedHoliday) {
@@ -3480,21 +3557,7 @@ async function onEmployeeAttendanceRowChange(attId: number, field: string, rawVa
         styleOfficialHolidaySelect(holSel);
       }
     } else if (!hasCheckIn) {
-      // في حال حذف تسجيل الدخول ليوم عطلة رسمية يتم تفريغ العطلة التلقائية
       if (detectedHoliday && row.official_holiday === detectedHoliday) {
-        row.official_holiday = '';
-        row.holiday_hours = 0;
-        if (holSel) {
-          holSel.value = '';
-          holSel.title = 'تُضاف العطلة الرسمية الأردنية تلقائياً عند تسجيل الدخول';
-          styleOfficialHolidaySelect(holSel);
-        }
-        if (holInp) holInp.value = '';
-      }
-    } else if (prevDate) {
-      // في حال تغيير التاريخ من يوم عطلة إلى يوم عادي
-      const prevDetected = getJordanOfficialHolidayName(prevDate);
-      if (prevDetected && row.official_holiday === prevDetected && !detectedHoliday) {
         row.official_holiday = '';
         row.holiday_hours = 0;
         if (holSel) {
@@ -3507,18 +3570,12 @@ async function onEmployeeAttendanceRowChange(attId: number, field: string, rawVa
     }
   };
 
-  if (field === 'work_date') {
-    const prevDate = row.work_date || '';
-    row.work_date = String(rawValue || '').trim();
-    const dayEl = document.getElementById(`empAttDayName_${attId}`);
-    if (dayEl) dayEl.textContent = getArabicWeekdayForDate(row.work_date) || '-';
-    applyJordanOfficialHolidayAuto(prevDate);
-  } else if (field === 'check_in' || field === 'check_out') {
+  if (field === 'check_in' || field === 'check_out') {
     row[field] = String(rawValue || '').trim();
     const diff = computeHoursDiffBetweenTimes(row.check_in, row.check_out);
     if (diff !== null) {
       row.work_hours = diff;
-      const workInp = document.getElementById(`empAttWorkHrs_${attId}`) as HTMLInputElement | null;
+      const workInp = document.getElementById(`empAttWorkHrs_${key}`) as HTMLInputElement | null;
       if (workInp) workInp.value = diff > 0 ? diff.toFixed(2) : '';
     }
     if (field === 'check_in') {
@@ -3529,12 +3586,12 @@ async function onEmployeeAttendanceRowChange(attId: number, field: string, rawVa
     const diff = computeHoursDiffBetweenTimes(row.break_out, row.break_in);
     if (diff !== null) {
       row.first_leave_hours = diff;
-      const flInp = document.getElementById(`empAttFirstLeave_${attId}`) as HTMLInputElement | null;
+      const flInp = document.getElementById(`empAttFirstLeave_${key}`) as HTMLInputElement | null;
       if (flInp) flInp.value = diff > 0 ? diff.toFixed(2) : '';
     }
   } else if (field === 'official_holiday') {
     row.official_holiday = String(rawValue || '').trim();
-    const holSel = document.getElementById(`empAttHoliday_${attId}`) as HTMLSelectElement | null;
+    const holSel = document.getElementById(`empAttHoliday_${key}`) as HTMLSelectElement | null;
     if (holSel) {
       holSel.title = row.official_holiday || 'تُضاف العطلة الرسمية الأردنية تلقائياً عند تسجيل الدخول';
       styleOfficialHolidaySelect(holSel);
@@ -3543,12 +3600,12 @@ async function onEmployeeAttendanceRowChange(attId: number, field: string, rawVa
       const currentFinal = Math.max(0, Math.round(((Number(row.work_hours || 0)) - (Number(row.first_leave_hours || 0)) - (Number(row.second_leave_hours || 0))) * 100) / 100);
       if (Number(row.holiday_hours || 0) === 0 && currentFinal > 0) {
         row.holiday_hours = currentFinal;
-        const holInp = document.getElementById(`empAttHolidayHrs_${attId}`) as HTMLInputElement | null;
+        const holInp = document.getElementById(`empAttHolidayHrs_${key}`) as HTMLInputElement | null;
         if (holInp) holInp.value = currentFinal.toFixed(2);
       }
     } else {
       row.holiday_hours = 0;
-      const holInp = document.getElementById(`empAttHolidayHrs_${attId}`) as HTMLInputElement | null;
+      const holInp = document.getElementById(`empAttHolidayHrs_${key}`) as HTMLInputElement | null;
       if (holInp) holInp.value = '';
     }
   } else if (field === 'leave_status' || field === 'notes') {
@@ -3557,81 +3614,105 @@ async function onEmployeeAttendanceRowChange(attId: number, field: string, rawVa
     const valNum = Math.max(0, Math.round((parseFloat(rawValue) || 0) * 100) / 100);
     row[field] = valNum;
     const inputMap: Record<string, string> = {
-      holiday_hours: `empAttHolidayHrs_${attId}`,
-      work_hours: `empAttWorkHrs_${attId}`,
-      first_leave_hours: `empAttFirstLeave_${attId}`,
-      second_leave_hours: `empAttSecondLeave_${attId}`
+      holiday_hours: `empAttHolidayHrs_${key}`,
+      work_hours: `empAttWorkHrs_${key}`,
+      first_leave_hours: `empAttFirstLeave_${key}`,
+      second_leave_hours: `empAttSecondLeave_${key}`
     };
     const inp = document.getElementById(inputMap[field]) as HTMLInputElement | null;
     if (inp && valNum > 0) inp.value = valNum.toFixed(2);
   }
 
-  // إعادة احتساب إجمالي ساعات العمل النهائية = عدد ساعات العمل - المغادرة الأولى - المغادرة الثانية
+  // إعادة احتساب إجمالي ساعات العمل النهائية
   const finalHours = Math.max(
     0,
     Math.round(((Number(row.work_hours || 0)) - (Number(row.first_leave_hours || 0)) - (Number(row.second_leave_hours || 0))) * 100) / 100
   );
   row.final_work_hours = finalHours;
-  const finalEl = document.getElementById(`empAttFinal_${attId}`);
+  const finalEl = document.getElementById(`empAttFinal_${key}`);
   if (finalEl) finalEl.textContent = formatWageDecimals(finalHours, 2);
 
-  // تحديث ساعات العطلة الرسمية تلقائياً إن كانت هناك عطلة رسمية وتغيرت أوقات الدوام أو التاريخ
-  if ((field === 'check_in' || field === 'check_out' || field === 'break_out' || field === 'break_in' || field === 'work_date') && String(row.official_holiday || '').trim()) {
+  if ((field === 'check_in' || field === 'check_out' || field === 'break_out' || field === 'break_in') && String(row.official_holiday || '').trim()) {
     row.holiday_hours = finalHours;
-    const holInp = document.getElementById(`empAttHolidayHrs_${attId}`) as HTMLInputElement | null;
+    const holInp = document.getElementById(`empAttHolidayHrs_${key}`) as HTMLInputElement | null;
     if (holInp) holInp.value = finalHours > 0 ? finalHours.toFixed(2) : '';
   }
 
   updateEmployeeAttendanceSummaryUI();
-  if (field === 'work_date') {
-    renderEmployeeAttendanceTable();
-  }
   if (autoHolidayToast) {
     notifyToastSafe(autoHolidayToast);
   }
 
-  try {
-    const res = await fetch('/api/modules/employee-attendance/' + attId, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        work_date: row.work_date || '',
-        check_in: row.check_in || '',
-        break_out: row.break_out || '',
-        break_in: row.break_in || '',
-        check_out: row.check_out || '',
-        official_holiday: row.official_holiday || '',
-        leave_status: row.leave_status || '',
-        holiday_hours: row.holiday_hours || 0,
-        work_hours: row.work_hours || 0,
-        first_leave_hours: row.first_leave_hours || 0,
-        second_leave_hours: row.second_leave_hours || 0,
-        final_work_hours: row.final_work_hours || 0,
-        notes: row.notes || ''
-      })
-    });
-    if (!res.ok) throw new Error('تعذر حفظ سجل الدوام');
-  } catch (err) {
-    console.error('Error saving attendance row:', err);
-    alert('حدث خطأ أثناء حفظ سجل الدوام');
-  }
+  // طابور حفظ متسلسل لكل تاريخ لمنع التكرار عند الكتابة السريعة في عدة خانات لنفس اليوم
+  const empIdSnap = Number(activeEmployeeDetailId);
+  const queueKey = `${empIdSnap}:${key}`;
+  const prevChain = attendanceDateSaveQueue.get(queueKey) || Promise.resolve();
+  const nextChain = prevChain.then(async () => {
+    const payload = {
+      work_date: row.work_date || key,
+      check_in: row.check_in || '',
+      break_out: row.break_out || '',
+      break_in: row.break_in || '',
+      check_out: row.check_out || '',
+      official_holiday: row.official_holiday || '',
+      leave_status: row.leave_status || '',
+      holiday_hours: row.holiday_hours || 0,
+      work_hours: row.work_hours || 0,
+      first_leave_hours: row.first_leave_hours || 0,
+      second_leave_hours: row.second_leave_hours || 0,
+      final_work_hours: row.final_work_hours || 0,
+      notes: row.notes || ''
+    };
+    if (row.id) {
+      const res = await fetch('/api/modules/employee-attendance/' + row.id, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (!res.ok) throw new Error('تعذر حفظ سجل الدوام');
+    } else {
+      const res = await fetch('/api/modules/employees/' + empIdSnap + '/attendance', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (!res.ok) throw new Error('تعذر إنشاء سجل الدوام');
+      const created = await res.json();
+      if (created && created.id) {
+        row.id = created.id;
+        const clearTd = document.getElementById(`empAttClear_${key}`);
+        if (clearTd) {
+          clearTd.innerHTML = `<button type="button" class="btn-del-row" title="تفريغ بيانات هذا اليوم" onclick="clearEmployeeAttendanceDate('${key}')">✕</button>`;
+        }
+      }
+    }
+  }).catch((err) => {
+    console.error('Error saving attendance date:', err);
+  });
+  attendanceDateSaveQueue.set(queueKey, nextChain);
 }
-(window as any).onEmployeeAttendanceRowChange = onEmployeeAttendanceRowChange;
+(window as any).onEmployeeAttendanceDateChange = onEmployeeAttendanceDateChange;
 
-async function deleteEmployeeAttendanceRow(attId: number) {
-  if (!confirm('هل أنت متأكد من حذف هذا السطر من كشف الدوام؟')) return;
+async function clearEmployeeAttendanceDate(workDate: string) {
+  const key = String(workDate || '').trim();
+  const matching = currentEmployeeAttendanceList.filter((r: any) => String(r?.work_date || '').trim() === key);
+  if (matching.length === 0) return;
+  if (!confirm(`هل أنت متأكد من تفريغ بيانات يوم ${key}؟`)) return;
   try {
-    const res = await fetch('/api/modules/employee-attendance/' + attId, { method: 'DELETE' });
-    if (!res.ok) throw new Error('تعذر حذف سجل الدوام');
-    currentEmployeeAttendanceList = currentEmployeeAttendanceList.filter((r: any) => Number(r.id) !== Number(attId));
+    for (const r of matching) {
+      if (r.id) {
+        await fetch('/api/modules/employee-attendance/' + r.id, { method: 'DELETE' });
+      }
+    }
+    currentEmployeeAttendanceList = currentEmployeeAttendanceList.filter((r: any) => String(r?.work_date || '').trim() !== key);
     renderEmployeeAttendanceTable();
-    notifyToastSafe('تم حذف سطر الدوام بنجاح');
+    notifyToastSafe(`تم تفريغ بيانات يوم ${key}`);
   } catch (err) {
-    console.error('Error deleting attendance row:', err);
-    alert('حدث خطأ أثناء حذف السطر');
+    console.error('Error clearing attendance date:', err);
+    alert('حدث خطأ أثناء تفريغ بيانات اليوم');
   }
 }
-(window as any).deleteEmployeeAttendanceRow = deleteEmployeeAttendanceRow;
+(window as any).clearEmployeeAttendanceDate = clearEmployeeAttendanceDate;
 
 function applyEmployeeDetailFilters() {
   const tbody = document.getElementById('empDetailTransactionsBody');
