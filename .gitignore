@@ -14,5 +14,6 @@ Thumbs.db
 .next/
 out/
 next-env.d.ts
+tsconfig.tsbuildinfo
 backup_data.json
 scripts/
