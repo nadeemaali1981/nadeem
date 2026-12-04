@@ -2689,16 +2689,43 @@ function getActiveEmployeeDailyWageForLeaves(): number {
   return calculateEmployeeEntitlements(basicSal, dailyHours, 0).dailyWage;
 }
 
+function parseIsoDateToUtcMs(isoDate: string): number {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  return Date.UTC(y, m - 1, d);
+}
+
 function computeAnnualLeaveEntitlementClient(officialHireDate: string) {
   const off = String(officialHireDate || '').trim();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(off)) {
-    return { days: 14, completedYears: 0, hasDate: false };
+    return {
+      days: 14,
+      completedYears: 0,
+      hasDate: false,
+      totalSinceHire: 0,
+      breakdownNote: 'أدخل تاريخ مباشرة العمل للاحتساب'
+    };
   }
   const emp = currentEmployeesList.find(item => Number(item.id) === Number(activeEmployeeDetailId));
-  const todayIso = new Date().toISOString().split('T')[0];
-  const refIso = (emp && emp.employment_status === 'منقطع عن العمل' && emp.termination_date && /^\d{4}-\d{2}-\d{2}$/.test(String(emp.termination_date)))
-    ? String(emp.termination_date)
-    : todayIso;
+  const now = new Date();
+  const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const isTerminated = Boolean(
+    emp &&
+    emp.employment_status === 'منقطع عن العمل' &&
+    emp.termination_date &&
+    /^\d{4}-\d{2}-\d{2}$/.test(String(emp.termination_date))
+  );
+  const refIso = isTerminated ? String(emp.termination_date) : todayIso;
+
+  // إذا كان التاريخ المرجعي قبل أو يساوي تاريخ التعيين الرسمي (لا يزال في فترة التجربة)
+  if (refIso <= off) {
+    return {
+      days: 14,
+      completedYears: 0,
+      hasDate: true,
+      totalSinceHire: 0,
+      breakdownNote: 'لم يبدأ التعيين الرسمي بعد'
+    };
+  }
 
   // حساب عدد السنوات الكاملة من تاريخ التعيين الرسمي حتى التاريخ المرجعي
   const [oy, om, od] = off.split('-').map(Number);
@@ -2708,10 +2735,47 @@ function computeAnnualLeaveEntitlementClient(officialHireDate: string) {
     completedYears -= 1;
   }
   completedYears = Math.max(0, completedYears);
+  while (completedYears > 0 && addMonthsToIsoDateClient(off, completedYears * 12) > refIso) {
+    completedYears -= 1;
+  }
+  while (addMonthsToIsoDateClient(off, (completedYears + 1) * 12) <= refIso) {
+    completedYears += 1;
+  }
 
   const fiveYearsDate = addMonthsToIsoDateClient(off, 60);
   const days = (fiveYearsDate && refIso >= fiveYearsDate) ? 21 : 14;
-  return { days, completedYears, hasDate: true };
+
+  // حساب رصيد الإجازات الإجمالي منذ التعيين الرسمي:
+  // أول 5 سنوات × 14 يوم، وما بعدها × 21 يوم + نسبة وتناسب لكسور السنة الجارية (المادة 61 من قانون العمل الأردني)
+  const firstTierYears = Math.min(completedYears, 5);
+  const secondTierYears = Math.max(0, completedYears - 5);
+  const lastAnnivIso = addMonthsToIsoDateClient(off, completedYears * 12);
+  const nextAnnivIso = addMonthsToIsoDateClient(off, (completedYears + 1) * 12);
+
+  const elapsedDaysInCurrentYear = Math.max(
+    0,
+    Math.round((parseIsoDateToUtcMs(refIso) - parseIsoDateToUtcMs(lastAnnivIso)) / 86400000)
+  );
+  const totalDaysInCurrentYear = Math.max(
+    1,
+    Math.round((parseIsoDateToUtcMs(nextAnnivIso) - parseIsoDateToUtcMs(lastAnnivIso)) / 86400000)
+  );
+  const partialYearRate = completedYears >= 5 ? 21 : 14;
+  const partialYearDays = (elapsedDaysInCurrentYear / totalDaysInCurrentYear) * partialYearRate;
+  const partialDaysRounded = Math.round(partialYearDays * 100) / 100;
+
+  const totalSinceHire = Math.round(((firstTierYears * 14) + (secondTierYears * 21) + partialYearDays) * 100) / 100;
+
+  const parts: string[] = [];
+  if (firstTierYears > 0) parts.push(`${firstTierYears}×14`);
+  if (secondTierYears > 0) parts.push(`${secondTierYears}×21`);
+  if (partialDaysRounded > 0) parts.push(`كسر السنة ${partialDaysRounded}`);
+  let breakdownNote = parts.length > 0 ? parts.join(' + ') : '0 يوم';
+  if (isTerminated) {
+    breakdownNote += ` (حتى ${refIso})`;
+  }
+
+  return { days, completedYears, hasDate: true, totalSinceHire, breakdownNote };
 }
 
 function computeInclusiveLeaveDays(fromDate: string, toDate: string): number | null {
@@ -2731,8 +2795,8 @@ function recalcEmployeeLeavesSummaryUI() {
   const officialEl = document.getElementById('empLeaveOfficialDate');
   const entitlementEl = document.getElementById('empLeaveAnnualEntitlement');
   const serviceNoteEl = document.getElementById('empLeaveServiceYearsNote');
-  const carryoverInput = document.getElementById('empLeaveCarryover') as HTMLInputElement | null;
-  const carryoverNoteEl = document.getElementById('empLeaveCarryoverNote');
+  const totalSinceHireEl = document.getElementById('empLeaveTotalSinceHire');
+  const totalSinceHireNoteEl = document.getElementById('empLeaveTotalSinceHireNote');
   const remainingEl = document.getElementById('empLeaveRemainingDays');
   const availableNoteEl = document.getElementById('empLeaveAvailableNote');
   const pillEl = document.getElementById('empLeavesRemainingPill');
@@ -2749,14 +2813,14 @@ function recalcEmployeeLeavesSummaryUI() {
       : '5 سنوات فأقل: 14 يوم | 5 فأكثر: 21 يوم';
   }
 
-  const carryoverDays = Math.max(0, parseFloat(carryoverInput?.value || '0') || 0);
-  const currentYear = new Date().getFullYear();
-  if (carryoverNoteEl) {
-    carryoverNoteEl.textContent = `رصيد مرحّل إلى عام ${currentYear} (يُرحّل تلقائياً مع بداية كل عام جديد)`;
+  if (totalSinceHireEl) {
+    totalSinceHireEl.textContent = `${entInfo.totalSinceHire} يوم`;
+  }
+  if (totalSinceHireNoteEl) {
+    totalSinceHireNoteEl.textContent = entInfo.breakdownNote;
   }
 
-  // احتساب أيام الإجازات المأخوذة والمستبدلة نقداً خلال السنة الحالية
-  let usedCurrentYear = 0;
+  // احتساب إجمالي الإجازات الممنوحة والمدفوع بدلاً عنها في كامل الجدول
   let totalLeaveDays = 0;
   let totalCashedDays = 0;
   let totalCashValue = 0;
@@ -2768,24 +2832,17 @@ function recalcEmployeeLeavesSummaryUI() {
     totalLeaveDays += lDays;
     totalCashedDays += cDays;
     totalCashValue += cVal;
-
-    const rowYear = (row.from_date && /^\d{4}/.test(String(row.from_date)))
-      ? parseInt(String(row.from_date).slice(0, 4), 10)
-      : (parseInt(row.leave_year, 10) || currentYear);
-    if (rowYear === currentYear) {
-      usedCurrentYear += lDays + cDays;
-    }
   });
 
-  const totalAvailable = Math.round((entInfo.days + carryoverDays) * 100) / 100;
-  const remaining = Math.round((totalAvailable - usedCurrentYear) * 100) / 100;
+  const totalUsedDays = Math.round((totalLeaveDays + totalCashedDays) * 100) / 100;
+  const remaining = Math.round((entInfo.totalSinceHire - totalUsedDays) * 100) / 100;
 
   if (remainingEl) {
     remainingEl.textContent = `${remaining} يوم`;
     remainingEl.style.color = remaining < 0 ? '#dc2626' : '#065f46';
   }
   if (availableNoteEl) {
-    availableNoteEl.textContent = `المتاح: ${totalAvailable} يوم | المستهلك (${currentYear}): ${usedCurrentYear} يوم`;
+    availableNoteEl.textContent = `منذ التعيين: ${entInfo.totalSinceHire} يوم | الممنوح والمدفوع بدله: ${totalUsedDays} يوم`;
   }
   if (pillEl) {
     pillEl.textContent = `المتبقي: ${remaining} يوم`;
@@ -2870,25 +2927,15 @@ async function loadEmployeeLeaves(empId: any) {
     currentEmployeeLeavesList = Array.isArray(data?.leaves) ? data.leaves : [];
 
     const startInput = document.getElementById('empLeaveStartDate') as HTMLInputElement | null;
-    const carryoverInput = document.getElementById('empLeaveCarryover') as HTMLInputElement | null;
     if (startInput) startInput.value = currentEmployeeLeavesMeta?.hire_date || '';
-    if (carryoverInput) {
-      const carryNum = Number(currentEmployeeLeavesMeta?.leave_carryover_days || 0);
-      carryoverInput.value = carryNum > 0 ? String(carryNum) : '0';
-    }
 
     const target = currentEmployeesList.find(item => Number(item.id) === Number(empId));
     if (target && currentEmployeeLeavesMeta) {
       target.hire_date = currentEmployeeLeavesMeta.hire_date || '';
       target.official_hire_date = currentEmployeeLeavesMeta.official_hire_date || '';
-      target.leave_carryover_days = Number(currentEmployeeLeavesMeta.leave_carryover_days || 0);
-      target.leave_carryover_year = Number(currentEmployeeLeavesMeta.leave_carryover_year || new Date().getFullYear());
     }
 
     renderEmployeeLeavesTable();
-    if (currentEmployeeLeavesMeta?.auto_rolled_over) {
-      notifyToastSafe('تم ترحيل رصيد الإجازات السنوية المتبقية تلقائياً للعام الجديد!');
-    }
   } catch (err) {
     console.error('Error loading employee leaves:', err);
     currentEmployeeLeavesList = [];
@@ -2900,11 +2947,8 @@ async function loadEmployeeLeaves(empId: any) {
 async function saveEmployeeLeaveMeta() {
   if (!activeEmployeeDetailId) return;
   const startInput = document.getElementById('empLeaveStartDate') as HTMLInputElement | null;
-  const carryoverInput = document.getElementById('empLeaveCarryover') as HTMLInputElement | null;
   const hireDate = String(startInput?.value || '').trim();
   const officialHireDate = hireDate ? addMonthsToIsoDateClient(hireDate, 3) : '';
-  const carryoverDays = Math.max(0, parseFloat(carryoverInput?.value || '0') || 0);
-  const currentYear = new Date().getFullYear();
 
   recalcEmployeeLeavesSummaryUI();
 
@@ -2914,9 +2958,7 @@ async function saveEmployeeLeaveMeta() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         hire_date: hireDate,
-        official_hire_date: officialHireDate,
-        leave_carryover_days: carryoverDays,
-        leave_carryover_year: currentYear
+        official_hire_date: officialHireDate
       })
     });
     if (!res.ok) throw new Error('تعذر حفظ بيانات الإجازات');
@@ -2925,8 +2967,6 @@ async function saveEmployeeLeaveMeta() {
     if (target) {
       target.hire_date = updated?.hire_date ?? hireDate;
       target.official_hire_date = updated?.official_hire_date ?? officialHireDate;
-      target.leave_carryover_days = Number(updated?.leave_carryover_days ?? carryoverDays);
-      target.leave_carryover_year = Number(updated?.leave_carryover_year ?? currentYear);
     }
     notifyToastSafe('تم حفظ بيانات مباشرة العمل ورصيد الإجازات بنجاح!');
   } catch (err) {

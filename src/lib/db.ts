@@ -3048,47 +3048,12 @@ async function getEmployeeLeaves(empId) {
     officialHireDate = addMonthsToIsoDate(hireDate, 3);
   }
 
-  let carryoverDays = Math.max(0, Number(emp.leave_carryover_days || 0));
-  let carryoverYear = parseInt(emp.leave_carryover_year, 10) || 0;
-  let autoRolledOver = false;
-
-  // ترحيل تلقائي لرصيد الإجازات المتبقية عند بداية عام جديد
-  if (carryoverYear === 0) {
-    carryoverYear = currentYear;
-    await run(
-      'UPDATE employees SET leave_carryover_year = ? WHERE id = ?',
-      [carryoverYear, idNum]
-    );
-  } else if (carryoverYear < currentYear) {
-    for (let yr = carryoverYear; yr < currentYear; yr++) {
-      const yearEndRef = `${yr}-12-31`;
-      const annualEnt = getAnnualLeaveEntitlementDays(officialHireDate, yearEndRef);
-      const yearRows = leaves.filter(l => {
-        const rowYear = (l.from_date && /^\d{4}/.test(String(l.from_date)))
-          ? parseInt(String(l.from_date).slice(0, 4), 10)
-          : (parseInt(l.leave_year, 10) || yr);
-        return rowYear === yr;
-      });
-      const usedDays = yearRows.reduce((acc, r) => acc + (Number(r.leave_days || 0) + Number(r.cashed_days || 0)), 0);
-      carryoverDays = Math.max(0, Math.round((carryoverDays + annualEnt - usedDays) * 100) / 100);
-    }
-    carryoverYear = currentYear;
-    autoRolledOver = true;
-    await run(
-      'UPDATE employees SET leave_carryover_days = ?, leave_carryover_year = ? WHERE id = ?',
-      [carryoverDays, carryoverYear, idNum]
-    );
-  }
-
   return {
     meta: {
       employee_id: idNum,
       hire_date: hireDate,
       official_hire_date: officialHireDate,
-      leave_carryover_days: carryoverDays,
-      leave_carryover_year: carryoverYear,
-      current_year: currentYear,
-      auto_rolled_over: autoRolledOver
+      current_year: currentYear
     },
     leaves
   };
