@@ -418,6 +418,31 @@ async function initSchema() {
       );
       CREATE INDEX IF NOT EXISTS idx_employee_attendance_emp_date ON employee_attendance(employee_id, work_date);
 
+      CREATE TABLE IF NOT EXISTS employee_monthly_entitlements (
+        id SERIAL PRIMARY KEY,
+        employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+        ent_year INTEGER NOT NULL DEFAULT 2026,
+        ent_month INTEGER NOT NULL,
+        month_hours_wage NUMERIC DEFAULT 0,
+        month_minutes_wage NUMERIC DEFAULT 0,
+        overtime_hours_amount NUMERIC DEFAULT 0,
+        overtime_minutes_amount NUMERIC DEFAULT 0,
+        holiday_hours_amount NUMERIC DEFAULT 0,
+        holiday_minutes_amount NUMERIC DEFAULT 0,
+        ministerial_overtime_diff NUMERIC DEFAULT 0,
+        remaining_annual_leave_value NUMERIC DEFAULT 0,
+        extra_allowance NUMERIC DEFAULT 0,
+        social_security_entitlement NUMERIC DEFAULT 0,
+        sales_commission NUMERIC DEFAULT 0,
+        deduction_social_security NUMERIC DEFAULT 0,
+        deduction_advances NUMERIC DEFAULT 0,
+        deduction_incomplete_hours NUMERIC DEFAULT 0,
+        notes TEXT DEFAULT '',
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(employee_id, ent_year, ent_month)
+      );
+      CREATE INDEX IF NOT EXISTS idx_emp_monthly_ent_emp_year ON employee_monthly_entitlements(employee_id, ent_year, ent_month);
+
       
       
       CREATE TABLE IF NOT EXISTS perfume_opening_movements (
@@ -3297,6 +3322,166 @@ async function deleteEmployeeAttendance(attId) {
   return { success: true };
 }
 
+async function getEmployeeMonthlyEntitlements(empId, year = null) {
+  await initSchema();
+  const idNum = Number(empId);
+  const yearNum = year !== null && year !== undefined && year !== '' ? Number(year) : null;
+  const rows = yearNum
+    ? await all(
+        `SELECT id, employee_id, ent_year, ent_month,
+                month_hours_wage, month_minutes_wage,
+                overtime_hours_amount, overtime_minutes_amount,
+                holiday_hours_amount, holiday_minutes_amount,
+                ministerial_overtime_diff, remaining_annual_leave_value,
+                extra_allowance, social_security_entitlement, sales_commission,
+                deduction_social_security, deduction_advances, deduction_incomplete_hours,
+                notes, updated_at
+         FROM employee_monthly_entitlements
+         WHERE employee_id = ? AND ent_year = ?
+         ORDER BY ent_month ASC`,
+        [idNum, yearNum]
+      )
+    : await all(
+        `SELECT id, employee_id, ent_year, ent_month,
+                month_hours_wage, month_minutes_wage,
+                overtime_hours_amount, overtime_minutes_amount,
+                holiday_hours_amount, holiday_minutes_amount,
+                ministerial_overtime_diff, remaining_annual_leave_value,
+                extra_allowance, social_security_entitlement, sales_commission,
+                deduction_social_security, deduction_advances, deduction_incomplete_hours,
+                notes, updated_at
+         FROM employee_monthly_entitlements
+         WHERE employee_id = ?
+         ORDER BY ent_year ASC, ent_month ASC`,
+        [idNum]
+      );
+  return rows || [];
+}
+
+async function upsertEmployeeMonthlyEntitlement(empId, data = {}) {
+  await initSchema();
+  const idNum = Number(empId);
+  const emp = await get('SELECT id FROM employees WHERE id = ?', [idNum]);
+  if (!emp) throw new Error('الموظف غير موجود');
+
+  const entYear = Math.max(2000, Math.min(2100, parseInt(String(data.ent_year || new Date().getFullYear()), 10) || new Date().getFullYear()));
+  const entMonth = parseInt(String(data.ent_month || 0), 10);
+  if (!entMonth || entMonth < 1 || entMonth > 12) {
+    throw new Error('رقم الشهر غير صالح (يجب أن يكون بين 1 و 12)');
+  }
+
+  const cleanNum = (v) => {
+    const n = parseFloat(String(v ?? '0'));
+    if (!Number.isFinite(n) || n < 0) return 0;
+    return Math.round(n * 100) / 100;
+  };
+
+  const payload = {
+    month_hours_wage: cleanNum(data.month_hours_wage),
+    month_minutes_wage: cleanNum(data.month_minutes_wage),
+    overtime_hours_amount: cleanNum(data.overtime_hours_amount),
+    overtime_minutes_amount: cleanNum(data.overtime_minutes_amount),
+    holiday_hours_amount: cleanNum(data.holiday_hours_amount),
+    holiday_minutes_amount: cleanNum(data.holiday_minutes_amount),
+    ministerial_overtime_diff: cleanNum(data.ministerial_overtime_diff),
+    remaining_annual_leave_value: cleanNum(data.remaining_annual_leave_value),
+    extra_allowance: cleanNum(data.extra_allowance),
+    social_security_entitlement: cleanNum(data.social_security_entitlement),
+    sales_commission: cleanNum(data.sales_commission),
+    deduction_social_security: cleanNum(data.deduction_social_security),
+    deduction_advances: cleanNum(data.deduction_advances),
+    deduction_incomplete_hours: cleanNum(data.deduction_incomplete_hours),
+    notes: String(data.notes || '').trim()
+  };
+
+  const existing = await get(
+    'SELECT id FROM employee_monthly_entitlements WHERE employee_id = ? AND ent_year = ? AND ent_month = ?',
+    [idNum, entYear, entMonth]
+  );
+
+  let recordId = existing?.id || null;
+  if (existing) {
+    await run(
+      `UPDATE employee_monthly_entitlements SET
+        month_hours_wage = ?,
+        month_minutes_wage = ?,
+        overtime_hours_amount = ?,
+        overtime_minutes_amount = ?,
+        holiday_hours_amount = ?,
+        holiday_minutes_amount = ?,
+        ministerial_overtime_diff = ?,
+        remaining_annual_leave_value = ?,
+        extra_allowance = ?,
+        social_security_entitlement = ?,
+        sales_commission = ?,
+        deduction_social_security = ?,
+        deduction_advances = ?,
+        deduction_incomplete_hours = ?,
+        notes = ?,
+        updated_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      [
+        payload.month_hours_wage,
+        payload.month_minutes_wage,
+        payload.overtime_hours_amount,
+        payload.overtime_minutes_amount,
+        payload.holiday_hours_amount,
+        payload.holiday_minutes_amount,
+        payload.ministerial_overtime_diff,
+        payload.remaining_annual_leave_value,
+        payload.extra_allowance,
+        payload.social_security_entitlement,
+        payload.sales_commission,
+        payload.deduction_social_security,
+        payload.deduction_advances,
+        payload.deduction_incomplete_hours,
+        payload.notes,
+        existing.id
+      ]
+    );
+  } else {
+    const res = await run(
+      `INSERT INTO employee_monthly_entitlements (
+        employee_id, ent_year, ent_month,
+        month_hours_wage, month_minutes_wage,
+        overtime_hours_amount, overtime_minutes_amount,
+        holiday_hours_amount, holiday_minutes_amount,
+        ministerial_overtime_diff, remaining_annual_leave_value,
+        extra_allowance, social_security_entitlement, sales_commission,
+        deduction_social_security, deduction_advances, deduction_incomplete_hours,
+        notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        idNum, entYear, entMonth,
+        payload.month_hours_wage,
+        payload.month_minutes_wage,
+        payload.overtime_hours_amount,
+        payload.overtime_minutes_amount,
+        payload.holiday_hours_amount,
+        payload.holiday_minutes_amount,
+        payload.ministerial_overtime_diff,
+        payload.remaining_annual_leave_value,
+        payload.extra_allowance,
+        payload.social_security_entitlement,
+        payload.sales_commission,
+        payload.deduction_social_security,
+        payload.deduction_advances,
+        payload.deduction_incomplete_hours,
+        payload.notes
+      ]
+    );
+    recordId = res.lastInsertRowid;
+  }
+
+  return {
+    id: recordId,
+    employee_id: idNum,
+    ent_year: entYear,
+    ent_month: entMonth,
+    ...payload
+  };
+}
+
 async function deleteEmployeeFile(fileId) {
   await initSchema();
   await run('DELETE FROM employee_files WHERE id = ?', [Number(fileId)]);
@@ -3584,6 +3769,7 @@ async function getEmployeeStatement(empId, empName) {
 
 async function deleteEmployee(id) {
   await initSchema();
+  await run('DELETE FROM employee_monthly_entitlements WHERE employee_id = ?', [Number(id)]);
   await run('DELETE FROM employee_attendance WHERE employee_id = ?', [Number(id)]);
   await run('DELETE FROM employee_leaves WHERE employee_id = ?', [Number(id)]);
   await run('DELETE FROM employee_files WHERE employee_id = ?', [Number(id)]);
@@ -5235,6 +5421,8 @@ const db = {
   createEmployeeAttendanceBulk,
   updateEmployeeAttendance,
   deleteEmployeeAttendance,
+  getEmployeeMonthlyEntitlements,
+  upsertEmployeeMonthlyEntitlement,
   createEmployee,
   updateEmployee,
   deleteEmployee,

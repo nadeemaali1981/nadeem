@@ -1823,6 +1823,178 @@ input, select, textarea, button {
   }
 }
 
+/* Monthly Entitlements & Wages (12 months per year) */
+#employeeDetailView .emp-me-toolbar {
+  padding: 0.65rem 1rem;
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+#employeeDetailView .emp-me-view-switcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+#employeeDetailView .emp-me-active-badge {
+  font-size: 0.84rem;
+  font-weight: 800;
+  color: #1e3a5f;
+  background: #e2e8f0;
+  padding: 0.28rem 0.75rem;
+  border-radius: 6px;
+}
+#employeeDetailView .emp-me-months-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 0.4rem;
+  padding: 0.65rem 1rem;
+  background: #ffffff;
+  border-bottom: 1px solid #cbd5e1;
+}
+#employeeDetailView .emp-me-month-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 0.42rem 0.35rem;
+  border-radius: 8px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #1e293b;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  font-family: inherit;
+}
+#employeeDetailView .emp-me-month-btn:hover {
+  border-color: #1e3a5f;
+  background: #eff6ff;
+}
+#employeeDetailView .emp-me-month-btn.active {
+  background: #1e3a5f;
+  border-color: #152b47;
+  color: #ffffff;
+  box-shadow: 0 2px 6px rgba(30, 58, 95, 0.22);
+}
+#employeeDetailView .emp-me-month-btn.has-data:not(.active) {
+  background: #f0fdf4;
+  border-color: #86efac;
+}
+#employeeDetailView .emp-me-month-name {
+  font-size: 0.82rem;
+  font-weight: 800;
+  line-height: 1.2;
+}
+#employeeDetailView .emp-me-month-val {
+  font-size: 0.74rem;
+  font-weight: 700;
+  direction: ltr;
+  color: #047857;
+}
+#employeeDetailView .emp-me-month-btn.active .emp-me-month-val {
+  color: #bbf7d0;
+}
+#employeeDetailView .emp-me-month-val.is-empty {
+  color: #94a3b8;
+}
+#employeeDetailView .emp-me-month-btn.active .emp-me-month-val.is-empty {
+  color: rgba(255, 255, 255, 0.7);
+}
+#employeeDetailView .emp-monthly-ent-table thead tr.emp-me-section-head-earnings th {
+  background: #1e3a5f !important;
+  color: #ffffff !important;
+  font-size: 10.5pt !important;
+  font-weight: 800 !important;
+  padding: 0.6rem 1rem !important;
+  border-color: rgba(255, 255, 255, 0.2) !important;
+}
+#employeeDetailView .emp-monthly-ent-table tbody tr.emp-me-section-head-deductions th {
+  background: #7f1d1d !important;
+  color: #ffffff !important;
+  font-size: 10.5pt !important;
+  font-weight: 800 !important;
+  padding: 0.6rem 1rem !important;
+  border-color: rgba(255, 255, 255, 0.2) !important;
+}
+#employeeDetailView .emp-monthly-ent-table td.emp-me-label-cell {
+  text-align: right !important;
+  font-weight: 700 !important;
+  color: #1e293b !important;
+  padding: 0.48rem 1rem !important;
+  font-size: 10.2pt !important;
+}
+#employeeDetailView .emp-monthly-ent-table td.emp-me-val-cell {
+  text-align: center !important;
+  padding: 0.32rem 0.85rem !important;
+}
+#employeeDetailView .emp-monthly-ent-table input.emp-me-input {
+  max-width: 210px;
+  margin: 0 auto;
+  height: 32px;
+  text-align: center;
+  font-weight: 800;
+  color: #0f766e;
+  direction: ltr;
+  font-size: 10pt;
+}
+#employeeDetailView .emp-monthly-ent-table input.emp-me-input.emp-me-input-ded {
+  color: #b91c1c;
+}
+#employeeDetailView .emp-monthly-ent-table tr.emp-me-subtotal-earnings td {
+  background: #ecfdf5 !important;
+  color: #065f46 !important;
+  padding: 0.55rem 1rem !important;
+  font-size: 10.5pt !important;
+  border-top: 2px solid #6ee7b7 !important;
+}
+#employeeDetailView .emp-monthly-ent-table tr.emp-me-subtotal-deductions td {
+  background: #fef2f2 !important;
+  color: #991b1b !important;
+  padding: 0.55rem 1rem !important;
+  font-size: 10.5pt !important;
+  border-top: 2px solid #fca5a5 !important;
+}
+#employeeDetailView .emp-monthly-ent-table tr.emp-me-net-row td {
+  background: #eff6ff !important;
+  color: #1e3a8a !important;
+  padding: 0.68rem 1rem !important;
+  font-size: 11pt !important;
+  border-top: 2px solid #1e3a5f !important;
+}
+#employeeDetailView .emp-monthly-ent-annual-table {
+  min-width: 1180px;
+}
+#employeeDetailView .emp-monthly-ent-annual-table th {
+  font-size: 8.8pt !important;
+  padding: 0.45rem 0.3rem !important;
+  text-align: center !important;
+  white-space: nowrap !important;
+}
+#employeeDetailView .emp-monthly-ent-annual-table td {
+  font-size: 8.8pt !important;
+  padding: 0.38rem 0.3rem !important;
+  text-align: center !important;
+  direction: ltr;
+}
+#employeeDetailView .emp-monthly-ent-annual-table td.emp-me-annual-label {
+  text-align: right !important;
+  direction: rtl;
+  font-weight: 700 !important;
+  color: #1e293b;
+  white-space: nowrap;
+  padding-right: 0.75rem !important;
+}
+@media (max-width: 900px) {
+  #employeeDetailView .emp-me-months-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
 /* Professional executive styling for Employee Attendance & Leaves table */
 #employeeDetailView .emp-attendance-wrap {
   overflow-x: auto;

@@ -2650,15 +2650,410 @@ async function openEmployeeDetailPage(empId: any, preserveCollapseState: boolean
   if (dTo) dTo.value = '';
   if (dSearch) dSearch.value = '';
 
-  // Load Files, Annual Leaves, Attendance & Transactions Statement for this employee in parallel
+  // Load Files, Monthly Entitlements, Annual Leaves, Attendance & Transactions Statement for this employee in parallel
   await Promise.all([
     loadEmployeeDetailFiles(emp.id),
+    loadEmployeeMonthlyEntitlements(emp.id),
     loadEmployeeLeaves(emp.id),
     loadEmployeeAttendance(emp.id),
     loadEmployeeTransactions(emp.id, emp.name)
   ]);
 }
 (window as any).openEmployeeDetailPage = openEmployeeDetailPage;
+
+// ============================================================================
+// جدول المستحقات والأجور الشهري (12 شهراً بالسنة كل شهر على حده)
+// ============================================================================
+const EMP_MONTHLY_ENT_MONTHS: Array<{ num: number; pad: string; name: string }> = [
+  { num: 1, pad: '01', name: 'كانون الثاني' },
+  { num: 2, pad: '02', name: 'شباط' },
+  { num: 3, pad: '03', name: 'آذار' },
+  { num: 4, pad: '04', name: 'نيسان' },
+  { num: 5, pad: '05', name: 'أيار' },
+  { num: 6, pad: '06', name: 'حزيران' },
+  { num: 7, pad: '07', name: 'تموز' },
+  { num: 8, pad: '08', name: 'آب' },
+  { num: 9, pad: '09', name: 'أيلول' },
+  { num: 10, pad: '10', name: 'تشرين الأول' },
+  { num: 11, pad: '11', name: 'تشرين الثاني' },
+  { num: 12, pad: '12', name: 'كانون الأول' }
+];
+
+const EMP_ME_EARNING_FIELDS: Array<{ key: string; inputId: string; label: string }> = [
+  { key: 'month_hours_wage', inputId: 'empMeMonthHoursWage', label: 'مستحقات أجور الشهر عن الساعات' },
+  { key: 'month_minutes_wage', inputId: 'empMeMonthMinutesWage', label: 'مستحقات أجور الشهر عن الدقائق' },
+  { key: 'overtime_hours_amount', inputId: 'empMeOvertimeHoursAmount', label: 'قيمة مبلغ العمل الإضافي عن الساعات' },
+  { key: 'overtime_minutes_amount', inputId: 'empMeOvertimeMinutesAmount', label: 'قيمة مبلغ العمل الإضافي عن الدقائق' },
+  { key: 'holiday_hours_amount', inputId: 'empMeHolidayHoursAmount', label: 'قيمة مبلغ ساعات العطل الرسميّة' },
+  { key: 'holiday_minutes_amount', inputId: 'empMeHolidayMinutesAmount', label: 'قيمة مبلغ دقائق العطل الرسميّة' },
+  { key: 'ministerial_overtime_diff', inputId: 'empMeMinisterialOvertimeDiff', label: 'فروقات أجور الساعات الإضافي الوزاريّة' },
+  { key: 'remaining_annual_leave_value', inputId: 'empMeRemainingAnnualLeaveValue', label: 'قيمة باقي رصيد أيام الإجازات السنوية' },
+  { key: 'extra_allowance', inputId: 'empMeExtraAllowance', label: 'مساعدات إضافية' },
+  { key: 'social_security_entitlement', inputId: 'empMeSocialSecurityEntitlement', label: 'مستحقات الضمان الاجتماعي' },
+  { key: 'sales_commission', inputId: 'empMeSalesCommission', label: 'عمولة مبيعات' }
+];
+
+const EMP_ME_DEDUCTION_FIELDS: Array<{ key: string; inputId: string; label: string }> = [
+  { key: 'deduction_social_security', inputId: 'empMeDeductionSocialSecurity', label: 'الضمان الاجتماعي' },
+  { key: 'deduction_advances', inputId: 'empMeDeductionAdvances', label: 'المسحوبات ( السلف )' },
+  { key: 'deduction_incomplete_hours', inputId: 'empMeDeductionIncompleteHours', label: 'ساعات عمل غير مكتملة' }
+];
+
+let currentEmployeeMonthlyEntitlements: any[] = [];
+let activeEmployeeMonthlyEntYear: number = new Date().getFullYear();
+let activeEmployeeMonthlyEntMonth: number = new Date().getMonth() + 1;
+let activeEmployeeMonthlyEntViewMode: 'single' | 'annual' = 'single';
+
+function computeMonthlyEntitlementTotals(rec: any) {
+  let earnings = 0;
+  let deductions = 0;
+  let hasAnyValue = false;
+  EMP_ME_EARNING_FIELDS.forEach(f => {
+    const v = Math.max(0, Number(rec?.[f.key] || 0));
+    if (v > 0) hasAnyValue = true;
+    earnings += v;
+  });
+  EMP_ME_DEDUCTION_FIELDS.forEach(f => {
+    const v = Math.max(0, Number(rec?.[f.key] || 0));
+    if (v > 0) hasAnyValue = true;
+    deductions += v;
+  });
+  earnings = Math.round(earnings * 100) / 100;
+  deductions = Math.round(deductions * 100) / 100;
+  const net = Math.round((earnings - deductions) * 100) / 100;
+  return { earnings, deductions, net, hasAnyValue };
+}
+
+function getEmployeeMonthlyEntitlementRecord(year: number, month: number) {
+  return currentEmployeeMonthlyEntitlements.find(
+    r => Number(r.ent_year) === Number(year) && Number(r.ent_month) === Number(month)
+  ) || null;
+}
+
+function renderEmployeeMonthlyEntMonthsBar() {
+  const bar = document.getElementById('empMonthlyEntMonthsBar');
+  if (!bar) return;
+
+  bar.innerHTML = EMP_MONTHLY_ENT_MONTHS.map(m => {
+    const rec = getEmployeeMonthlyEntitlementRecord(activeEmployeeMonthlyEntYear, m.num);
+    const totals = computeMonthlyEntitlementTotals(rec);
+    const isActive = m.num === activeEmployeeMonthlyEntMonth;
+    const classes = [
+      'emp-me-month-btn',
+      isActive ? 'active' : '',
+      totals.hasAnyValue ? 'has-data' : ''
+    ].filter(Boolean).join(' ');
+    const valText = totals.hasAnyValue ? formatWageDecimals(totals.net, 2) : '—';
+    const valClass = totals.hasAnyValue ? 'emp-me-month-val' : 'emp-me-month-val is-empty';
+    return `
+      <button type="button" class="${classes}" onclick="selectEmployeeMonthlyEntMonth(${m.num})">
+        <span class="emp-me-month-name">${m.pad} - ${m.name}</span>
+        <span class="${valClass}">${valText}</span>
+      </button>
+    `;
+  }).join('');
+}
+
+function recalcActiveEmployeeMonthlyEntitlementUI() {
+  let earnings = 0;
+  EMP_ME_EARNING_FIELDS.forEach(f => {
+    const input = document.getElementById(f.inputId) as HTMLInputElement | null;
+    const v = Math.max(0, parseFloat(input?.value || '0') || 0);
+    earnings += v;
+  });
+  let deductions = 0;
+  EMP_ME_DEDUCTION_FIELDS.forEach(f => {
+    const input = document.getElementById(f.inputId) as HTMLInputElement | null;
+    const v = Math.max(0, parseFloat(input?.value || '0') || 0);
+    deductions += v;
+  });
+
+  earnings = Math.round(earnings * 100) / 100;
+  deductions = Math.round(deductions * 100) / 100;
+  const net = Math.round((earnings - deductions) * 100) / 100;
+
+  const earnEl = document.getElementById('empMeSubtotalEarnings');
+  const dedEl = document.getElementById('empMeSubtotalDeductions');
+  const netEl = document.getElementById('empMeNetTotal');
+  const pillEl = document.getElementById('empMonthlyEntNetPill');
+
+  if (earnEl) earnEl.textContent = formatWageDecimals(earnings, 2);
+  if (dedEl) dedEl.textContent = formatWageDecimals(deductions, 2);
+  if (netEl) {
+    netEl.textContent = formatWageDecimals(net, 2);
+    netEl.style.color = net < 0 ? '#dc2626' : '#1e3a8a';
+  }
+  const monthMeta = EMP_MONTHLY_ENT_MONTHS.find(m => m.num === activeEmployeeMonthlyEntMonth);
+  if (pillEl) {
+    pillEl.textContent = `صافي ${monthMeta ? monthMeta.name : 'الشهر'}: ${formatWageDecimals(net, 2)}`;
+  }
+}
+(window as any).recalcActiveEmployeeMonthlyEntitlementUI = recalcActiveEmployeeMonthlyEntitlementUI;
+
+function populateActiveEmployeeMonthlyEntitlementForm() {
+  const rec = getEmployeeMonthlyEntitlementRecord(activeEmployeeMonthlyEntYear, activeEmployeeMonthlyEntMonth);
+  const allFields = [...EMP_ME_EARNING_FIELDS, ...EMP_ME_DEDUCTION_FIELDS];
+  allFields.forEach(f => {
+    const input = document.getElementById(f.inputId) as HTMLInputElement | null;
+    if (!input) return;
+    const val = Number(rec?.[f.key] || 0);
+    input.value = val > 0 ? val.toFixed(2) : '';
+  });
+
+  const monthMeta = EMP_MONTHLY_ENT_MONTHS.find(m => m.num === activeEmployeeMonthlyEntMonth);
+  const labelEl = document.getElementById('empMonthlyEntActiveLabel');
+  if (labelEl && monthMeta) {
+    labelEl.textContent = `شهر ${monthMeta.pad} - ${monthMeta.name} ${activeEmployeeMonthlyEntYear}`;
+  }
+
+  recalcActiveEmployeeMonthlyEntitlementUI();
+}
+
+function renderEmployeeMonthlyEntAnnualTable() {
+  const thead = document.getElementById('empMonthlyEntAnnualHead');
+  const tbody = document.getElementById('empMonthlyEntAnnualBody');
+  if (!thead || !tbody) return;
+
+  thead.innerHTML = `
+    <tr>
+      <th style="text-align: right; min-width: 220px; background: #1e3a5f !important; color: #fff !important;">البند (${activeEmployeeMonthlyEntYear})</th>
+      ${EMP_MONTHLY_ENT_MONTHS.map(m => `
+        <th style="cursor: pointer; background: ${m.num === activeEmployeeMonthlyEntMonth ? '#0f766e' : '#334155'} !important; color: #fff !important;" onclick="selectEmployeeMonthlyEntMonth(${m.num})" title="انقر لتعديل شهر ${m.name}">
+          ${m.pad}<br><span style="font-size: 7.5pt; font-weight: 600;">${m.name}</span>
+        </th>
+      `).join('')}
+      <th style="background: #065f46 !important; color: #fff !important; min-width: 90px;">الإجمالي السنوي</th>
+    </tr>
+  `;
+
+  const monthRecords = EMP_MONTHLY_ENT_MONTHS.map(m => getEmployeeMonthlyEntitlementRecord(activeEmployeeMonthlyEntYear, m.num));
+  const rowsHtml: string[] = [];
+
+  rowsHtml.push(`
+    <tr>
+      <td colspan="14" style="text-align: right; direction: rtl; background: #e2e8f0; color: #1e3a5f; font-weight: 900; padding: 0.45rem 0.75rem;">تفصيل الأجور (بالدينار الأردني)</td>
+    </tr>
+  `);
+
+  EMP_ME_EARNING_FIELDS.forEach(f => {
+    let rowTotal = 0;
+    const cells = monthRecords.map(rec => {
+      const v = Math.max(0, Number(rec?.[f.key] || 0));
+      rowTotal += v;
+      return `<td style="color: ${v > 0 ? '#0f766e' : '#94a3b8'}; font-weight: ${v > 0 ? '700' : '500'};">${v > 0 ? formatWageDecimals(v, 2) : '—'}</td>`;
+    }).join('');
+    rowsHtml.push(`
+      <tr>
+        <td class="emp-me-annual-label">${f.label}</td>
+        ${cells}
+        <td style="font-weight: 800; color: #065f46; background: #f0fdf4;">${formatWageDecimals(rowTotal, 2)}</td>
+      </tr>
+    `);
+  });
+
+  // صف إجمالي تفصيل الأجور لكل شهر
+  let yearTotalEarnings = 0;
+  const earnSubtotalCells = monthRecords.map(rec => {
+    const t = computeMonthlyEntitlementTotals(rec).earnings;
+    yearTotalEarnings += t;
+    return `<td style="font-weight: 900; color: #065f46; background: #ecfdf5;">${formatWageDecimals(t, 2)}</td>`;
+  }).join('');
+  rowsHtml.push(`
+    <tr>
+      <td class="emp-me-annual-label" style="background: #ecfdf5; color: #065f46; font-weight: 900;">إجمالي تفصيل الأجور</td>
+      ${earnSubtotalCells}
+      <td style="font-weight: 900; color: #065f46; background: #d1fae5;">${formatWageDecimals(yearTotalEarnings, 2)}</td>
+    </tr>
+  `);
+
+  rowsHtml.push(`
+    <tr>
+      <td colspan="14" style="text-align: right; direction: rtl; background: #fee2e2; color: #7f1d1d; font-weight: 900; padding: 0.45rem 0.75rem;">اقتطاعات الراتب (بالدينار الأردني)</td>
+    </tr>
+  `);
+
+  EMP_ME_DEDUCTION_FIELDS.forEach(f => {
+    let rowTotal = 0;
+    const cells = monthRecords.map(rec => {
+      const v = Math.max(0, Number(rec?.[f.key] || 0));
+      rowTotal += v;
+      return `<td style="color: ${v > 0 ? '#b91c1c' : '#94a3b8'}; font-weight: ${v > 0 ? '700' : '500'};">${v > 0 ? formatWageDecimals(v, 2) : '—'}</td>`;
+    }).join('');
+    rowsHtml.push(`
+      <tr>
+        <td class="emp-me-annual-label">${f.label}</td>
+        ${cells}
+        <td style="font-weight: 800; color: #991b1b; background: #fef2f2;">${formatWageDecimals(rowTotal, 2)}</td>
+      </tr>
+    `);
+  });
+
+  // صف إجمالي الاقتطاعات
+  let yearTotalDeductions = 0;
+  const dedSubtotalCells = monthRecords.map(rec => {
+    const t = computeMonthlyEntitlementTotals(rec).deductions;
+    yearTotalDeductions += t;
+    return `<td style="font-weight: 900; color: #991b1b; background: #fef2f2;">${formatWageDecimals(t, 2)}</td>`;
+  }).join('');
+  rowsHtml.push(`
+    <tr>
+      <td class="emp-me-annual-label" style="background: #fef2f2; color: #991b1b; font-weight: 900;">إجمالي اقتطاعات الراتب</td>
+      ${dedSubtotalCells}
+      <td style="font-weight: 900; color: #991b1b; background: #fecaca;">${formatWageDecimals(yearTotalDeductions, 2)}</td>
+    </tr>
+  `);
+
+  // صف صافي المستحقات لكل شهر
+  const yearTotalNet = Math.round((yearTotalEarnings - yearTotalDeductions) * 100) / 100;
+  const netCells = monthRecords.map(rec => {
+    const t = computeMonthlyEntitlementTotals(rec).net;
+    return `<td style="font-weight: 900; color: ${t < 0 ? '#dc2626' : '#1e3a8a'}; background: #eff6ff;">${formatWageDecimals(t, 2)}</td>`;
+  }).join('');
+  rowsHtml.push(`
+    <tr>
+      <td class="emp-me-annual-label" style="background: #eff6ff; color: #1e3a8a; font-weight: 900;">صافي المستحقات والأجور</td>
+      ${netCells}
+      <td style="font-weight: 900; color: ${yearTotalNet < 0 ? '#dc2626' : '#1e3a8a'}; background: #dbeafe;">${formatWageDecimals(yearTotalNet, 2)}</td>
+    </tr>
+  `);
+
+  tbody.innerHTML = rowsHtml.join('');
+}
+
+function setEmployeeMonthlyEntViewMode(mode: 'single' | 'annual') {
+  activeEmployeeMonthlyEntViewMode = mode === 'annual' ? 'annual' : 'single';
+  const singleView = document.getElementById('empMonthlyEntSingleView');
+  const annualView = document.getElementById('empMonthlyEntAnnualView');
+  const btnSingle = document.getElementById('btnEmpMeViewSingle');
+  const btnAnnual = document.getElementById('btnEmpMeViewAnnual');
+
+  if (singleView) singleView.style.display = activeEmployeeMonthlyEntViewMode === 'single' ? 'block' : 'none';
+  if (annualView) annualView.style.display = activeEmployeeMonthlyEntViewMode === 'annual' ? 'block' : 'none';
+  if (btnSingle) btnSingle.className = activeEmployeeMonthlyEntViewMode === 'single' ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm';
+  if (btnAnnual) btnAnnual.className = activeEmployeeMonthlyEntViewMode === 'annual' ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm';
+
+  if (activeEmployeeMonthlyEntViewMode === 'annual') {
+    renderEmployeeMonthlyEntAnnualTable();
+  }
+}
+(window as any).setEmployeeMonthlyEntViewMode = setEmployeeMonthlyEntViewMode;
+
+function selectEmployeeMonthlyEntMonth(monthNum: number) {
+  const m = Math.max(1, Math.min(12, parseInt(String(monthNum), 10) || 1));
+  activeEmployeeMonthlyEntMonth = m;
+  renderEmployeeMonthlyEntMonthsBar();
+  populateActiveEmployeeMonthlyEntitlementForm();
+  if (activeEmployeeMonthlyEntViewMode === 'annual') {
+    setEmployeeMonthlyEntViewMode('single');
+  }
+}
+(window as any).selectEmployeeMonthlyEntMonth = selectEmployeeMonthlyEntMonth;
+
+function onEmployeeMonthlyEntYearChange() {
+  const yearEl = document.getElementById('empMonthlyEntYearFilter') as HTMLSelectElement | null;
+  activeEmployeeMonthlyEntYear = parseInt(yearEl?.value || String(new Date().getFullYear()), 10) || new Date().getFullYear();
+  renderEmployeeMonthlyEntMonthsBar();
+  populateActiveEmployeeMonthlyEntitlementForm();
+  if (activeEmployeeMonthlyEntViewMode === 'annual') {
+    renderEmployeeMonthlyEntAnnualTable();
+  }
+}
+(window as any).onEmployeeMonthlyEntYearChange = onEmployeeMonthlyEntYearChange;
+
+async function loadEmployeeMonthlyEntitlements(empId: any) {
+  try {
+    const now = new Date();
+    const curYear = now.getFullYear();
+    const curMonth = now.getMonth() + 1;
+    const yearEl = document.getElementById('empMonthlyEntYearFilter') as HTMLSelectElement | null;
+    if (yearEl && Array.from(yearEl.options).some(o => o.value === String(curYear))) {
+      yearEl.value = String(curYear);
+    }
+    activeEmployeeMonthlyEntYear = parseInt(yearEl?.value || String(curYear), 10) || curYear;
+    activeEmployeeMonthlyEntMonth = curMonth;
+    setEmployeeMonthlyEntViewMode('single');
+
+    const res = await fetch('/api/modules/employees/' + empId + '/monthly-entitlements');
+    if (!res.ok) throw new Error('تعذر جلب المستحقات الشهرية');
+    const rows = await res.json();
+    currentEmployeeMonthlyEntitlements = Array.isArray(rows) ? rows : [];
+  } catch (err) {
+    console.error('Error loading employee monthly entitlements:', err);
+    currentEmployeeMonthlyEntitlements = [];
+  }
+  renderEmployeeMonthlyEntMonthsBar();
+  populateActiveEmployeeMonthlyEntitlementForm();
+  renderEmployeeMonthlyEntAnnualTable();
+}
+(window as any).loadEmployeeMonthlyEntitlements = loadEmployeeMonthlyEntitlements;
+
+async function saveActiveEmployeeMonthlyEntitlement(showExplicitToast: boolean = false) {
+  if (!activeEmployeeDetailId) return;
+  const payload: any = {
+    ent_year: activeEmployeeMonthlyEntYear,
+    ent_month: activeEmployeeMonthlyEntMonth
+  };
+
+  const allFields = [...EMP_ME_EARNING_FIELDS, ...EMP_ME_DEDUCTION_FIELDS];
+  allFields.forEach(f => {
+    const input = document.getElementById(f.inputId) as HTMLInputElement | null;
+    const numVal = Math.max(0, Math.round((parseFloat(input?.value || '0') || 0) * 100) / 100);
+    payload[f.key] = numVal;
+    if (input && numVal > 0) {
+      input.value = numVal.toFixed(2);
+    }
+  });
+
+  recalcActiveEmployeeMonthlyEntitlementUI();
+
+  try {
+    const res = await fetch('/api/modules/employees/' + activeEmployeeDetailId + '/monthly-entitlements', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw new Error('تعذر حفظ مستحقات الشهر');
+    const saved = await res.json();
+
+    const idx = currentEmployeeMonthlyEntitlements.findIndex(
+      r => Number(r.ent_year) === Number(activeEmployeeMonthlyEntYear) && Number(r.ent_month) === Number(activeEmployeeMonthlyEntMonth)
+    );
+    if (idx >= 0) {
+      currentEmployeeMonthlyEntitlements[idx] = saved;
+    } else {
+      currentEmployeeMonthlyEntitlements.push(saved);
+    }
+
+    renderEmployeeMonthlyEntMonthsBar();
+    renderEmployeeMonthlyEntAnnualTable();
+
+    const monthMeta = EMP_MONTHLY_ENT_MONTHS.find(m => m.num === activeEmployeeMonthlyEntMonth);
+    const monthLabel = monthMeta ? `${monthMeta.name} ${activeEmployeeMonthlyEntYear}` : String(activeEmployeeMonthlyEntMonth);
+    notifyToastSafe(
+      showExplicitToast
+        ? `تم حفظ مستحقات وأجور شهر ${monthLabel} بنجاح!`
+        : `تم حفظ مستحقات شهر ${monthLabel} تلقائياً`
+    );
+  } catch (err) {
+    console.error('Error saving monthly entitlement:', err);
+    alert('حدث خطأ أثناء حفظ مستحقات وأجور الشهر');
+  }
+}
+(window as any).saveActiveEmployeeMonthlyEntitlement = saveActiveEmployeeMonthlyEntitlement;
+
+async function clearActiveEmployeeMonthlyEntitlement() {
+  const monthMeta = EMP_MONTHLY_ENT_MONTHS.find(m => m.num === activeEmployeeMonthlyEntMonth);
+  const monthLabel = monthMeta ? `${monthMeta.name} ${activeEmployeeMonthlyEntYear}` : String(activeEmployeeMonthlyEntMonth);
+  if (!confirm(`هل أنت متأكد من تفريغ كافة قيم مستحقات وأجور شهر ${monthLabel}؟`)) return;
+
+  const allFields = [...EMP_ME_EARNING_FIELDS, ...EMP_ME_DEDUCTION_FIELDS];
+  allFields.forEach(f => {
+    const input = document.getElementById(f.inputId) as HTMLInputElement | null;
+    if (input) input.value = '';
+  });
+  await saveActiveEmployeeMonthlyEntitlement(true);
+}
+(window as any).clearActiveEmployeeMonthlyEntitlement = clearActiveEmployeeMonthlyEntitlement;
 
 // ============================================================================
 // الإجازات السنوية وجدول كشف الإجازات لكل موظف

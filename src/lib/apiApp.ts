@@ -342,6 +342,23 @@ app.delete('/api/modules/employee-attendance/:attId', async (c) => {
   const attId = parseInt(c.req.param('attId'), 10);
   return c.json(await db.deleteEmployeeAttendance(attId));
 });
+app.get('/api/modules/employees/:id/monthly-entitlements', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    const year = c.req.query('year');
+    return c.json(await db.getEmployeeMonthlyEntitlements(id, year || null));
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر جلب المستحقات والأجور الشهرية' }, 400);
+  }
+});
+app.put('/api/modules/employees/:id/monthly-entitlements', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    return c.json(await db.upsertEmployeeMonthlyEntitlement(id, await c.req.json()));
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر حفظ المستحقات والأجور الشهرية' }, 400);
+  }
+});
 app.post('/api/modules/employees', async (c) => c.json(await db.createEmployee(await c.req.json()), 201));
 app.put('/api/modules/employees/:id', async (c) => c.json(await db.updateEmployee(parseInt(c.req.param('id'), 10), await c.req.json())));
 app.patch('/api/modules/employees/:id', async (c) => c.json(await db.updateEmployee(parseInt(c.req.param('id'), 10), await c.req.json())));
