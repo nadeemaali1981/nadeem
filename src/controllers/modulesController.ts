@@ -3071,16 +3071,10 @@ function computeEmployeeMonthlyEntitlementForMonth(year: number, month: number) 
     isTerminated && terminationDate && `${year}-${pad(month)}-01` > terminationDate
   );
 
-  // 1) تجميع ساعات ودقائق الدوام والعطل الرسمية من كشف الدوام خلال هذا الشهر فقط
-  let totalWorkMins = 0;
-  let totalHolidayMins = 0;
-  const attMap = getAttendanceByDateMap();
-  attMap.forEach((row: any, wd: string) => {
-    if (!wd.startsWith(monthPrefix)) return;
-    if (isTerminated && terminationDate && wd > terminationDate) return;
-    totalWorkMins += hoursToExactMinutes(row.final_work_hours);
-    totalHolidayMins += hoursToExactMinutes(row.holiday_hours);
-  });
+  // 1) تجميع ساعات ودقائق الدوام والعطل الرسمية من كشف الدوام خلال هذا الشهر مع تسوية نظام الـ 30 يوماً
+  const attMonthSummary = computeMonthlyAttendance30DaySummary(year, month);
+  const totalWorkMins = attMonthSummary.adjustedWorkMins;
+  const totalHolidayMins = attMonthSummary.totalHolidayMins;
 
   const regularMins = monthlyMinutesTarget > 0 ? Math.min(totalWorkMins, monthlyMinutesTarget) : totalWorkMins;
   const regularH = Math.floor(regularMins / 60);
@@ -3189,8 +3183,12 @@ function computeEmployeeMonthlyEntitlementForMonth(year: number, month: number) 
   );
   const hasAnyValue = Boolean(earnings > 0 || deductions > 0);
 
+  const adjHintSuffix = attMonthSummary.adjustmentMins !== 0
+    ? ` — بعد تسوية 30 يوماً (${formatSignedMinutesAsTime(attMonthSummary.adjustmentMins)} لشهر ${attMonthSummary.daysInMonth} يوماً)`
+    : '';
+
   const hints: Record<string, string> = {
-    month_hours_wage: `${regularH} ساعة × أجر الساعة (${formatWageDecimals(rates.hourlyWage, 2)})`,
+    month_hours_wage: `${regularH} ساعة × أجر الساعة (${formatWageDecimals(rates.hourlyWage, 2)})${adjHintSuffix}`,
     month_minutes_wage: `${regularM} دقيقة × أجر الدقيقة (${formatWageDecimals(rates.minuteWage, 2)})`,
     overtime_hours_amount: overtimeH > 0
       ? `${overtimeH} ساعة إضافية فوق ${monthlyHoursTarget} ساعة × ${formatWageDecimals(rates.overtimeHourly, 2)}`
@@ -4249,9 +4247,120 @@ function getFilteredEmployeeAttendanceRows(): any[] {
   return rows;
 }
 
+function formatSignedMinutesAsTime(mins: number): string {
+  const m = Math.round(Number(mins) || 0);
+  if (m === 0) return '00:00';
+  const sign = m > 0 ? '+' : '−';
+  return `${sign}${formatHoursAsTime(Math.abs(m) / 60)}`;
+}
+
+// احتساب ملخص الدوام الشهري وفق قاعدة نظام الـ 30 يوماً (قانون العمل):
+// - 31 يوماً ← خصم يوم (−ساعات العمل اليومية المقررة)
+// - 28 يوماً ← إضافة يومين (+2 × ساعات العمل اليومية المقررة)
+// - 29 يوماً ← إضافة يوم (+ساعات العمل اليومية المقررة)
+// - 30 يوماً ← بدون تعديل
+// - يُشترط أن يكون الدوام مثبّتاً من بداية الشهر (اليوم 1 أو 2 كحد أقصى) حتى نهايته؛
+//   أما إذا بدأ الموظف بتسجيل الدخول بعد يومين أو أكثر من بداية الشهر (اليوم 3 فأكثر) فيُعد مستجداً ولا تُطبّق التسوية في ذلك الشهر.
+function computeMonthlyAttendance30DaySummary(year: number, month: number) {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const monthPrefix = `${year}-${pad(month)}-`;
+  const monthEndIso = `${year}-${pad(month)}-${pad(daysInMonth)}`;
+
+  const emp = currentEmployeesList.find(item => Number(item.id) === Number(activeEmployeeDetailId));
+  const dailyHours = emp && emp.daily_working_hours !== undefined && emp.daily_working_hours !== null && emp.daily_working_hours !== ''
+    ? Math.max(0, Number(emp.daily_working_hours))
+    : 8;
+
+  const { isTerminated, terminationDate } = getActiveEmployeeAttendanceCutoff();
+  const attMap = getAttendanceByDateMap();
+
+  let rawWorkMins = 0;
+  let totalHolidayMins = 0;
+  let workedDaysCount = 0;
+  let firstActivityDay: number | null = null;
+  let lastActivityDay: number | null = null;
+
+  for (let d = 1; d <= daysInMonth; d++) {
+    const iso = `${monthPrefix}${pad(d)}`;
+    if (isTerminated && terminationDate && iso > terminationDate) break;
+    const row = attMap.get(iso);
+    if (!row) continue;
+
+    const fMins = hoursToExactMinutes(row.final_work_hours);
+    const hMins = hoursToExactMinutes(row.holiday_hours);
+    const hasCheckIn = Boolean(String(row.check_in || '').trim());
+    const hasLeave = Boolean(String(row.leave_status || '').trim());
+
+    rawWorkMins += fMins;
+    totalHolidayMins += hMins;
+    if (hasCheckIn || fMins > 0) workedDaysCount++;
+
+    if (hasCheckIn || fMins > 0 || hasLeave) {
+      if (firstActivityDay === null) firstActivityDay = d;
+      lastActivityDay = d;
+    }
+  }
+
+  const hasActivity = rawWorkMins > 0 && firstActivityDay !== null && lastActivityDay !== null;
+  const startedAtBeginning = firstActivityDay !== null && firstActivityDay <= 2;
+  const reachedEndOfMonth = lastActivityDay !== null && lastActivityDay >= (daysInMonth - 1);
+  const terminatedMidMonth = Boolean(isTerminated && terminationDate && terminationDate < monthEndIso);
+
+  const isEligible = hasActivity && startedAtBeginning && reachedEndOfMonth && !terminatedMidMonth;
+  const adjustmentDays = isEligible ? (30 - daysInMonth) : 0;
+  const adjustmentMins = Math.round(adjustmentDays * dailyHours * 60);
+  const adjustedWorkMins = Math.max(0, rawWorkMins + adjustmentMins);
+
+  let statusNote = '';
+  if (isEligible) {
+    if (daysInMonth === 31) {
+      statusNote = `تسوية نظام 30 يوماً (شهر 31 يوماً): خصم يوم واحد (${formatSignedMinutesAsTime(adjustmentMins)})`;
+    } else if (daysInMonth === 28) {
+      statusNote = `تسوية نظام 30 يوماً (شهر 28 يوماً): إضافة يومين (${formatSignedMinutesAsTime(adjustmentMins)})`;
+    } else if (daysInMonth === 29) {
+      statusNote = `تسوية نظام 30 يوماً (شهر 29 يوماً): إضافة يوم واحد (${formatSignedMinutesAsTime(adjustmentMins)})`;
+    } else {
+      statusNote = `شهر 30 يوماً — بدون تسوية`;
+    }
+  } else if (hasActivity) {
+    if (!startedAtBeginning && firstActivityDay !== null) {
+      statusNote = `مستجد في هذا الشهر (بدأ الدوام في اليوم ${firstActivityDay}) — لا تُطبّق تسوية الـ 30 يوماً وتبدأ من الشهر التالي`;
+    } else if (terminatedMidMonth) {
+      statusNote = `منقطع خلال الشهر (${terminationDate}) — لا تُطبّق تسوية الـ 30 يوماً`;
+    } else if (!reachedEndOfMonth) {
+      statusNote = `الشهر غير مكتمل حتى آخر يوم (آخر يوم مثبّت: ${lastActivityDay} من ${daysInMonth}) — لا تُطبّق تسوية الـ 30 يوماً بعد`;
+    }
+  }
+
+  return {
+    year,
+    month,
+    daysInMonth,
+    dailyHours,
+    rawWorkMins,
+    totalHolidayMins,
+    workedDaysCount,
+    firstActivityDay,
+    lastActivityDay,
+    hasActivity,
+    startedAtBeginning,
+    reachedEndOfMonth,
+    terminatedMidMonth,
+    isEligible,
+    adjustmentDays,
+    adjustmentMins,
+    adjustedWorkMins,
+    statusNote
+  };
+}
+(window as any).computeMonthlyAttendance30DaySummary = computeMonthlyAttendance30DaySummary;
+
 function updateEmployeeAttendanceSummaryUI(precomputedRows?: any[]) {
   const rows = precomputedRows || getFilteredEmployeeAttendanceRows();
   const year = getSelectedAttendanceYear();
+  const monthEl = document.getElementById('empAttendanceMonthFilter') as HTMLSelectElement | null;
+  const monthFilter = String(monthEl?.value || 'all').trim();
   const { isTerminated, terminationDate } = getActiveEmployeeAttendanceCutoff();
 
   let sumHolidayMins = 0;
@@ -4275,8 +4384,39 @@ function updateEmployeeAttendanceSummaryUI(precomputedRows?: any[]) {
     if (String(r.check_in || '').trim() || fMins > 0) workedDaysCount++;
   });
 
+  // احتساب تسوية نظام الـ 30 يوماً للشهر المحدد أو لكافة أشهر السنة المعروضة
+  let totalAdjustmentMins = 0;
+  let adjustmentSummaryText = '';
+  let showAdjustmentNoteRow = false;
+
+  if (monthFilter !== 'all' && /^\d{2}$/.test(monthFilter)) {
+    const mNum = parseInt(monthFilter, 10);
+    const mSum = computeMonthlyAttendance30DaySummary(year, mNum);
+    totalAdjustmentMins = mSum.adjustmentMins;
+    adjustmentSummaryText = mSum.statusNote;
+    showAdjustmentNoteRow = Boolean(mSum.hasActivity && (mSum.adjustmentMins !== 0 || (mSum.daysInMonth !== 30 && mSum.statusNote)));
+  } else {
+    let adjustedMonthsCount = 0;
+    const parts: string[] = [];
+    for (let m = 1; m <= 12; m++) {
+      const mSum = computeMonthlyAttendance30DaySummary(year, m);
+      if (mSum.adjustmentMins !== 0) {
+        totalAdjustmentMins += mSum.adjustmentMins;
+        adjustedMonthsCount++;
+        const mMeta = EMP_MONTHLY_ENT_MONTHS.find(x => x.num === m);
+        parts.push(`${mMeta ? mMeta.name : m} (${formatSignedMinutesAsTime(mSum.adjustmentMins)})`);
+      }
+    }
+    if (adjustedMonthsCount > 0) {
+      showAdjustmentNoteRow = true;
+      adjustmentSummaryText = `تسوية نظام 30 يوماً للأشهر المكتملة (${adjustedMonthsCount} شهر): ${parts.join(' ، ')}`;
+    }
+  }
+
+  const adjustedFinalMins = Math.max(0, sumFinalMins + totalAdjustmentMins);
+
   const pillEl = document.getElementById('empAttendanceTotalHoursPill');
-  if (pillEl) pillEl.textContent = `${formatHoursAsTime(sumFinalMins / 60)} ساعة`;
+  if (pillEl) pillEl.textContent = `${formatHoursAsTime(adjustedFinalMins / 60)} ساعة`;
 
   const rangeInfoEl = document.getElementById('empAttendanceRangeInfo');
   if (rangeInfoEl) {
@@ -4296,9 +4436,31 @@ function updateEmployeeAttendanceSummaryUI(precomputedRows?: any[]) {
     if (rows.length === 0) {
       tfoot.innerHTML = '';
     } else {
+      const adjColor = totalAdjustmentMins < 0 ? '#b91c1c' : totalAdjustmentMins > 0 ? '#047857' : '#92400e';
+      const adjBg = totalAdjustmentMins < 0 ? '#fef2f2' : totalAdjustmentMins > 0 ? '#ecfdf5' : '#fffbeb';
+      const adjRowHtml = showAdjustmentNoteRow
+        ? `
+          <tr style="background: ${adjBg}; font-weight: 800;">
+            <td colspan="11" style="text-align: right; color: ${adjColor}; padding-right: 0.9rem;">⚖️ ${escapeHtml(adjustmentSummaryText)}</td>
+            <td style="text-align: center; color: ${adjColor}; direction: ltr; font-weight: 900;">${formatSignedMinutesAsTime(totalAdjustmentMins)}</td>
+            <td colspan="2" style="text-align: center; font-size: 0.78rem; color: ${adjColor};">قاعدة 30 يوماً</td>
+          </tr>
+        `
+        : '';
+
+      const finalApprovedRowHtml = totalAdjustmentMins !== 0
+        ? `
+          <tr style="background: #eff6ff; font-weight: 900; border-top: 2px solid #1e3a5f;">
+            <td colspan="11" style="text-align: right; color: #1e3a8a; padding-right: 0.9rem;">✅ الإجمالي النهائي المعتمد لساعات العمل (بعد تسوية نظام 30 يوماً)</td>
+            <td style="text-align: center; color: #1e3a8a; background: #dbeafe; direction: ltr; font-size: 10.5pt;">${formatHoursAsTime(adjustedFinalMins / 60)}</td>
+            <td colspan="2"></td>
+          </tr>
+        `
+        : '';
+
       tfoot.innerHTML = `
         <tr style="background: #f1f5f9; font-weight: 800;">
-          <td colspan="5" style="text-align: center; color: #1e293b;">الإجمالي (${rows.length} يوم | دوام فعلي: ${workedDaysCount} يوم)</td>
+          <td colspan="5" style="text-align: center; color: #1e293b;">الإجمالي الفعلي (${rows.length} يوم | دوام فعلي: ${workedDaysCount} يوم)</td>
           <td style="text-align: center; color: #0284c7;">${holidayDaysCount} يوم</td>
           <td style="text-align: center; color: #b45309;">${leaveDaysCount} يوم</td>
           <td style="text-align: center; color: #0284c7; direction: ltr;">${formatHoursAsTime(sumHolidayMins / 60)}</td>
@@ -4308,6 +4470,8 @@ function updateEmployeeAttendanceSummaryUI(precomputedRows?: any[]) {
           <td style="text-align: center; color: #065f46; background: #ecfdf5; direction: ltr;">${formatHoursAsTime(sumFinalMins / 60)}</td>
           <td colspan="2"></td>
         </tr>
+        ${adjRowHtml}
+        ${finalApprovedRowHtml}
       `;
     }
   }
