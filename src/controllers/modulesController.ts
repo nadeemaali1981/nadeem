@@ -2464,6 +2464,7 @@ async function saveEmployeeEntitlements(showExplicitToast: boolean = false) {
       target.social_security_status = updated?.social_security_status || socialStatusVal;
     }
     applyEmployeesFilters();
+    refreshMonthlyEntitlementSocialStatusUI();
     notifyToastSafe(showExplicitToast ? 'تم حفظ بيانات الراتب والأجور بنجاح!' : 'تم تحديث بيانات الراتب والأجور وحفظها تلقائياً');
   } catch (err) {
     console.error('Error saving employee entitlements:', err);
@@ -2650,16 +2651,293 @@ async function openEmployeeDetailPage(empId: any, preserveCollapseState: boolean
   if (dTo) dTo.value = '';
   if (dSearch) dSearch.value = '';
 
-  // Load Files, Monthly Entitlements, Annual Leaves, Attendance & Transactions Statement for this employee in parallel
+  // Load Files, Social Security History, Monthly Entitlements, Annual Leaves, Attendance & Transactions Statement for this employee in parallel
   await Promise.all([
     loadEmployeeDetailFiles(emp.id),
+    loadEmployeeSocialSecurityHistory(emp.id),
     loadEmployeeMonthlyEntitlements(emp.id),
     loadEmployeeLeaves(emp.id),
     loadEmployeeAttendance(emp.id),
     loadEmployeeTransactions(emp.id, emp.name)
   ]);
+  refreshMonthlyEntitlementSocialStatusUI();
 }
 (window as any).openEmployeeDetailPage = openEmployeeDetailPage;
+
+// ============================================================================
+// سجل تغييرات حالة الضمان الاجتماعي (من تاريخ ← الحالة الجديدة) وربطه بالأشهر الـ 12
+// ============================================================================
+let currentEmployeeSocialSecurityHistory: any[] = [];
+
+function getSocialSecurityStatusCssClass(status: string): string {
+  const s = String(status || '').trim();
+  if (s === 'مسجّل مدفوع') return 'ss-paid';
+  if (s === 'مسجّل') return 'ss-reg';
+  return 'ss-new';
+}
+
+function getSocialSecuritySelectInlineStyle(status: string): string {
+  const s = String(status || '').trim();
+  if (s === 'مسجّل مدفوع') return 'color: #065f46; background-color: #ecfdf5; border-color: #6ee7b7;';
+  if (s === 'مسجّل') return 'color: #1e40af; background-color: #eff6ff; border-color: #93c5fd;';
+  return 'color: #92400e; background-color: #fffbeb; border-color: #fcd34d;';
+}
+
+function subtractOneDayIso(isoDate: string): string {
+  const s = String(isoDate || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return '';
+  const [y, m, d] = s.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  dt.setUTCDate(dt.getUTCDate() - 1);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}`;
+}
+
+function getSortedSocialSecurityHistory(): any[] {
+  return [...currentEmployeeSocialSecurityHistory].sort((a, b) => {
+    const da = String(a?.effective_date || '9999-99-99').trim();
+    const db = String(b?.effective_date || '9999-99-99').trim();
+    if (da !== db) return da.localeCompare(db);
+    return Number(a?.id || 0) - Number(b?.id || 0);
+  });
+}
+
+function resolveEmployeeSocialSecurityStatusForMonth(year: number, month: number): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const monthEndIso = `${year}-${pad(month)}-${pad(lastDay)}`;
+
+  const sorted = getSortedSocialSecurityHistory();
+  let matched: any = null;
+  for (const row of sorted) {
+    const eff = String(row?.effective_date || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(eff) && eff <= monthEndIso) {
+      matched = row;
+    }
+  }
+  if (matched && matched.status) {
+    return String(matched.status).trim();
+  }
+  const mainSelect = document.getElementById('empEntSocialStatus') as HTMLSelectElement | null;
+  if (mainSelect && mainSelect.value) return mainSelect.value;
+  const emp = currentEmployeesList.find(item => Number(item.id) === Number(activeEmployeeDetailId));
+  return String(emp?.social_security_status || 'مستجد').trim() || 'مستجد';
+}
+(window as any).resolveEmployeeSocialSecurityStatusForMonth = resolveEmployeeSocialSecurityStatusForMonth;
+
+function syncMainSocialSecurityDropdownFromHistory(syncedStatus?: string | null) {
+  if (!syncedStatus) return;
+  const selectEl = document.getElementById('empEntSocialStatus') as HTMLSelectElement | null;
+  if (selectEl) {
+    selectEl.value = syncedStatus;
+    styleSocialSecurityStatusSelect(selectEl);
+  }
+  const target = currentEmployeesList.find(item => Number(item.id) === Number(activeEmployeeDetailId));
+  if (target) {
+    target.social_security_status = syncedStatus;
+  }
+}
+
+function refreshMonthlyEntitlementSocialStatusUI() {
+  renderEmployeeMonthlyEntMonthsBar();
+  const badgeEl = document.getElementById('empMonthlyEntSocialBadge');
+  if (badgeEl) {
+    const st = resolveEmployeeSocialSecurityStatusForMonth(activeEmployeeMonthlyEntYear, activeEmployeeMonthlyEntMonth);
+    badgeEl.textContent = `حالة الضمان: ${st}`;
+    badgeEl.className = `emp-ss-pill ${getSocialSecurityStatusCssClass(st)}`;
+  }
+  renderEmployeeMonthlyEntAnnualTable();
+}
+
+function renderEmployeeSocialSecurityHistoryTable() {
+  const tbody = document.getElementById('empSocialSecurityHistoryBody');
+  const countBadge = document.getElementById('empSsHistoryCountBadge');
+  const sorted = getSortedSocialSecurityHistory();
+
+  if (countBadge) {
+    countBadge.textContent = sorted.length === 0
+      ? 'لا توجد تغييرات'
+      : sorted.length === 1
+        ? 'تغيير واحد'
+        : `${sorted.length} تغييرات`;
+  }
+  if (!tbody) return;
+
+  if (sorted.length === 0) {
+    tbody.innerHTML = `
+      <tr>
+        <td colspan="5" style="text-align: center; padding: 0.85rem; color: #94a3b8; font-weight: 600;">
+          لا توجد تغييرات مسجلة حالياً — تُطبّق «حالة الضمان» الأساسية أعلاه على جميع الأشهر.
+        </td>
+      </tr>
+    `;
+    return;
+  }
+
+  tbody.innerHTML = sorted.map((row, idx) => {
+    const nextRow = sorted[idx + 1];
+    const eff = String(row.effective_date || '').trim();
+    let periodHtml = '<span style="color:#94a3b8;">—</span>';
+    if (eff) {
+      if (nextRow && nextRow.effective_date) {
+        const endIso = subtractOneDayIso(String(nextRow.effective_date));
+        periodHtml = `<span style="font-size: 0.8rem; font-weight: 700; color: #475569; direction: ltr; display: inline-block;">${escapeHtml(eff)} → ${escapeHtml(endIso || nextRow.effective_date)}</span>`;
+      } else {
+        periodHtml = `<span style="font-size: 0.8rem; font-weight: 800; color: #065f46; background: #ecfdf5; border: 1px solid #a7f3d0; padding: 2px 8px; border-radius: 999px;">من ${escapeHtml(eff)} ← مستمر (الحالية)</span>`;
+      }
+    }
+    const st = String(row.status || 'مستجد').trim();
+    const selStyle = getSocialSecuritySelectInlineStyle(st);
+
+    return `
+      <tr>
+        <td style="text-align: center;">
+          <input type="date" id="empSsHistDate_${row.id}" class="form-input" value="${escapeHtml(eff)}" onchange="updateEmployeeSocialSecurityHistoryRow(${row.id})" style="height: 31px; font-weight: 700; text-align: center;">
+        </td>
+        <td style="text-align: center;">
+          <select id="empSsHistStatus_${row.id}" class="form-input" onchange="updateEmployeeSocialSecurityHistoryRow(${row.id})" style="height: 31px; font-weight: 800; text-align: center; ${selStyle}">
+            <option value="مستجد" ${st === 'مستجد' ? 'selected' : ''}>مستجد</option>
+            <option value="مسجّل" ${st === 'مسجّل' ? 'selected' : ''}>مسجّل</option>
+            <option value="مسجّل مدفوع" ${st === 'مسجّل مدفوع' ? 'selected' : ''}>مسجّل مدفوع</option>
+          </select>
+        </td>
+        <td style="text-align: center;">${periodHtml}</td>
+        <td>
+          <input type="text" id="empSsHistNotes_${row.id}" class="form-input" value="${escapeHtml(row.notes || '')}" placeholder="ملاحظة اختيارية..." onchange="updateEmployeeSocialSecurityHistoryRow(${row.id})" style="height: 31px;">
+        </td>
+        <td style="text-align: center;">
+          <button type="button" class="btn-del-row" title="حذف هذا التغيير" onclick="deleteEmployeeSocialSecurityHistoryRow(${row.id})">✕</button>
+        </td>
+      </tr>
+    `;
+  }).join('');
+}
+
+async function loadEmployeeSocialSecurityHistory(empId: any) {
+  try {
+    const res = await fetch('/api/modules/employees/' + empId + '/social-security-history');
+    if (!res.ok) throw new Error('تعذر جلب سجل تغييرات حالة الضمان');
+    const rows = await res.json();
+    currentEmployeeSocialSecurityHistory = Array.isArray(rows) ? rows : [];
+  } catch (err) {
+    console.error('Error loading social security history:', err);
+    currentEmployeeSocialSecurityHistory = [];
+  }
+  renderEmployeeSocialSecurityHistoryTable();
+}
+(window as any).loadEmployeeSocialSecurityHistory = loadEmployeeSocialSecurityHistory;
+
+async function addEmployeeSocialSecurityHistoryRow() {
+  if (!activeEmployeeDetailId) return;
+  const sorted = getSortedSocialSecurityHistory();
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  let defaultDate = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-01`;
+  let defaultStatus = (document.getElementById('empEntSocialStatus') as HTMLSelectElement | null)?.value || 'مستجد';
+
+  if (sorted.length > 0) {
+    const last = sorted[sorted.length - 1];
+    const lastDate = String(last.effective_date || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(lastDate)) {
+      const [ly, lm] = lastDate.split('-').map(Number);
+      const nextMonth = lm === 12 ? 1 : lm + 1;
+      const nextYear = lm === 12 ? ly + 1 : ly;
+      defaultDate = `${nextYear}-${pad(nextMonth)}-01`;
+    }
+    if (last.status === 'مستجد') defaultStatus = 'مسجّل مدفوع';
+    else if (last.status === 'مسجّل مدفوع') defaultStatus = 'مسجّل';
+    else defaultStatus = 'مسجّل';
+  }
+
+  try {
+    const res = await fetch('/api/modules/employees/' + activeEmployeeDetailId + '/social-security-history', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        effective_date: defaultDate,
+        status: defaultStatus,
+        notes: ''
+      })
+    });
+    if (!res.ok) throw new Error('تعذر إضافة تغيير حالة الضمان');
+    const created = await res.json();
+    currentEmployeeSocialSecurityHistory.push(created);
+    if (created?.synced_current_status) {
+      syncMainSocialSecurityDropdownFromHistory(created.synced_current_status);
+    }
+    renderEmployeeSocialSecurityHistoryTable();
+    refreshMonthlyEntitlementSocialStatusUI();
+    notifyToastSafe('تمت إضافة سطر تغيير حالة الضمان بنجاح');
+  } catch (err) {
+    console.error('Error adding social security history row:', err);
+    alert('حدث خطأ أثناء إضافة تغيير حالة الضمان');
+  }
+}
+(window as any).addEmployeeSocialSecurityHistoryRow = addEmployeeSocialSecurityHistoryRow;
+
+async function updateEmployeeSocialSecurityHistoryRow(histId: number) {
+  const dateEl = document.getElementById(`empSsHistDate_${histId}`) as HTMLInputElement | null;
+  const statusEl = document.getElementById(`empSsHistStatus_${histId}`) as HTMLSelectElement | null;
+  const notesEl = document.getElementById(`empSsHistNotes_${histId}`) as HTMLInputElement | null;
+  const effectiveDate = String(dateEl?.value || '').trim();
+  const status = String(statusEl?.value || 'مستجد').trim();
+  const notes = String(notesEl?.value || '').trim();
+
+  if (!effectiveDate) {
+    alert('يرجى تحديد تاريخ سريان الحالة');
+    return;
+  }
+
+  try {
+    const res = await fetch('/api/modules/employee-social-security-history/' + histId, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        effective_date: effectiveDate,
+        status,
+        notes
+      })
+    });
+    if (!res.ok) throw new Error('تعذر تحديث سجل حالة الضمان');
+    const updated = await res.json();
+    const idx = currentEmployeeSocialSecurityHistory.findIndex(r => Number(r.id) === Number(histId));
+    if (idx >= 0) {
+      currentEmployeeSocialSecurityHistory[idx] = updated;
+    }
+    if (updated?.synced_current_status) {
+      syncMainSocialSecurityDropdownFromHistory(updated.synced_current_status);
+    }
+    renderEmployeeSocialSecurityHistoryTable();
+    refreshMonthlyEntitlementSocialStatusUI();
+    notifyToastSafe('تم تحديث حالة الضمان وتطبيقها على الأشهر المعنية');
+  } catch (err) {
+    console.error('Error updating social security history row:', err);
+    alert('حدث خطأ أثناء تحديث سجل حالة الضمان');
+  }
+}
+(window as any).updateEmployeeSocialSecurityHistoryRow = updateEmployeeSocialSecurityHistoryRow;
+
+async function deleteEmployeeSocialSecurityHistoryRow(histId: number) {
+  if (!confirm('هل أنت متأكد من حذف هذا السطر من سجل تغييرات حالة الضمان؟')) return;
+  try {
+    const res = await fetch('/api/modules/employee-social-security-history/' + histId, {
+      method: 'DELETE'
+    });
+    if (!res.ok) throw new Error('تعذر حذف السجل');
+    const data = await res.json();
+    currentEmployeeSocialSecurityHistory = currentEmployeeSocialSecurityHistory.filter(r => Number(r.id) !== Number(histId));
+    if (data?.synced_current_status) {
+      syncMainSocialSecurityDropdownFromHistory(data.synced_current_status);
+    }
+    renderEmployeeSocialSecurityHistoryTable();
+    refreshMonthlyEntitlementSocialStatusUI();
+    notifyToastSafe('تم حذف سطر تغيير حالة الضمان');
+  } catch (err) {
+    console.error('Error deleting social security history row:', err);
+    alert('حدث خطأ أثناء حذف السجل');
+  }
+}
+(window as any).deleteEmployeeSocialSecurityHistoryRow = deleteEmployeeSocialSecurityHistoryRow;
 
 // ============================================================================
 // جدول المستحقات والأجور الشهري (12 شهراً بالسنة كل شهر على حده)
@@ -2745,10 +3023,13 @@ function renderEmployeeMonthlyEntMonthsBar() {
     ].filter(Boolean).join(' ');
     const valText = totals.hasAnyValue ? formatWageDecimals(totals.net, 2) : '—';
     const valClass = totals.hasAnyValue ? 'emp-me-month-val' : 'emp-me-month-val is-empty';
+    const monthSS = resolveEmployeeSocialSecurityStatusForMonth(activeEmployeeMonthlyEntYear, m.num);
+    const monthSSClass = getSocialSecurityStatusCssClass(monthSS);
     return `
       <button type="button" class="${classes}" onclick="selectEmployeeMonthlyEntMonth(${m.num})">
         <span class="emp-me-month-name">${m.pad} - ${m.name}</span>
         <span class="${valClass}">${valText}</span>
+        <span class="emp-me-month-ss ${monthSSClass}">${escapeHtml(monthSS)}</span>
       </button>
     `;
   }).join('');
@@ -2805,6 +3086,12 @@ function populateActiveEmployeeMonthlyEntitlementForm() {
   if (labelEl && monthMeta) {
     labelEl.textContent = `شهر ${monthMeta.pad} - ${monthMeta.name} ${activeEmployeeMonthlyEntYear}`;
   }
+  const socialBadgeEl = document.getElementById('empMonthlyEntSocialBadge');
+  if (socialBadgeEl) {
+    const monthSS = resolveEmployeeSocialSecurityStatusForMonth(activeEmployeeMonthlyEntYear, activeEmployeeMonthlyEntMonth);
+    socialBadgeEl.textContent = `حالة الضمان: ${monthSS}`;
+    socialBadgeEl.className = `emp-ss-pill ${getSocialSecurityStatusCssClass(monthSS)}`;
+  }
 
   recalcActiveEmployeeMonthlyEntitlementUI();
 }
@@ -2828,6 +3115,19 @@ function renderEmployeeMonthlyEntAnnualTable() {
 
   const monthRecords = EMP_MONTHLY_ENT_MONTHS.map(m => getEmployeeMonthlyEntitlementRecord(activeEmployeeMonthlyEntYear, m.num));
   const rowsHtml: string[] = [];
+
+  const ssCells = EMP_MONTHLY_ENT_MONTHS.map(m => {
+    const st = resolveEmployeeSocialSecurityStatusForMonth(activeEmployeeMonthlyEntYear, m.num);
+    const cls = getSocialSecurityStatusCssClass(st);
+    return `<td style="direction: rtl;"><span class="emp-me-month-ss ${cls}" style="display:inline-block;">${escapeHtml(st)}</span></td>`;
+  }).join('');
+  rowsHtml.push(`
+    <tr style="background: #f8fafc;">
+      <td class="emp-me-annual-label" style="color: #1e3a5f; font-weight: 800;">حالة الضمان الاجتماعي</td>
+      ${ssCells}
+      <td style="color: #64748b; font-weight: 700;">—</td>
+    </tr>
+  `);
 
   rowsHtml.push(`
     <tr>

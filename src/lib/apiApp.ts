@@ -359,6 +359,38 @@ app.put('/api/modules/employees/:id/monthly-entitlements', async (c) => {
     return c.json({ error: err?.message || 'تعذر حفظ المستحقات والأجور الشهرية' }, 400);
   }
 });
+app.get('/api/modules/employees/:id/social-security-history', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    return c.json(await db.getEmployeeSocialSecurityHistory(id));
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر جلب سجل تغييرات حالة الضمان' }, 400);
+  }
+});
+app.post('/api/modules/employees/:id/social-security-history', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    return c.json(await db.createEmployeeSocialSecurityHistory(id, await c.req.json()), 201);
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر إضافة تغيير حالة الضمان' }, 400);
+  }
+});
+app.put('/api/modules/employee-social-security-history/:histId', async (c) => {
+  try {
+    const histId = parseInt(c.req.param('histId'), 10);
+    return c.json(await db.updateEmployeeSocialSecurityHistory(histId, await c.req.json()));
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر تعديل سجل حالة الضمان' }, 400);
+  }
+});
+app.delete('/api/modules/employee-social-security-history/:histId', async (c) => {
+  try {
+    const histId = parseInt(c.req.param('histId'), 10);
+    return c.json(await db.deleteEmployeeSocialSecurityHistory(histId));
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر حذف سجل حالة الضمان' }, 400);
+  }
+});
 app.post('/api/modules/employees', async (c) => c.json(await db.createEmployee(await c.req.json()), 201));
 app.put('/api/modules/employees/:id', async (c) => c.json(await db.updateEmployee(parseInt(c.req.param('id'), 10), await c.req.json())));
 app.patch('/api/modules/employees/:id', async (c) => c.json(await db.updateEmployee(parseInt(c.req.param('id'), 10), await c.req.json())));

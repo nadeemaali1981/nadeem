@@ -443,6 +443,16 @@ async function initSchema() {
       );
       CREATE INDEX IF NOT EXISTS idx_emp_monthly_ent_emp_year ON employee_monthly_entitlements(employee_id, ent_year, ent_month);
 
+      CREATE TABLE IF NOT EXISTS employee_social_security_history (
+        id SERIAL PRIMARY KEY,
+        employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+        effective_date TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'مستجد',
+        notes TEXT DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_emp_ss_hist_emp_date ON employee_social_security_history(employee_id, effective_date);
+
       
       
       CREATE TABLE IF NOT EXISTS perfume_opening_movements (
@@ -3482,6 +3492,114 @@ async function upsertEmployeeMonthlyEntitlement(empId, data = {}) {
   };
 }
 
+const ALLOWED_SOCIAL_SECURITY_STATUSES = ['مستجد', 'مسجّل', 'مسجّل مدفوع'];
+
+function normalizeSocialSecurityStatus(val) {
+  const s = String(val || '').trim();
+  return ALLOWED_SOCIAL_SECURITY_STATUSES.includes(s) ? s : 'مستجد';
+}
+
+async function syncLatestEmployeeSocialSecurityStatus(empId) {
+  const idNum = Number(empId);
+  const rows = await all(
+    `SELECT id, effective_date, status
+     FROM employee_social_security_history
+     WHERE employee_id = ?
+     ORDER BY COALESCE(NULLIF(effective_date, ''), '9999-99-99') ASC, id ASC`,
+    [idNum]
+  );
+  if (!rows || rows.length === 0) return null;
+  const now = new Date();
+  const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  let chosen = null;
+  for (const r of rows) {
+    if (r.effective_date && String(r.effective_date) <= todayIso) {
+      chosen = r;
+    }
+  }
+  if (!chosen) chosen = rows[rows.length - 1];
+  const latestStatus = normalizeSocialSecurityStatus(chosen.status);
+  await run('UPDATE employees SET social_security_status = ? WHERE id = ?', [latestStatus, idNum]);
+  return latestStatus;
+}
+
+async function getEmployeeSocialSecurityHistory(empId) {
+  await initSchema();
+  const idNum = Number(empId);
+  const rows = await all(
+    `SELECT id, employee_id, effective_date, status, notes, created_at
+     FROM employee_social_security_history
+     WHERE employee_id = ?
+     ORDER BY COALESCE(NULLIF(effective_date, ''), '9999-99-99') ASC, id ASC`,
+    [idNum]
+  );
+  return rows || [];
+}
+
+async function createEmployeeSocialSecurityHistory(empId, data = {}) {
+  await initSchema();
+  const idNum = Number(empId);
+  const emp = await get('SELECT id FROM employees WHERE id = ?', [idNum]);
+  if (!emp) throw new Error('الموظف غير موجود');
+
+  const now = new Date();
+  const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const effectiveDate = String(data.effective_date || todayIso).trim();
+  const status = normalizeSocialSecurityStatus(data.status);
+  const notes = String(data.notes || '').trim();
+
+  const res = await run(
+    `INSERT INTO employee_social_security_history (employee_id, effective_date, status, notes)
+     VALUES (?, ?, ?, ?)`,
+    [idNum, effectiveDate, status, notes]
+  );
+  const syncedStatus = await syncLatestEmployeeSocialSecurityStatus(idNum);
+  return {
+    id: res.lastInsertRowid,
+    employee_id: idNum,
+    effective_date: effectiveDate,
+    status,
+    notes,
+    synced_current_status: syncedStatus
+  };
+}
+
+async function updateEmployeeSocialSecurityHistory(histId, data = {}) {
+  await initSchema();
+  const idNum = Number(histId);
+  const existing = await get('SELECT * FROM employee_social_security_history WHERE id = ?', [idNum]);
+  if (!existing) throw new Error('سجل حالة الضمان غير موجود');
+
+  const effectiveDate = data.effective_date !== undefined ? String(data.effective_date).trim() : (existing.effective_date || '');
+  const status = data.status !== undefined ? normalizeSocialSecurityStatus(data.status) : normalizeSocialSecurityStatus(existing.status);
+  const notes = data.notes !== undefined ? String(data.notes).trim() : (existing.notes || '');
+
+  await run(
+    `UPDATE employee_social_security_history
+     SET effective_date = ?, status = ?, notes = ?
+     WHERE id = ?`,
+    [effectiveDate, status, notes, idNum]
+  );
+  const syncedStatus = await syncLatestEmployeeSocialSecurityStatus(existing.employee_id);
+  return {
+    id: idNum,
+    employee_id: existing.employee_id,
+    effective_date: effectiveDate,
+    status,
+    notes,
+    synced_current_status: syncedStatus
+  };
+}
+
+async function deleteEmployeeSocialSecurityHistory(histId) {
+  await initSchema();
+  const idNum = Number(histId);
+  const existing = await get('SELECT employee_id FROM employee_social_security_history WHERE id = ?', [idNum]);
+  await run('DELETE FROM employee_social_security_history WHERE id = ?', [idNum]);
+  const syncedStatus = existing ? await syncLatestEmployeeSocialSecurityStatus(existing.employee_id) : null;
+  return { success: true, synced_current_status: syncedStatus };
+}
+
 async function deleteEmployeeFile(fileId) {
   await initSchema();
   await run('DELETE FROM employee_files WHERE id = ?', [Number(fileId)]);
@@ -3769,6 +3887,7 @@ async function getEmployeeStatement(empId, empName) {
 
 async function deleteEmployee(id) {
   await initSchema();
+  await run('DELETE FROM employee_social_security_history WHERE employee_id = ?', [Number(id)]);
   await run('DELETE FROM employee_monthly_entitlements WHERE employee_id = ?', [Number(id)]);
   await run('DELETE FROM employee_attendance WHERE employee_id = ?', [Number(id)]);
   await run('DELETE FROM employee_leaves WHERE employee_id = ?', [Number(id)]);
@@ -5423,6 +5542,10 @@ const db = {
   deleteEmployeeAttendance,
   getEmployeeMonthlyEntitlements,
   upsertEmployeeMonthlyEntitlement,
+  getEmployeeSocialSecurityHistory,
+  createEmployeeSocialSecurityHistory,
+  updateEmployeeSocialSecurityHistory,
+  deleteEmployeeSocialSecurityHistory,
   createEmployee,
   updateEmployee,
   deleteEmployee,

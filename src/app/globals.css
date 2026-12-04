@@ -1995,6 +1995,88 @@ input, select, textarea, button {
   }
 }
 
+/* Social Security Status Effective-Date History Table & Monthly Badges */
+#employeeDetailView .emp-ss-history-section {
+  border-top: 2px solid #cbd5e1;
+  background: #ffffff;
+}
+#employeeDetailView .emp-ss-history-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 0.55rem 1rem;
+  background: #f1f5f9;
+  border-bottom: 1px solid #e2e8f0;
+}
+#employeeDetailView .emp-ss-count-badge {
+  font-size: 0.76rem;
+  font-weight: 800;
+  color: #1e3a5f;
+  background: #e2e8f0;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+}
+#employeeDetailView .emp-ss-history-table th {
+  font-size: 9.2pt !important;
+  padding: 0.45rem 0.5rem !important;
+}
+#employeeDetailView .emp-ss-history-table td {
+  padding: 0.36rem 0.5rem !important;
+  vertical-align: middle !important;
+}
+#employeeDetailView .emp-ss-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.22rem 0.65rem;
+  border-radius: 6px;
+  font-size: 0.8rem;
+  font-weight: 800;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+#employeeDetailView .emp-ss-pill.ss-new {
+  color: #92400e;
+  background: #fffbeb;
+  border-color: #fcd34d;
+}
+#employeeDetailView .emp-ss-pill.ss-reg {
+  color: #1e40af;
+  background: #eff6ff;
+  border-color: #93c5fd;
+}
+#employeeDetailView .emp-ss-pill.ss-paid {
+  color: #065f46;
+  background: #ecfdf5;
+  border-color: #6ee7b7;
+}
+#employeeDetailView .emp-me-month-ss {
+  font-size: 0.68rem;
+  font-weight: 800;
+  padding: 1px 6px;
+  border-radius: 999px;
+  line-height: 1.3;
+  margin-top: 1px;
+}
+#employeeDetailView .emp-me-month-ss.ss-new {
+  color: #92400e;
+  background: #fef3c7;
+}
+#employeeDetailView .emp-me-month-ss.ss-reg {
+  color: #1e40af;
+  background: #dbeafe;
+}
+#employeeDetailView .emp-me-month-ss.ss-paid {
+  color: #065f46;
+  background: #d1fae5;
+}
+#employeeDetailView .emp-me-month-btn.active .emp-me-month-ss {
+  background: rgba(255, 255, 255, 0.2);
+  color: #ffffff;
+}
+
 /* Professional executive styling for Employee Attendance & Leaves table */
 #employeeDetailView .emp-attendance-wrap {
   overflow-x: auto;
