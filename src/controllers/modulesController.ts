@@ -3024,6 +3024,20 @@ function getEmployeeMonthlyEntitlementRecord(year: number, month: number) {
   ) || null;
 }
 
+function calculateMonthlySalesCommission(monthlySales: number): { rate: number; ratePctLabel: string; commission: number } {
+  const s = Math.max(0, Number(monthlySales) || 0);
+  let rate = 0;
+  if (s >= 6000) rate = 0.025;
+  else if (s >= 4500) rate = 0.020;
+  else if (s >= 3000) rate = 0.015;
+  else if (s >= 2000) rate = 0.010;
+  else rate = 0.000;
+  const commission = Math.round(s * rate * 100) / 100;
+  const ratePctLabel = `${(rate * 100).toFixed(1)}% (${rate.toFixed(3)})`;
+  return { rate, ratePctLabel, commission };
+}
+(window as any).calculateMonthlySalesCommission = calculateMonthlySalesCommission;
+
 function computeEmployeeMonthlyEntitlementForMonth(year: number, month: number) {
   const pad = (n: number) => String(n).padStart(2, '0');
   const round2 = (v: number) => Math.round((Number(v) || 0) * 100) / 100;
@@ -3117,7 +3131,8 @@ function computeEmployeeMonthlyEntitlementForMonth(year: number, month: number) 
   const social_security_entitlement = (!isMonthAfterTermination && ssStatus === 'مسجّل مدفوع')
     ? round2(basicSal * 0.1425)
     : 0;
-  const sales_commission = monthSales;
+  const salesCommInfo = calculateMonthlySalesCommission(monthSales);
+  const sales_commission = salesCommInfo.commission;
 
   const deduction_social_security = (!isMonthAfterTermination && ssStatus === 'مسجّل')
     ? round2(basicSal * 0.075)
@@ -3193,7 +3208,11 @@ function computeEmployeeMonthlyEntitlementForMonth(year: number, month: number) 
       : ssStatus === 'مسجّل مدفوع'
         ? `مسجّل مدفوع: الراتب الأساسي (${formatWageDecimals(basicSal, 2)}) × 14.25%`
         : `حالة الضمان (${ssStatus}) ← 0.00`,
-    sales_commission: `مرحّل تلقائياً من مبيعات الموظف لشهر ${pad(month)}/${year}`,
+    sales_commission: monthSales > 0
+      ? (salesCommInfo.rate > 0
+          ? `مبيعات شهر ${pad(month)}/${year} (${formatWageDecimals(monthSales, 2)} د.أ) × ${salesCommInfo.ratePctLabel}`
+          : `مبيعات شهر ${pad(month)}/${year} (${formatWageDecimals(monthSales, 2)} د.أ) — 1,999 فما دون ← نسبة 0.000`)
+      : `مبيعات شهر ${pad(month)}/${year}: 0.00 د.أ ← 0.00`,
     deduction_social_security: isMonthAfterTermination
       ? `متوقف بعد تاريخ الانقطاع (${terminationDate})`
       : ssStatus === 'مسجّل'
