@@ -2522,6 +2522,11 @@ async function updateActiveEmployeeStatus(newStatus: string) {
 async function updateActiveEmployeeTerminationDate(dateVal: string) {
   if (!activeEmployeeDetailId) return;
   const cleanDate = String(dateVal || '').trim();
+  if (cleanDate) {
+    const ym = cleanDate.match(/^(\d{4})-\d{2}-\d{2}$/);
+    const yNum = ym ? parseInt(ym[1], 10) : 0;
+    if (!ym || yNum < 1950 || yNum > 2099) return;
+  }
   syncTerminationDateColumnUI('منقطع عن العمل', cleanDate);
 
   try {
@@ -2808,7 +2813,7 @@ function renderEmployeeSocialSecurityHistoryTable() {
     return `
       <tr>
         <td style="text-align: center;">
-          <input type="date" id="empSsHistDate_${row.id}" class="form-input" value="${escapeHtml(eff)}" onchange="updateEmployeeSocialSecurityHistoryRow(${row.id})" style="height: 31px; font-weight: 700; text-align: center;">
+          <input type="date" min="1950-01-01" max="2099-12-31" id="empSsHistDate_${row.id}" class="form-input" value="${escapeHtml(eff)}" onchange="updateEmployeeSocialSecurityHistoryRow(${row.id}, false)" onblur="updateEmployeeSocialSecurityHistoryRow(${row.id}, true)" style="height: 31px; font-weight: 700; text-align: center;">
         </td>
         <td style="text-align: center;">
           <select id="empSsHistStatus_${row.id}" class="form-input" onchange="updateEmployeeSocialSecurityHistoryRow(${row.id})" style="height: 31px; font-weight: 800; text-align: center; ${selStyle}">
@@ -2891,7 +2896,7 @@ async function addEmployeeSocialSecurityHistoryRow() {
 }
 (window as any).addEmployeeSocialSecurityHistoryRow = addEmployeeSocialSecurityHistoryRow;
 
-async function updateEmployeeSocialSecurityHistoryRow(histId: number) {
+async function updateEmployeeSocialSecurityHistoryRow(histId: number, shouldResort: boolean = true) {
   const dateEl = document.getElementById(`empSsHistDate_${histId}`) as HTMLInputElement | null;
   const statusEl = document.getElementById(`empSsHistStatus_${histId}`) as HTMLSelectElement | null;
   const notesEl = document.getElementById(`empSsHistNotes_${histId}`) as HTMLInputElement | null;
@@ -2899,8 +2904,10 @@ async function updateEmployeeSocialSecurityHistoryRow(histId: number) {
   const status = String(statusEl?.value || 'مستجد').trim();
   const notes = String(notesEl?.value || '').trim();
 
-  if (!effectiveDate) {
-    alert('يرجى تحديد تاريخ سريان الحالة');
+  // أثناء كتابة السنة في خانة التاريخ يطلق المتصفح onchange بعد أول رقم (مثل 0002) — نتجاهله حتى تكتمل السنة من 4 أرقام
+  const yMatch = effectiveDate.match(/^(\d{4})-\d{2}-\d{2}$/);
+  const yNum = yMatch ? parseInt(yMatch[1], 10) : 0;
+  if (!yMatch || yNum < 1950 || yNum > 2099) {
     return;
   }
 
@@ -2923,7 +2930,9 @@ async function updateEmployeeSocialSecurityHistoryRow(histId: number) {
     if (updated?.synced_current_status) {
       syncMainSocialSecurityDropdownFromHistory(updated.synced_current_status);
     }
-    renderEmployeeSocialSecurityHistoryTable();
+    if (shouldResort) {
+      renderEmployeeSocialSecurityHistoryTable();
+    }
     refreshMonthlyEntitlementSocialStatusUI();
     notifyToastSafe('تم تحديث حالة الضمان وتطبيقها على الأشهر المعنية');
   } catch (err) {
@@ -3722,6 +3731,10 @@ function recalcEmployeeLeavesSummaryUI() {
     totalCashValue += cVal;
   });
 
+  totalLeaveDays = Math.round(totalLeaveDays * 100) / 100;
+  totalCashedDays = Math.round(totalCashedDays * 100) / 100;
+  totalCashValue = Math.round(totalCashValue * 100) / 100;
+
   const totalUsedDays = Math.round((totalLeaveDays + totalCashedDays) * 100) / 100;
   const remaining = Math.round((entInfo.totalSinceHire - totalUsedDays) * 100) / 100;
 
@@ -3769,9 +3782,12 @@ function renderEmployeeLeavesTable() {
   tbody.innerHTML = '';
   // ترتيب كشف الإجازات من الأقدم إلى الأحدث
   const sortedLeaves = [...currentEmployeeLeavesList].sort((a: any, b: any) => {
-    const da = String(a.from_date || '9999-99-99');
-    const db = String(b.from_date || '9999-99-99');
+    const da = String(a.from_date || a.to_date || '9999-99-99').trim() || '9999-99-99';
+    const db = String(b.from_date || b.to_date || '9999-99-99').trim() || '9999-99-99';
     if (da !== db) return da.localeCompare(db);
+    const ta = String(a.to_date || '9999-99-99').trim() || '9999-99-99';
+    const tb = String(b.to_date || '9999-99-99').trim() || '9999-99-99';
+    if (ta !== tb) return ta.localeCompare(tb);
     return Number(a.id || 0) - Number(b.id || 0);
   });
   sortedLeaves.forEach((row: any) => {
@@ -3782,13 +3798,13 @@ function renderEmployeeLeavesTable() {
 
     tr.innerHTML = `
       <td style="text-align: center;">
-        <input type="number" step="any" min="0" class="form-input erp-locked-field" id="empLeaveDays_${row.id}" value="${leaveDaysVal > 0 ? leaveDaysVal : ''}" placeholder="0" readonly tabindex="-1" title="خانة محسوبة تلقائياً من تاريخ بداية ونهاية الإجازة — لا يمكن التعديل اليدوي" style="text-align: center; font-weight: 700; color: #0f766e; direction: ltr;">
+        <input type="number" step="any" min="0" class="form-input" id="empLeaveDays_${row.id}" value="${leaveDaysVal > 0 ? leaveDaysVal : ''}" placeholder="0" onchange="onEmployeeLeaveRowChange(${row.id}, 'leave_days', this.value)" style="text-align: center; font-weight: 700; color: #0f766e; direction: ltr;">
       </td>
       <td style="text-align: center;">
-        <input type="date" class="form-input" id="empLeaveFrom_${row.id}" value="${escapeHtml(row.from_date || '')}" onchange="onEmployeeLeaveRowChange(${row.id}, 'from_date', this.value)" style="text-align: center; font-weight: 600;">
+        <input type="date" min="1950-01-01" max="2099-12-31" class="form-input" id="empLeaveFrom_${row.id}" value="${escapeHtml(row.from_date || '')}" onchange="onEmployeeLeaveRowChange(${row.id}, 'from_date', this.value, false)" onblur="onEmployeeLeaveRowChange(${row.id}, 'from_date', this.value, true)" style="text-align: center; font-weight: 600;">
       </td>
       <td style="text-align: center;">
-        <input type="date" class="form-input" id="empLeaveTo_${row.id}" value="${escapeHtml(row.to_date || '')}" onchange="onEmployeeLeaveRowChange(${row.id}, 'to_date', this.value)" style="text-align: center; font-weight: 600;">
+        <input type="date" min="1950-01-01" max="2099-12-31" class="form-input" id="empLeaveTo_${row.id}" value="${escapeHtml(row.to_date || '')}" onchange="onEmployeeLeaveRowChange(${row.id}, 'to_date', this.value, false)" onblur="onEmployeeLeaveRowChange(${row.id}, 'to_date', this.value, true)" style="text-align: center; font-weight: 600;">
       </td>
       <td style="text-align: center;">
         <input type="number" step="any" min="0" class="form-input" id="empLeaveCashed_${row.id}" value="${cashedDaysVal > 0 ? cashedDaysVal : ''}" placeholder="0" onchange="onEmployeeLeaveRowChange(${row.id}, 'cashed_days', this.value)" style="text-align: center; font-weight: 700; color: #7c3aed; direction: ltr;">
@@ -3836,6 +3852,12 @@ async function saveEmployeeLeaveMeta() {
   if (!activeEmployeeDetailId) return;
   const startInput = document.getElementById('empLeaveStartDate') as HTMLInputElement | null;
   const hireDate = String(startInput?.value || '').trim();
+  // منع الحفظ المبكر أثناء كتابة السنة في خانة التاريخ (قبل اكتمال 4 أرقام مثل 1950-2099)
+  if (hireDate) {
+    const ym = hireDate.match(/^(\d{4})-\d{2}-\d{2}$/);
+    const yNum = ym ? parseInt(ym[1], 10) : 0;
+    if (!ym || yNum < 1950 || yNum > 2099) return;
+  }
   const officialHireDate = hireDate ? addMonthsToIsoDateClient(hireDate, 3) : '';
 
   recalcEmployeeLeavesSummaryUI();
@@ -3892,24 +3914,43 @@ async function addEmployeeLeaveRow() {
 }
 (window as any).addEmployeeLeaveRow = addEmployeeLeaveRow;
 
-async function onEmployeeLeaveRowChange(leaveId: number, field: string, rawValue: any) {
+async function onEmployeeLeaveRowChange(leaveId: number, field: string, rawValue: any, shouldResort: boolean = false) {
   const row = currentEmployeeLeavesList.find((r: any) => Number(r.id) === Number(leaveId));
   if (!row) return;
 
-  if (field === 'leave_days' || field === 'cash_value') {
+  if (field === 'cash_value') {
     return;
   }
   if (field === 'from_date' || field === 'to_date') {
-    row[field] = String(rawValue || '').trim();
-    const calcDays = computeInclusiveLeaveDays(row.from_date, row.to_date);
-    if (calcDays !== null) {
-      row.leave_days = calcDays;
-      const daysInput = document.getElementById(`empLeaveDays_${leaveId}`) as HTMLInputElement | null;
-      if (daysInput) daysInput.value = String(calcDays);
+    const cleanDate = String(rawValue || '').trim();
+    // أثناء كتابة السنة في خانة التاريخ يطلق المتصفح onchange بعد أول رقم (مثل 0002) — ننتظر اكتمال السنة (1950-2099)
+    if (cleanDate) {
+      const ym = cleanDate.match(/^(\d{4})-\d{2}-\d{2}$/);
+      const yNum = ym ? parseInt(ym[1], 10) : 0;
+      if (!ym || yNum < 1950 || yNum > 2099) {
+        return;
+      }
+    }
+    const unchanged = String(row[field] || '').trim() === cleanDate;
+    row[field] = cleanDate;
+    // احتساب عدد الأيام تلقائياً عند تغيير التاريخ فقط إذا تغيّر التاريخ فعلاً، مع بقاء خانة عدد الأيام مفتوحة للتعديل اليدوي
+    if (!unchanged) {
+      const calcDays = computeInclusiveLeaveDays(row.from_date, row.to_date);
+      if (calcDays !== null) {
+        row.leave_days = calcDays;
+        const daysInput = document.getElementById(`empLeaveDays_${leaveId}`) as HTMLInputElement | null;
+        if (daysInput) daysInput.value = String(calcDays);
+      }
     }
     if (row.from_date && /^\d{4}/.test(row.from_date)) {
       row.leave_year = parseInt(row.from_date.slice(0, 4), 10);
     }
+    if (unchanged && shouldResort) {
+      renderEmployeeLeavesTable();
+      return;
+    }
+  } else if (field === 'leave_days') {
+    row.leave_days = Math.max(0, Math.round((parseFloat(rawValue) || 0) * 100) / 100);
   } else if (field === 'cashed_days') {
     const cDays = Math.max(0, parseFloat(rawValue) || 0);
     row.cashed_days = cDays;
@@ -3923,7 +3964,8 @@ async function onEmployeeLeaveRowChange(leaveId: number, field: string, rawValue
 
   recalcEmployeeLeavesSummaryUI();
   refreshMonthlyEntitlementSocialStatusUI();
-  if (field === 'from_date') {
+  // إعادة الترتيب من الأقدم إلى الأحدث عند مغادرة خانة التاريخ (onblur) فقط حتى لا ينقطع الكتابة داخل خانة السنة
+  if (shouldResort && (field === 'from_date' || field === 'to_date')) {
     renderEmployeeLeavesTable();
   }
 
