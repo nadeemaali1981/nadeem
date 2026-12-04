@@ -2454,7 +2454,7 @@ async function saveEmployeeEntitlements(showExplicitToast: boolean = false) {
         social_security_status: socialStatusVal
       })
     });
-    if (!res.ok) throw new Error('تعذر حفظ بيانات المستحقات والأجور');
+    if (!res.ok) throw new Error('تعذر حفظ بيانات الراتب والأجور');
     const updated = await res.json();
     const target = currentEmployeesList.find(item => Number(item.id) === Number(activeEmployeeDetailId));
     if (target) {
@@ -2464,10 +2464,10 @@ async function saveEmployeeEntitlements(showExplicitToast: boolean = false) {
       target.social_security_status = updated?.social_security_status || socialStatusVal;
     }
     applyEmployeesFilters();
-    notifyToastSafe(showExplicitToast ? 'تم حفظ بيانات المستحقات والأجور بنجاح!' : 'تم تحديث المستحقات والأجور وحفظها تلقائياً');
+    notifyToastSafe(showExplicitToast ? 'تم حفظ بيانات الراتب والأجور بنجاح!' : 'تم تحديث بيانات الراتب والأجور وحفظها تلقائياً');
   } catch (err) {
     console.error('Error saving employee entitlements:', err);
-    alert('حدث خطأ أثناء حفظ بيانات المستحقات والأجور');
+    alert('حدث خطأ أثناء حفظ بيانات الراتب والأجور');
   }
 }
 (window as any).saveEmployeeEntitlements = saveEmployeeEntitlements;
@@ -2623,7 +2623,7 @@ async function openEmployeeDetailPage(empId: any, preserveCollapseState: boolean
   }
   syncTerminationDateColumnUI(normalizedStatus, emp.termination_date || '');
 
-  // تعبئة جدول "المستحقات والأجور" وإعادة احتساب كافة المعادلات
+  // تعبئة خانات الراتب والأجور (داخل جدول معلومات الموظف) وإعادة احتساب كافة المعادلات
   const entSalaryInput = document.getElementById('empEntSalary') as HTMLInputElement | null;
   const entExtraAllowanceInput = document.getElementById('empEntExtraAllowance') as HTMLInputElement | null;
   const entSocialInput = document.getElementById('empEntSocialSalary') as HTMLInputElement | null;
