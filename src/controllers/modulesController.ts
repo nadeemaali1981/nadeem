@@ -3046,6 +3046,7 @@ function computeEmployeeMonthlyEntitlementForMonth(year: number, month: number) 
   const emp = currentEmployeesList.find(item => Number(item.id) === Number(activeEmployeeDetailId));
   const salInput = document.getElementById('empEntSalary') as HTMLInputElement | null;
   const extraInput = document.getElementById('empEntExtraAllowance') as HTMLInputElement | null;
+  const socialInput = document.getElementById('empEntSocialSalary') as HTMLInputElement | null;
 
   const basicSal = salInput && salInput.value !== ''
     ? Math.max(0, parseFloat(salInput.value) || 0)
@@ -3053,6 +3054,9 @@ function computeEmployeeMonthlyEntitlementForMonth(year: number, month: number) 
   const extraAllow = extraInput && extraInput.value !== ''
     ? Math.max(0, parseFloat(extraInput.value) || 0)
     : Math.max(0, Number(emp?.extra_allowance || 0));
+  const socialSal = socialInput && socialInput.value !== ''
+    ? Math.max(0, parseFloat(socialInput.value) || 0)
+    : Math.max(0, Number(emp?.social_security_salary || 0));
   const dailyHours = emp && emp.daily_working_hours !== undefined && emp.daily_working_hours !== null && emp.daily_working_hours !== ''
     ? Math.max(0, Number(emp.daily_working_hours))
     : 8;
@@ -3129,13 +3133,13 @@ function computeEmployeeMonthlyEntitlementForMonth(year: number, month: number) 
   const remaining_annual_leave_value = leaveCashVal;
   const extra_allowance = isMonthAfterTermination ? 0 : round2(extraAllow);
   const social_security_entitlement = (!isMonthAfterTermination && ssStatus === 'مسجّل مدفوع')
-    ? round2(basicSal * 0.1425)
+    ? round2(socialSal * 0.1425)
     : 0;
   const salesCommInfo = calculateMonthlySalesCommission(monthSales);
   const sales_commission = salesCommInfo.commission;
 
   const deduction_social_security = (!isMonthAfterTermination && ssStatus === 'مسجّل')
-    ? round2(basicSal * 0.075)
+    ? round2(socialSal * 0.075)
     : 0;
   const deduction_advances = monthAdvances;
   const deduction_incomplete_hours = hasIncompleteDeficit
@@ -3206,7 +3210,7 @@ function computeEmployeeMonthlyEntitlementForMonth(year: number, month: number) 
     social_security_entitlement: isMonthAfterTermination
       ? `متوقف بعد تاريخ الانقطاع (${terminationDate})`
       : ssStatus === 'مسجّل مدفوع'
-        ? `مسجّل مدفوع: الراتب الأساسي (${formatWageDecimals(basicSal, 2)}) × 14.25%`
+        ? `مسجّل مدفوع: راتب الضمان (${formatWageDecimals(socialSal, 2)}) × 14.25%`
         : `حالة الضمان (${ssStatus}) ← 0.00`,
     sales_commission: monthSales > 0
       ? (salesCommInfo.rate > 0
@@ -3216,7 +3220,7 @@ function computeEmployeeMonthlyEntitlementForMonth(year: number, month: number) 
     deduction_social_security: isMonthAfterTermination
       ? `متوقف بعد تاريخ الانقطاع (${terminationDate})`
       : ssStatus === 'مسجّل'
-        ? `مسجّل: الراتب الأساسي (${formatWageDecimals(basicSal, 2)}) × 7.50%`
+        ? `مسجّل: راتب الضمان (${formatWageDecimals(socialSal, 2)}) × 7.50%`
         : `حالة الضمان (${ssStatus}) ← 0.00`,
     deduction_advances: `مرحّل تلقائياً من سحوبات وسلف الموظف لشهر ${pad(month)}/${year}`,
     deduction_incomplete_hours: hasIncompleteDeficit
