@@ -2422,6 +2422,11 @@ function recalcEmployeeEntitlementsUI() {
     kpiNet.textContent = formatCurrency(netRem);
     kpiNet.style.color = netRem < 0 ? '#dc2626' : '#059669';
   }
+
+  // تحديث جدول المستحقات والأجور الشهري لحظياً عند تغيّر الراتب الأساسي أو المساعدات الإضافية
+  if (typeof refreshMonthlyEntitlementSocialStatusUI === 'function') {
+    refreshMonthlyEntitlementSocialStatusUI();
+  }
 }
 (window as any).recalcEmployeeEntitlementsUI = recalcEmployeeEntitlementsUI;
 
@@ -2501,6 +2506,7 @@ async function updateActiveEmployeeStatus(newStatus: string) {
     }
     renderEmployeeAttendanceTable();
     recalcEmployeeLeavesSummaryUI();
+    refreshMonthlyEntitlementSocialStatusUI();
     notifyToastSafe(`تم تحديث حالة الموظف إلى: ${normalized}`);
     if (normalized === 'منقطع عن العمل' && !currentTermDate) {
       const termInput = document.getElementById('empDetValTerminationDate') as HTMLInputElement | null;
@@ -2536,6 +2542,7 @@ async function updateActiveEmployeeTerminationDate(dateVal: string) {
     }
     renderEmployeeAttendanceTable();
     recalcEmployeeLeavesSummaryUI();
+    refreshMonthlyEntitlementSocialStatusUI();
     notifyToastSafe(cleanDate ? `تم تثبيت تاريخ الانقطاع عن العمل: ${cleanDate}` : 'تم مسح تاريخ الانقطاع عن العمل');
   } catch (err) {
     console.error('Error saving termination date:', err);
@@ -2740,19 +2747,28 @@ function syncMainSocialSecurityDropdownFromHistory(syncedStatus?: string | null)
 
 function refreshMonthlyEntitlementSocialStatusUI() {
   renderEmployeeMonthlyEntMonthsBar();
-  const badgeEl = document.getElementById('empMonthlyEntSocialBadge');
-  if (badgeEl) {
-    const st = resolveEmployeeSocialSecurityStatusForMonth(activeEmployeeMonthlyEntYear, activeEmployeeMonthlyEntMonth);
-    badgeEl.textContent = `حالة الضمان: ${st}`;
-    badgeEl.className = `emp-ss-pill ${getSocialSecurityStatusCssClass(st)}`;
-  }
+  populateActiveEmployeeMonthlyEntitlementForm();
   renderEmployeeMonthlyEntAnnualTable();
 }
 
 function renderEmployeeSocialSecurityHistoryTable() {
   const tbody = document.getElementById('empSocialSecurityHistoryBody');
   const countBadge = document.getElementById('empSsHistoryCountBadge');
+  const mainSelect = document.getElementById('empEntSocialStatus') as HTMLSelectElement | null;
   const sorted = getSortedSocialSecurityHistory();
+
+  // قفل قائمة «حالة الضمان» الأساسية عند وجود سجل تغييرات حتى لا يتعارض التعديل اليدوي مع السجل الزمني
+  if (mainSelect) {
+    if (sorted.length > 0) {
+      mainSelect.disabled = true;
+      mainSelect.classList.add('erp-locked-field');
+      mainSelect.title = 'مرتبط تلقائياً بسجل تغييرات حالة الضمان أدناه — لا يمكن التعديل اليدوي';
+    } else {
+      mainSelect.disabled = false;
+      mainSelect.classList.remove('erp-locked-field');
+      mainSelect.title = '';
+    }
+  }
 
   if (countBadge) {
     countBadge.textContent = sorted.length === 0
@@ -3008,92 +3024,274 @@ function getEmployeeMonthlyEntitlementRecord(year: number, month: number) {
   ) || null;
 }
 
+function computeEmployeeMonthlyEntitlementForMonth(year: number, month: number) {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const round2 = (v: number) => Math.round((Number(v) || 0) * 100) / 100;
+  const monthPrefix = `${year}-${pad(month)}-`;
+
+  const emp = currentEmployeesList.find(item => Number(item.id) === Number(activeEmployeeDetailId));
+  const salInput = document.getElementById('empEntSalary') as HTMLInputElement | null;
+  const extraInput = document.getElementById('empEntExtraAllowance') as HTMLInputElement | null;
+
+  const basicSal = salInput && salInput.value !== ''
+    ? Math.max(0, parseFloat(salInput.value) || 0)
+    : Math.max(0, Number(emp?.salary || 0));
+  const extraAllow = extraInput && extraInput.value !== ''
+    ? Math.max(0, parseFloat(extraInput.value) || 0)
+    : Math.max(0, Number(emp?.extra_allowance || 0));
+  const dailyHours = emp && emp.daily_working_hours !== undefined && emp.daily_working_hours !== null && emp.daily_working_hours !== ''
+    ? Math.max(0, Number(emp.daily_working_hours))
+    : 8;
+
+  const monthlyHoursTarget = dailyHours > 0 ? round2(dailyHours * 30) : 0;
+  const monthlyMinutesTarget = Math.round(monthlyHoursTarget * 60);
+  const rates = calculateEmployeeEntitlements(basicSal, dailyHours, extraAllow);
+  const ssStatus = resolveEmployeeSocialSecurityStatusForMonth(year, month);
+
+  const { isTerminated, terminationDate } = getActiveEmployeeAttendanceCutoff();
+  const isMonthAfterTermination = Boolean(
+    isTerminated && terminationDate && `${year}-${pad(month)}-01` > terminationDate
+  );
+
+  // 1) تجميع ساعات ودقائق الدوام والعطل الرسمية من كشف الدوام خلال هذا الشهر فقط
+  let totalWorkMins = 0;
+  let totalHolidayMins = 0;
+  const attMap = getAttendanceByDateMap();
+  attMap.forEach((row: any, wd: string) => {
+    if (!wd.startsWith(monthPrefix)) return;
+    if (isTerminated && terminationDate && wd > terminationDate) return;
+    totalWorkMins += hoursToExactMinutes(row.final_work_hours);
+    totalHolidayMins += hoursToExactMinutes(row.holiday_hours);
+  });
+
+  const regularMins = monthlyMinutesTarget > 0 ? Math.min(totalWorkMins, monthlyMinutesTarget) : totalWorkMins;
+  const regularH = Math.floor(regularMins / 60);
+  const regularM = regularMins % 60;
+
+  const overtimeMins = monthlyMinutesTarget > 0 ? Math.max(0, totalWorkMins - monthlyMinutesTarget) : 0;
+  const overtimeH = Math.floor(overtimeMins / 60);
+  const overtimeM = overtimeMins % 60;
+
+  const holidayH = Math.floor(totalHolidayMins / 60);
+  const holidayM = totalHolidayMins % 60;
+
+  // ساعات العمل غير المكتملة: إن وُجد دوام في الشهر وكان أقل من الساعات الشهرية المقررة
+  const hasIncompleteDeficit = totalWorkMins > 0 && monthlyMinutesTarget > 0 && totalWorkMins < monthlyMinutesTarget;
+  const deficitMins = hasIncompleteDeficit ? (monthlyMinutesTarget - totalWorkMins) : 0;
+  const deficitH = Math.floor(deficitMins / 60);
+  const deficitM = deficitMins % 60;
+
+  // 2) تجميع قيمة الإجازات المستبدلة نقداً من جدول الإجازات السنوية حسب تاريخ الشهر
+  let leaveCashVal = 0;
+  (currentEmployeeLeavesList || []).forEach((row: any) => {
+    const refDate = String(row.from_date || row.to_date || '').trim();
+    if (refDate.startsWith(monthPrefix)) {
+      leaveCashVal += Math.max(0, Number(row.cash_value || 0));
+    }
+  });
+  leaveCashVal = round2(leaveCashVal);
+
+  // 3) تجميع عمولة المبيعات والمسحوبات (السلف) من حركات الموظف لهذا الشهر فقط
+  let monthSales = 0;
+  let monthAdvances = 0;
+  (currentEmployeeDetailTransactions || []).forEach((tx: any) => {
+    const txDate = String(tx.date || '').trim();
+    if (!txDate.startsWith(monthPrefix)) return;
+    const amt = Math.max(0, Number(tx.amount || 0));
+    if (tx.type === 'advance') monthAdvances += amt;
+    else if (tx.type === 'sale') monthSales += amt;
+  });
+  monthSales = round2(monthSales);
+  monthAdvances = round2(monthAdvances);
+
+  // 4) احتساب كافة الـ 14 بنداً وفق المعادلات المعتمدة
+  const month_hours_wage = round2(regularH * rates.hourlyWage);
+  const month_minutes_wage = round2(regularM * rates.minuteWage);
+  const overtime_hours_amount = round2(overtimeH * rates.overtimeHourly);
+  const overtime_minutes_amount = round2(overtimeM * rates.overtimeMinute);
+  const holiday_hours_amount = round2(holidayH * rates.holidayHourly);
+  const holiday_minutes_amount = round2(holidayM * rates.holidayMinute);
+  const ministerial_overtime_diff = isMonthAfterTermination ? 0 : round2(rates.ministerialDiff);
+  const remaining_annual_leave_value = leaveCashVal;
+  const extra_allowance = isMonthAfterTermination ? 0 : round2(extraAllow);
+  const social_security_entitlement = (!isMonthAfterTermination && ssStatus === 'مسجّل مدفوع')
+    ? round2(basicSal * 0.1425)
+    : 0;
+  const sales_commission = monthSales;
+
+  const deduction_social_security = (!isMonthAfterTermination && ssStatus === 'مسجّل')
+    ? round2(basicSal * 0.075)
+    : 0;
+  const deduction_advances = monthAdvances;
+  const deduction_incomplete_hours = hasIncompleteDeficit
+    ? round2(deficitH * rates.hourlyWage + deficitM * rates.minuteWage)
+    : 0;
+
+  const values: Record<string, number> = {
+    month_hours_wage,
+    month_minutes_wage,
+    overtime_hours_amount,
+    overtime_minutes_amount,
+    holiday_hours_amount,
+    holiday_minutes_amount,
+    ministerial_overtime_diff,
+    remaining_annual_leave_value,
+    extra_allowance,
+    social_security_entitlement,
+    sales_commission,
+    deduction_social_security,
+    deduction_advances,
+    deduction_incomplete_hours
+  };
+
+  const earnings = round2(
+    month_hours_wage +
+    month_minutes_wage +
+    overtime_hours_amount +
+    overtime_minutes_amount +
+    holiday_hours_amount +
+    holiday_minutes_amount +
+    ministerial_overtime_diff +
+    remaining_annual_leave_value +
+    extra_allowance +
+    social_security_entitlement +
+    sales_commission
+  );
+
+  const deductions = round2(
+    deduction_social_security +
+    deduction_advances +
+    deduction_incomplete_hours
+  );
+
+  const net = round2(earnings - deductions);
+  const hasMonthlyActivity = Boolean(
+    totalWorkMins > 0 || totalHolidayMins > 0 || leaveCashVal > 0 || monthSales > 0 || monthAdvances > 0
+  );
+  const hasAnyValue = Boolean(earnings > 0 || deductions > 0);
+
+  const hints: Record<string, string> = {
+    month_hours_wage: `${regularH} ساعة × أجر الساعة (${formatWageDecimals(rates.hourlyWage, 2)})`,
+    month_minutes_wage: `${regularM} دقيقة × أجر الدقيقة (${formatWageDecimals(rates.minuteWage, 2)})`,
+    overtime_hours_amount: overtimeH > 0
+      ? `${overtimeH} ساعة إضافية فوق ${monthlyHoursTarget} ساعة × ${formatWageDecimals(rates.overtimeHourly, 2)}`
+      : `0 ساعة إضافية (المقرر الشهري ${monthlyHoursTarget} ساعة)`,
+    overtime_minutes_amount: overtimeM > 0
+      ? `${overtimeM} دقيقة إضافية × ${formatWageDecimals(rates.overtimeMinute, 2)}`
+      : `0 دقيقة إضافية`,
+    holiday_hours_amount: `${holidayH} ساعة عطلة رسمية × ${formatWageDecimals(rates.holidayHourly, 2)}`,
+    holiday_minutes_amount: `${holidayM} دقيقة عطلة رسمية × ${formatWageDecimals(rates.holidayMinute, 2)}`,
+    ministerial_overtime_diff: isMonthAfterTermination
+      ? `متوقف بعد تاريخ الانقطاع (${terminationDate})`
+      : `مرحّل تلقائياً من جدول معلومات الموظف`,
+    remaining_annual_leave_value: `مرحّل من «قيمة الإجازات / دينار أردني» لشهر ${pad(month)}/${year}`,
+    extra_allowance: isMonthAfterTermination
+      ? `متوقف بعد تاريخ الانقطاع (${terminationDate})`
+      : `مرحّل تلقائياً من جدول معلومات الموظف`,
+    social_security_entitlement: isMonthAfterTermination
+      ? `متوقف بعد تاريخ الانقطاع (${terminationDate})`
+      : ssStatus === 'مسجّل مدفوع'
+        ? `مسجّل مدفوع: الراتب الأساسي (${formatWageDecimals(basicSal, 2)}) × 14.25%`
+        : `حالة الضمان (${ssStatus}) ← 0.00`,
+    sales_commission: `مرحّل تلقائياً من مبيعات الموظف لشهر ${pad(month)}/${year}`,
+    deduction_social_security: isMonthAfterTermination
+      ? `متوقف بعد تاريخ الانقطاع (${terminationDate})`
+      : ssStatus === 'مسجّل'
+        ? `مسجّل: الراتب الأساسي (${formatWageDecimals(basicSal, 2)}) × 7.50%`
+        : `حالة الضمان (${ssStatus}) ← 0.00`,
+    deduction_advances: `مرحّل تلقائياً من سحوبات وسلف الموظف لشهر ${pad(month)}/${year}`,
+    deduction_incomplete_hours: hasIncompleteDeficit
+      ? `نقص ${deficitH} ساعة × ${formatWageDecimals(rates.hourlyWage, 2)} + ${deficitM} دقيقة × ${formatWageDecimals(rates.minuteWage, 2)} (دوام ${Math.floor(totalWorkMins / 60)}:${pad(totalWorkMins % 60)} من أصل ${monthlyHoursTarget} ساعة)`
+      : totalWorkMins > 0
+        ? `مكتمل (دوام ${Math.floor(totalWorkMins / 60)}:${pad(totalWorkMins % 60)} من أصل ${monthlyHoursTarget} ساعة)`
+        : `لا يوجد دوام مسجّل في هذا الشهر بعد`
+  };
+
+  return {
+    ent_year: year,
+    ent_month: month,
+    ssStatus,
+    values,
+    hints,
+    earnings,
+    deductions,
+    net,
+    hasMonthlyActivity,
+    hasAnyValue
+  };
+}
+(window as any).computeEmployeeMonthlyEntitlementForMonth = computeEmployeeMonthlyEntitlementForMonth;
+
 function renderEmployeeMonthlyEntMonthsBar() {
   const bar = document.getElementById('empMonthlyEntMonthsBar');
   if (!bar) return;
 
   bar.innerHTML = EMP_MONTHLY_ENT_MONTHS.map(m => {
-    const rec = getEmployeeMonthlyEntitlementRecord(activeEmployeeMonthlyEntYear, m.num);
-    const totals = computeMonthlyEntitlementTotals(rec);
+    const calc = computeEmployeeMonthlyEntitlementForMonth(activeEmployeeMonthlyEntYear, m.num);
     const isActive = m.num === activeEmployeeMonthlyEntMonth;
     const classes = [
       'emp-me-month-btn',
       isActive ? 'active' : '',
-      totals.hasAnyValue ? 'has-data' : ''
+      calc.hasMonthlyActivity ? 'has-data' : ''
     ].filter(Boolean).join(' ');
-    const valText = totals.hasAnyValue ? formatWageDecimals(totals.net, 2) : '—';
-    const valClass = totals.hasAnyValue ? 'emp-me-month-val' : 'emp-me-month-val is-empty';
-    const monthSS = resolveEmployeeSocialSecurityStatusForMonth(activeEmployeeMonthlyEntYear, m.num);
-    const monthSSClass = getSocialSecurityStatusCssClass(monthSS);
+    const valText = calc.hasAnyValue ? formatWageDecimals(calc.net, 2) : '0.00';
+    const valClass = calc.hasAnyValue ? 'emp-me-month-val' : 'emp-me-month-val is-empty';
+    const monthSSClass = getSocialSecurityStatusCssClass(calc.ssStatus);
     return `
       <button type="button" class="${classes}" onclick="selectEmployeeMonthlyEntMonth(${m.num})">
         <span class="emp-me-month-name">${m.pad} - ${m.name}</span>
         <span class="${valClass}">${valText}</span>
-        <span class="emp-me-month-ss ${monthSSClass}">${escapeHtml(monthSS)}</span>
+        <span class="emp-me-month-ss ${monthSSClass}">${escapeHtml(calc.ssStatus)}</span>
       </button>
     `;
   }).join('');
 }
 
 function recalcActiveEmployeeMonthlyEntitlementUI() {
-  let earnings = 0;
-  EMP_ME_EARNING_FIELDS.forEach(f => {
-    const input = document.getElementById(f.inputId) as HTMLInputElement | null;
-    const v = Math.max(0, parseFloat(input?.value || '0') || 0);
-    earnings += v;
-  });
-  let deductions = 0;
-  EMP_ME_DEDUCTION_FIELDS.forEach(f => {
-    const input = document.getElementById(f.inputId) as HTMLInputElement | null;
-    const v = Math.max(0, parseFloat(input?.value || '0') || 0);
-    deductions += v;
-  });
+  populateActiveEmployeeMonthlyEntitlementForm();
+}
+(window as any).recalcActiveEmployeeMonthlyEntitlementUI = recalcActiveEmployeeMonthlyEntitlementUI;
 
-  earnings = Math.round(earnings * 100) / 100;
-  deductions = Math.round(deductions * 100) / 100;
-  const net = Math.round((earnings - deductions) * 100) / 100;
+function populateActiveEmployeeMonthlyEntitlementForm() {
+  const calc = computeEmployeeMonthlyEntitlementForMonth(activeEmployeeMonthlyEntYear, activeEmployeeMonthlyEntMonth);
+  const allFields = [...EMP_ME_EARNING_FIELDS, ...EMP_ME_DEDUCTION_FIELDS];
+  allFields.forEach(f => {
+    const input = document.getElementById(f.inputId) as HTMLInputElement | null;
+    if (input) {
+      const val = Number(calc.values[f.key] || 0);
+      input.value = formatWageDecimals(val, 2);
+    }
+    const hintEl = document.getElementById(`empMeHint_${f.key}`);
+    if (hintEl) {
+      hintEl.textContent = calc.hints[f.key] || '';
+    }
+  });
 
   const earnEl = document.getElementById('empMeSubtotalEarnings');
   const dedEl = document.getElementById('empMeSubtotalDeductions');
   const netEl = document.getElementById('empMeNetTotal');
   const pillEl = document.getElementById('empMonthlyEntNetPill');
 
-  if (earnEl) earnEl.textContent = formatWageDecimals(earnings, 2);
-  if (dedEl) dedEl.textContent = formatWageDecimals(deductions, 2);
+  if (earnEl) earnEl.textContent = formatWageDecimals(calc.earnings, 2);
+  if (dedEl) dedEl.textContent = formatWageDecimals(calc.deductions, 2);
   if (netEl) {
-    netEl.textContent = formatWageDecimals(net, 2);
-    netEl.style.color = net < 0 ? '#dc2626' : '#1e3a8a';
+    netEl.textContent = formatWageDecimals(calc.net, 2);
+    netEl.style.color = calc.net < 0 ? '#dc2626' : '#1e3a8a';
   }
-  const monthMeta = EMP_MONTHLY_ENT_MONTHS.find(m => m.num === activeEmployeeMonthlyEntMonth);
-  if (pillEl) {
-    pillEl.textContent = `صافي ${monthMeta ? monthMeta.name : 'الشهر'}: ${formatWageDecimals(net, 2)}`;
-  }
-}
-(window as any).recalcActiveEmployeeMonthlyEntitlementUI = recalcActiveEmployeeMonthlyEntitlementUI;
-
-function populateActiveEmployeeMonthlyEntitlementForm() {
-  const rec = getEmployeeMonthlyEntitlementRecord(activeEmployeeMonthlyEntYear, activeEmployeeMonthlyEntMonth);
-  const allFields = [...EMP_ME_EARNING_FIELDS, ...EMP_ME_DEDUCTION_FIELDS];
-  allFields.forEach(f => {
-    const input = document.getElementById(f.inputId) as HTMLInputElement | null;
-    if (!input) return;
-    const val = Number(rec?.[f.key] || 0);
-    input.value = val > 0 ? val.toFixed(2) : '';
-  });
 
   const monthMeta = EMP_MONTHLY_ENT_MONTHS.find(m => m.num === activeEmployeeMonthlyEntMonth);
   const labelEl = document.getElementById('empMonthlyEntActiveLabel');
   if (labelEl && monthMeta) {
     labelEl.textContent = `شهر ${monthMeta.pad} - ${monthMeta.name} ${activeEmployeeMonthlyEntYear}`;
   }
+  if (pillEl) {
+    pillEl.textContent = `صافي ${monthMeta ? monthMeta.name : 'الشهر'}: ${formatWageDecimals(calc.net, 2)}`;
+  }
   const socialBadgeEl = document.getElementById('empMonthlyEntSocialBadge');
   if (socialBadgeEl) {
-    const monthSS = resolveEmployeeSocialSecurityStatusForMonth(activeEmployeeMonthlyEntYear, activeEmployeeMonthlyEntMonth);
-    socialBadgeEl.textContent = `حالة الضمان: ${monthSS}`;
-    socialBadgeEl.className = `emp-ss-pill ${getSocialSecurityStatusCssClass(monthSS)}`;
+    socialBadgeEl.textContent = `حالة الضمان: ${calc.ssStatus}`;
+    socialBadgeEl.className = `emp-ss-pill ${getSocialSecurityStatusCssClass(calc.ssStatus)}`;
   }
-
-  recalcActiveEmployeeMonthlyEntitlementUI();
 }
 
 function renderEmployeeMonthlyEntAnnualTable() {
@@ -3105,7 +3303,7 @@ function renderEmployeeMonthlyEntAnnualTable() {
     <tr>
       <th style="text-align: right; min-width: 220px; background: #1e3a5f !important; color: #fff !important;">البند (${activeEmployeeMonthlyEntYear})</th>
       ${EMP_MONTHLY_ENT_MONTHS.map(m => `
-        <th style="cursor: pointer; background: ${m.num === activeEmployeeMonthlyEntMonth ? '#0f766e' : '#334155'} !important; color: #fff !important;" onclick="selectEmployeeMonthlyEntMonth(${m.num})" title="انقر لتعديل شهر ${m.name}">
+        <th style="cursor: pointer; background: ${m.num === activeEmployeeMonthlyEntMonth ? '#0f766e' : '#334155'} !important; color: #fff !important;" onclick="selectEmployeeMonthlyEntMonth(${m.num})" title="انقر لعرض شهر ${m.name}">
           ${m.pad}<br><span style="font-size: 7.5pt; font-weight: 600;">${m.name}</span>
         </th>
       `).join('')}
@@ -3113,13 +3311,12 @@ function renderEmployeeMonthlyEntAnnualTable() {
     </tr>
   `;
 
-  const monthRecords = EMP_MONTHLY_ENT_MONTHS.map(m => getEmployeeMonthlyEntitlementRecord(activeEmployeeMonthlyEntYear, m.num));
+  const monthCalcs = EMP_MONTHLY_ENT_MONTHS.map(m => computeEmployeeMonthlyEntitlementForMonth(activeEmployeeMonthlyEntYear, m.num));
   const rowsHtml: string[] = [];
 
-  const ssCells = EMP_MONTHLY_ENT_MONTHS.map(m => {
-    const st = resolveEmployeeSocialSecurityStatusForMonth(activeEmployeeMonthlyEntYear, m.num);
-    const cls = getSocialSecurityStatusCssClass(st);
-    return `<td style="direction: rtl;"><span class="emp-me-month-ss ${cls}" style="display:inline-block;">${escapeHtml(st)}</span></td>`;
+  const ssCells = monthCalcs.map(c => {
+    const cls = getSocialSecurityStatusCssClass(c.ssStatus);
+    return `<td style="direction: rtl;"><span class="emp-me-month-ss ${cls}" style="display:inline-block;">${escapeHtml(c.ssStatus)}</span></td>`;
   }).join('');
   rowsHtml.push(`
     <tr style="background: #f8fafc;">
@@ -3137,8 +3334,8 @@ function renderEmployeeMonthlyEntAnnualTable() {
 
   EMP_ME_EARNING_FIELDS.forEach(f => {
     let rowTotal = 0;
-    const cells = monthRecords.map(rec => {
-      const v = Math.max(0, Number(rec?.[f.key] || 0));
+    const cells = monthCalcs.map(c => {
+      const v = Math.max(0, Number(c.values[f.key] || 0));
       rowTotal += v;
       return `<td style="color: ${v > 0 ? '#0f766e' : '#94a3b8'}; font-weight: ${v > 0 ? '700' : '500'};">${v > 0 ? formatWageDecimals(v, 2) : '—'}</td>`;
     }).join('');
@@ -3153,10 +3350,9 @@ function renderEmployeeMonthlyEntAnnualTable() {
 
   // صف إجمالي تفصيل الأجور لكل شهر
   let yearTotalEarnings = 0;
-  const earnSubtotalCells = monthRecords.map(rec => {
-    const t = computeMonthlyEntitlementTotals(rec).earnings;
-    yearTotalEarnings += t;
-    return `<td style="font-weight: 900; color: #065f46; background: #ecfdf5;">${formatWageDecimals(t, 2)}</td>`;
+  const earnSubtotalCells = monthCalcs.map(c => {
+    yearTotalEarnings += c.earnings;
+    return `<td style="font-weight: 900; color: #065f46; background: #ecfdf5;">${formatWageDecimals(c.earnings, 2)}</td>`;
   }).join('');
   rowsHtml.push(`
     <tr>
@@ -3174,8 +3370,8 @@ function renderEmployeeMonthlyEntAnnualTable() {
 
   EMP_ME_DEDUCTION_FIELDS.forEach(f => {
     let rowTotal = 0;
-    const cells = monthRecords.map(rec => {
-      const v = Math.max(0, Number(rec?.[f.key] || 0));
+    const cells = monthCalcs.map(c => {
+      const v = Math.max(0, Number(c.values[f.key] || 0));
       rowTotal += v;
       return `<td style="color: ${v > 0 ? '#b91c1c' : '#94a3b8'}; font-weight: ${v > 0 ? '700' : '500'};">${v > 0 ? formatWageDecimals(v, 2) : '—'}</td>`;
     }).join('');
@@ -3190,10 +3386,9 @@ function renderEmployeeMonthlyEntAnnualTable() {
 
   // صف إجمالي الاقتطاعات
   let yearTotalDeductions = 0;
-  const dedSubtotalCells = monthRecords.map(rec => {
-    const t = computeMonthlyEntitlementTotals(rec).deductions;
-    yearTotalDeductions += t;
-    return `<td style="font-weight: 900; color: #991b1b; background: #fef2f2;">${formatWageDecimals(t, 2)}</td>`;
+  const dedSubtotalCells = monthCalcs.map(c => {
+    yearTotalDeductions += c.deductions;
+    return `<td style="font-weight: 900; color: #991b1b; background: #fef2f2;">${formatWageDecimals(c.deductions, 2)}</td>`;
   }).join('');
   rowsHtml.push(`
     <tr>
@@ -3205,9 +3400,8 @@ function renderEmployeeMonthlyEntAnnualTable() {
 
   // صف صافي المستحقات لكل شهر
   const yearTotalNet = Math.round((yearTotalEarnings - yearTotalDeductions) * 100) / 100;
-  const netCells = monthRecords.map(rec => {
-    const t = computeMonthlyEntitlementTotals(rec).net;
-    return `<td style="font-weight: 900; color: ${t < 0 ? '#dc2626' : '#1e3a8a'}; background: #eff6ff;">${formatWageDecimals(t, 2)}</td>`;
+  const netCells = monthCalcs.map(c => {
+    return `<td style="font-weight: 900; color: ${c.net < 0 ? '#dc2626' : '#1e3a8a'}; background: #eff6ff;">${formatWageDecimals(c.net, 2)}</td>`;
   }).join('');
   rowsHtml.push(`
     <tr>
@@ -3289,22 +3483,14 @@ async function loadEmployeeMonthlyEntitlements(empId: any) {
 
 async function saveActiveEmployeeMonthlyEntitlement(showExplicitToast: boolean = false) {
   if (!activeEmployeeDetailId) return;
+  const calc = computeEmployeeMonthlyEntitlementForMonth(activeEmployeeMonthlyEntYear, activeEmployeeMonthlyEntMonth);
   const payload: any = {
     ent_year: activeEmployeeMonthlyEntYear,
-    ent_month: activeEmployeeMonthlyEntMonth
+    ent_month: activeEmployeeMonthlyEntMonth,
+    ...calc.values
   };
 
-  const allFields = [...EMP_ME_EARNING_FIELDS, ...EMP_ME_DEDUCTION_FIELDS];
-  allFields.forEach(f => {
-    const input = document.getElementById(f.inputId) as HTMLInputElement | null;
-    const numVal = Math.max(0, Math.round((parseFloat(input?.value || '0') || 0) * 100) / 100);
-    payload[f.key] = numVal;
-    if (input && numVal > 0) {
-      input.value = numVal.toFixed(2);
-    }
-  });
-
-  recalcActiveEmployeeMonthlyEntitlementUI();
+  populateActiveEmployeeMonthlyEntitlementForm();
 
   try {
     const res = await fetch('/api/modules/employees/' + activeEmployeeDetailId + '/monthly-entitlements', {
@@ -3331,7 +3517,7 @@ async function saveActiveEmployeeMonthlyEntitlement(showExplicitToast: boolean =
     const monthLabel = monthMeta ? `${monthMeta.name} ${activeEmployeeMonthlyEntYear}` : String(activeEmployeeMonthlyEntMonth);
     notifyToastSafe(
       showExplicitToast
-        ? `تم حفظ مستحقات وأجور شهر ${monthLabel} بنجاح!`
+        ? `تم تثبيت وحفظ مستحقات وأجور شهر ${monthLabel} في قاعدة البيانات بنجاح!`
         : `تم حفظ مستحقات شهر ${monthLabel} تلقائياً`
     );
   } catch (err) {
@@ -3340,20 +3526,6 @@ async function saveActiveEmployeeMonthlyEntitlement(showExplicitToast: boolean =
   }
 }
 (window as any).saveActiveEmployeeMonthlyEntitlement = saveActiveEmployeeMonthlyEntitlement;
-
-async function clearActiveEmployeeMonthlyEntitlement() {
-  const monthMeta = EMP_MONTHLY_ENT_MONTHS.find(m => m.num === activeEmployeeMonthlyEntMonth);
-  const monthLabel = monthMeta ? `${monthMeta.name} ${activeEmployeeMonthlyEntYear}` : String(activeEmployeeMonthlyEntMonth);
-  if (!confirm(`هل أنت متأكد من تفريغ كافة قيم مستحقات وأجور شهر ${monthLabel}؟`)) return;
-
-  const allFields = [...EMP_ME_EARNING_FIELDS, ...EMP_ME_DEDUCTION_FIELDS];
-  allFields.forEach(f => {
-    const input = document.getElementById(f.inputId) as HTMLInputElement | null;
-    if (input) input.value = '';
-  });
-  await saveActiveEmployeeMonthlyEntitlement(true);
-}
-(window as any).clearActiveEmployeeMonthlyEntitlement = clearActiveEmployeeMonthlyEntitlement;
 
 // ============================================================================
 // الإجازات السنوية وجدول كشف الإجازات لكل موظف
@@ -3589,7 +3761,7 @@ function renderEmployeeLeavesTable() {
 
     tr.innerHTML = `
       <td style="text-align: center;">
-        <input type="number" step="any" min="0" class="form-input" id="empLeaveDays_${row.id}" value="${leaveDaysVal > 0 ? leaveDaysVal : ''}" placeholder="0" onchange="onEmployeeLeaveRowChange(${row.id}, 'leave_days', this.value)" style="text-align: center; font-weight: 700; color: #0f766e; direction: ltr;">
+        <input type="number" step="any" min="0" class="form-input erp-locked-field" id="empLeaveDays_${row.id}" value="${leaveDaysVal > 0 ? leaveDaysVal : ''}" placeholder="0" readonly tabindex="-1" title="خانة محسوبة تلقائياً من تاريخ بداية ونهاية الإجازة — لا يمكن التعديل اليدوي" style="text-align: center; font-weight: 700; color: #0f766e; direction: ltr;">
       </td>
       <td style="text-align: center;">
         <input type="date" class="form-input" id="empLeaveFrom_${row.id}" value="${escapeHtml(row.from_date || '')}" onchange="onEmployeeLeaveRowChange(${row.id}, 'from_date', this.value)" style="text-align: center; font-weight: 600;">
@@ -3601,7 +3773,7 @@ function renderEmployeeLeavesTable() {
         <input type="number" step="any" min="0" class="form-input" id="empLeaveCashed_${row.id}" value="${cashedDaysVal > 0 ? cashedDaysVal : ''}" placeholder="0" onchange="onEmployeeLeaveRowChange(${row.id}, 'cashed_days', this.value)" style="text-align: center; font-weight: 700; color: #7c3aed; direction: ltr;">
       </td>
       <td style="text-align: center;">
-        <input type="number" step="any" min="0" class="form-input" id="empLeaveCashVal_${row.id}" value="${cashVal > 0 ? cashVal.toFixed(2) : ''}" placeholder="0.00" onchange="onEmployeeLeaveRowChange(${row.id}, 'cash_value', this.value)" style="text-align: center; font-weight: 800; color: #059669; direction: ltr;">
+        <input type="number" step="any" min="0" class="form-input erp-locked-field" id="empLeaveCashVal_${row.id}" value="${cashVal > 0 ? cashVal.toFixed(2) : ''}" placeholder="0.00" readonly tabindex="-1" title="خانة محسوبة تلقائياً (أيام الاستبدال × أجر اليوم) — لا يمكن التعديل اليدوي" style="text-align: center; font-weight: 800; color: #059669; direction: ltr;">
       </td>
       <td style="text-align: center;">
         <button type="button" class="btn-del-row" title="حذف السطر" onclick="deleteEmployeeLeaveRow(${row.id})">✕</button>
@@ -3703,6 +3875,9 @@ async function onEmployeeLeaveRowChange(leaveId: number, field: string, rawValue
   const row = currentEmployeeLeavesList.find((r: any) => Number(r.id) === Number(leaveId));
   if (!row) return;
 
+  if (field === 'leave_days' || field === 'cash_value') {
+    return;
+  }
   if (field === 'from_date' || field === 'to_date') {
     row[field] = String(rawValue || '').trim();
     const calcDays = computeInclusiveLeaveDays(row.from_date, row.to_date);
@@ -3714,8 +3889,6 @@ async function onEmployeeLeaveRowChange(leaveId: number, field: string, rawValue
     if (row.from_date && /^\d{4}/.test(row.from_date)) {
       row.leave_year = parseInt(row.from_date.slice(0, 4), 10);
     }
-  } else if (field === 'leave_days') {
-    row.leave_days = Math.max(0, parseFloat(rawValue) || 0);
   } else if (field === 'cashed_days') {
     const cDays = Math.max(0, parseFloat(rawValue) || 0);
     row.cashed_days = cDays;
@@ -3725,14 +3898,10 @@ async function onEmployeeLeaveRowChange(leaveId: number, field: string, rawValue
     row.cash_value = autoCashVal;
     const cashValInput = document.getElementById(`empLeaveCashVal_${leaveId}`) as HTMLInputElement | null;
     if (cashValInput) cashValInput.value = autoCashVal > 0 ? autoCashVal.toFixed(2) : '';
-  } else if (field === 'cash_value') {
-    const valNum = Math.max(0, Math.round((parseFloat(rawValue) || 0) * 100) / 100);
-    row.cash_value = valNum;
-    const cashValInput = document.getElementById(`empLeaveCashVal_${leaveId}`) as HTMLInputElement | null;
-    if (cashValInput && valNum > 0) cashValInput.value = valNum.toFixed(2);
   }
 
   recalcEmployeeLeavesSummaryUI();
+  refreshMonthlyEntitlementSocialStatusUI();
   if (field === 'from_date') {
     renderEmployeeLeavesTable();
   }
@@ -3766,6 +3935,7 @@ async function deleteEmployeeLeaveRow(leaveId: number) {
     if (!res.ok) throw new Error('تعذر حذف سجل الإجازة');
     currentEmployeeLeavesList = currentEmployeeLeavesList.filter((r: any) => Number(r.id) !== Number(leaveId));
     renderEmployeeLeavesTable();
+    refreshMonthlyEntitlementSocialStatusUI();
     notifyToastSafe('تم حذف سطر الإجازة بنجاح');
   } catch (err) {
     console.error('Error deleting employee leave row:', err);
@@ -4201,13 +4371,13 @@ function renderEmployeeAttendanceTable() {
           </select>
         </td>
         <td>
-          <input type="text" inputmode="numeric" class="form-input" id="empAttHolidayHrs_${key}" value="${hHours > 0 ? formatHoursAsTime(hHours) : ''}" placeholder="00:00" onchange="onEmployeeAttendanceDateChange('${key}', 'holiday_hours', this.value)" style="text-align: center; font-weight: 700; color: #0284c7; direction: ltr;">
+          <input type="text" inputmode="numeric" class="form-input erp-locked-field" id="empAttHolidayHrs_${key}" value="${hHours > 0 ? formatHoursAsTime(hHours) : ''}" placeholder="00:00" readonly tabindex="-1" title="خانة محسوبة تلقائياً (إجمالي ساعات العمل النهائية × 0.5) — لا يمكن التعديل اليدوي" style="text-align: center; font-weight: 700; color: #0284c7; direction: ltr;">
         </td>
         <td>
-          <input type="text" inputmode="numeric" class="form-input" id="empAttWorkHrs_${key}" value="${wHours > 0 ? formatHoursAsTime(wHours) : ''}" placeholder="00:00" onchange="onEmployeeAttendanceDateChange('${key}', 'work_hours', this.value)" style="text-align: center; font-weight: 700; color: #1e293b; direction: ltr;">
+          <input type="text" inputmode="numeric" class="form-input erp-locked-field" id="empAttWorkHrs_${key}" value="${wHours > 0 ? formatHoursAsTime(wHours) : ''}" placeholder="00:00" readonly tabindex="-1" title="خانة محسوبة تلقائياً (تسجيل خروج − تسجيل الدخول) — لا يمكن التعديل اليدوي" style="text-align: center; font-weight: 700; color: #1e293b; direction: ltr;">
         </td>
         <td>
-          <input type="text" inputmode="numeric" class="form-input" id="empAttFirstLeave_${key}" value="${fLeave > 0 ? formatHoursAsTime(fLeave) : ''}" placeholder="00:00" onchange="onEmployeeAttendanceDateChange('${key}', 'first_leave_hours', this.value)" style="text-align: center; font-weight: 700; color: #7c3aed; direction: ltr;">
+          <input type="text" inputmode="numeric" class="form-input erp-locked-field" id="empAttFirstLeave_${key}" value="${fLeave > 0 ? formatHoursAsTime(fLeave) : ''}" placeholder="00:00" readonly tabindex="-1" title="خانة محسوبة تلقائياً (وقت الوصول − وقت المغادرة) — لا يمكن التعديل اليدوي" style="text-align: center; font-weight: 700; color: #7c3aed; direction: ltr;">
         </td>
         <td>
           <input type="text" inputmode="numeric" class="form-input" id="empAttSecondLeave_${key}" value="${sLeave > 0 ? formatHoursAsTime(sLeave) : ''}" placeholder="00:00" onchange="onEmployeeAttendanceDateChange('${key}', 'second_leave_hours', this.value)" style="text-align: center; font-weight: 700; color: #7c3aed; direction: ltr;">
@@ -4426,16 +4596,12 @@ function onEmployeeAttendanceDateChange(workDate: string, field: string, rawValu
     }
   } else if (field === 'leave_status' || field === 'notes') {
     row[field] = String(rawValue || '').trim();
-  } else if (field === 'holiday_hours' || field === 'work_hours' || field === 'first_leave_hours' || field === 'second_leave_hours') {
+  } else if (field === 'holiday_hours' || field === 'work_hours' || field === 'first_leave_hours') {
+    return;
+  } else if (field === 'second_leave_hours') {
     const valHours = parseTimeDurationToHours(rawValue);
-    row[field] = valHours;
-    const inputMap: Record<string, string> = {
-      holiday_hours: `empAttHolidayHrs_${key}`,
-      work_hours: `empAttWorkHrs_${key}`,
-      first_leave_hours: `empAttFirstLeave_${key}`,
-      second_leave_hours: `empAttSecondLeave_${key}`
-    };
-    const inp = document.getElementById(inputMap[field]) as HTMLInputElement | null;
+    row.second_leave_hours = valHours;
+    const inp = document.getElementById(`empAttSecondLeave_${key}`) as HTMLInputElement | null;
     if (inp) inp.value = valHours > 0 ? formatHoursAsTime(valHours) : '';
   }
 
@@ -4466,6 +4632,7 @@ function onEmployeeAttendanceDateChange(workDate: string, field: string, rawValu
   }
 
   updateEmployeeAttendanceSummaryUI();
+  refreshMonthlyEntitlementSocialStatusUI();
   if (autoHolidayToast) {
     notifyToastSafe(autoHolidayToast);
   }
@@ -4533,6 +4700,7 @@ async function clearEmployeeAttendanceDate(workDate: string) {
     }
     currentEmployeeAttendanceList = currentEmployeeAttendanceList.filter((r: any) => String(r?.work_date || '').trim() !== key);
     renderEmployeeAttendanceTable();
+    refreshMonthlyEntitlementSocialStatusUI();
     notifyToastSafe(`تم تفريغ بيانات يوم ${key}`);
   } catch (err) {
     console.error('Error clearing attendance date:', err);

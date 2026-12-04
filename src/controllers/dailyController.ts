@@ -285,6 +285,7 @@ function setSheetLockedState(locked) {
     '.sales-binding, .table-input, #notesTextarea, .deposit-date-binding, #perfume_desc, #perfume_debit, #perfume_credit'
   );
   inputsToToggle.forEach(input => {
+    if (input.classList.contains('erp-locked-field')) return;
     const isSelect = input.tagName === 'SELECT';
     if (locked) {
       if (isSelect) {

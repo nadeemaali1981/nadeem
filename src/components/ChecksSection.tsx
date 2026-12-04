@@ -1377,8 +1377,10 @@ function ChecksContent() {
                   <label>7- اليوم (يوم الاستحقاق)</label>
                   <input
                     type="text"
-                    className="form-input"
+                    className="form-input erp-locked-field"
                     readOnly
+                    tabIndex={-1}
+                    title="خانة محسوبة تلقائياً من تاريخ الاستحقاق — لا يمكن التعديل اليدوي"
                     value={modalDayName}
                     style={{ background: '#f8fafc', fontWeight: 800, color: '#1e3a8a' }}
                   />
@@ -1389,8 +1391,10 @@ function ChecksContent() {
                   <label>8- متبقي على تحصيله / يوم</label>
                   <input
                     type="text"
-                    className="form-input"
+                    className="form-input erp-locked-field"
                     readOnly
+                    tabIndex={-1}
+                    title="خانة محسوبة تلقائياً — لا يمكن التعديل اليدوي"
                     value={
                       (parseFloat(formAmount) || 0) > 0 && modalRemainingAmount <= 0
                         ? 'تم التسديد'
@@ -1447,8 +1451,10 @@ function ChecksContent() {
                   <label>10- المتبقي من الشيك (القيمة − الدفعات)</label>
                   <input
                     type="text"
-                    className="form-input"
+                    className="form-input erp-locked-field"
                     readOnly
+                    tabIndex={-1}
+                    title="خانة محسوبة تلقائياً (القيمة − الدفعات) — لا يمكن التعديل اليدوي"
                     value={formatMoney(modalRemainingAmount)}
                     style={{
                       background: modalRemainingAmount > 0 ? '#fef2f2' : '#ecfdf5',
