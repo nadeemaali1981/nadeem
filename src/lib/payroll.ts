@@ -109,6 +109,7 @@ export function calculateMonthlyPayroll(
     const n = Number(v);
     return Number.isFinite(n) ? n : 0;
   };
+  const round2 = (n: number) => Math.round(n * 100) / 100;
   const round3 = (n: number) => Math.round(n * 1000) / 1000;
   const round4 = (n: number) => Math.round(n * 10000) / 10000;
 
@@ -220,8 +221,8 @@ export function calculateMonthlyPayroll(
     total_entitlements_before_commission: round3(totalEntitlementsBeforeCommission),
     total_deductions: round3(totalDeductions),
     remaining_salary_before_commission: round3(remainingSalaryBeforeCommission),
-    total_entitlements_with_commission: round3(totalEntitlementsWithCommission),
-    net_payable_with_commission: round3(netPayableWithCommission)
+    total_entitlements_with_commission: round2(totalEntitlementsWithCommission),
+    net_payable_with_commission: round2(netPayableWithCommission)
   };
 }
 

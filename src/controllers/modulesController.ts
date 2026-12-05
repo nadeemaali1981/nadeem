@@ -3141,14 +3141,14 @@ function computeEmployeeMonthlyEntitlementForMonth(year: number, month: number) 
   const earningsBeforeCommission = round3(
     payroll.total_entitlements_before_commission + social_security_entitlement
   );
-  const earnings = round3(
+  const earnings = round2(
     payroll.total_entitlements_with_commission + social_security_entitlement
   );
   const deductions = payroll.total_deductions;
   const remainingBeforeCommission = round3(
     payroll.remaining_salary_before_commission + social_security_entitlement
   );
-  const net = round3(
+  const net = round2(
     payroll.net_payable_with_commission + social_security_entitlement
   );
 
@@ -3251,7 +3251,7 @@ function renderEmployeeMonthlyEntMonthsBar() {
       isActive ? 'active' : '',
       calc.hasMonthlyActivity ? 'has-data' : ''
     ].filter(Boolean).join(' ');
-    const valText = calc.hasAnyValue ? formatWageDecimals(calc.net, 3) : '0.000';
+    const valText = calc.hasAnyValue ? formatWageDecimals(calc.net, 2) : '0.00';
     const valClass = calc.hasAnyValue ? 'emp-me-month-val' : 'emp-me-month-val is-empty';
     const monthSSClass = getSocialSecurityStatusCssClass(calc.ssStatus);
     return `
@@ -3292,14 +3292,14 @@ function populateActiveEmployeeMonthlyEntitlementForm() {
   const pillEl = document.getElementById('empMonthlyEntNetPill');
 
   if (earnBeforeCommEl) earnBeforeCommEl.textContent = formatWageDecimals(calc.earningsBeforeCommission, 3);
-  if (earnEl) earnEl.textContent = formatWageDecimals(calc.earnings, 3);
+  if (earnEl) earnEl.textContent = formatWageDecimals(calc.earnings, 2);
   if (dedEl) dedEl.textContent = formatWageDecimals(calc.deductions, 3);
   if (remBeforeCommEl) {
     remBeforeCommEl.textContent = formatWageDecimals(calc.remainingBeforeCommission, 3);
     remBeforeCommEl.style.color = calc.remainingBeforeCommission < 0 ? '#dc2626' : '#0f766e';
   }
   if (netEl) {
-    netEl.textContent = formatWageDecimals(calc.net, 3);
+    netEl.textContent = formatWageDecimals(calc.net, 2);
     netEl.style.color = calc.net < 0 ? '#dc2626' : '#1e3a8a';
   }
 
@@ -3309,7 +3309,7 @@ function populateActiveEmployeeMonthlyEntitlementForm() {
     labelEl.textContent = `شهر ${monthMeta.pad} - ${monthMeta.name} ${activeEmployeeMonthlyEntYear}`;
   }
   if (pillEl) {
-    pillEl.textContent = `صافي ${monthMeta ? monthMeta.name : 'الشهر'}: ${formatWageDecimals(calc.net, 3)}`;
+    pillEl.textContent = `صافي ${monthMeta ? monthMeta.name : 'الشهر'}: ${formatWageDecimals(calc.net, 2)}`;
   }
   const socialBadgeEl = document.getElementById('empMonthlyEntSocialBadge');
   if (socialBadgeEl) {
@@ -3390,13 +3390,14 @@ function renderEmployeeMonthlyEntAnnualTable() {
   let yearTotalEarnings = 0;
   const earnSubtotalCells = monthCalcs.map(c => {
     yearTotalEarnings += c.earnings;
-    return `<td style="font-weight: 900; color: #065f46; background: #ecfdf5;">${formatWageDecimals(c.earnings, 3)}</td>`;
+    return `<td style="font-weight: 900; color: #065f46; background: #ecfdf5;">${formatWageDecimals(c.earnings, 2)}</td>`;
   }).join('');
+  yearTotalEarnings = Math.round(yearTotalEarnings * 100) / 100;
   rowsHtml.push(`
     <tr>
       <td class="emp-me-annual-label" style="background: #ecfdf5; color: #065f46; font-weight: 900;">إجمالي تفصيل الأجور (مع العمولة)</td>
       ${earnSubtotalCells}
-      <td style="font-weight: 900; color: #065f46; background: #d1fae5;">${formatWageDecimals(yearTotalEarnings, 3)}</td>
+      <td style="font-weight: 900; color: #065f46; background: #d1fae5;">${formatWageDecimals(yearTotalEarnings, 2)}</td>
     </tr>
   `);
 
@@ -3450,15 +3451,15 @@ function renderEmployeeMonthlyEntAnnualTable() {
   `);
 
   // صف صافي المستحقات مع العمولة لكل شهر
-  const yearTotalNet = Math.round((yearTotalEarnings - yearTotalDeductions) * 1000) / 1000;
+  const yearTotalNet = Math.round(monthCalcs.reduce((acc, c) => acc + c.net, 0) * 100) / 100;
   const netCells = monthCalcs.map(c => {
-    return `<td style="font-weight: 900; color: ${c.net < 0 ? '#dc2626' : '#1e3a8a'}; background: #eff6ff;">${formatWageDecimals(c.net, 3)}</td>`;
+    return `<td style="font-weight: 900; color: ${c.net < 0 ? '#dc2626' : '#1e3a8a'}; background: #eff6ff;">${formatWageDecimals(c.net, 2)}</td>`;
   }).join('');
   rowsHtml.push(`
     <tr>
       <td class="emp-me-annual-label" style="background: #eff6ff; color: #1e3a8a; font-weight: 900;">صافي المستحقات والأجور (مع العمولة)</td>
       ${netCells}
-      <td style="font-weight: 900; color: ${yearTotalNet < 0 ? '#dc2626' : '#1e3a8a'}; background: #dbeafe;">${formatWageDecimals(yearTotalNet, 3)}</td>
+      <td style="font-weight: 900; color: ${yearTotalNet < 0 ? '#dc2626' : '#1e3a8a'}; background: #dbeafe;">${formatWageDecimals(yearTotalNet, 2)}</td>
     </tr>
   `);
 
