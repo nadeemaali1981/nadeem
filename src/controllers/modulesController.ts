@@ -3138,14 +3138,14 @@ function computeEmployeeMonthlyEntitlementForMonth(year: number, month: number) 
     deduction_incomplete_hours: payroll.deduction_incomplete_hours
   };
 
-  const earningsBeforeCommission = round3(
+  const earningsBeforeCommission = round2(
     payroll.total_entitlements_before_commission + social_security_entitlement
   );
   const earnings = round2(
     payroll.total_entitlements_with_commission + social_security_entitlement
   );
   const deductions = payroll.total_deductions;
-  const remainingBeforeCommission = round3(
+  const remainingBeforeCommission = round2(
     payroll.remaining_salary_before_commission + social_security_entitlement
   );
   const net = round2(
@@ -3291,11 +3291,11 @@ function populateActiveEmployeeMonthlyEntitlementForm() {
   const netEl = document.getElementById('empMeNetTotal');
   const pillEl = document.getElementById('empMonthlyEntNetPill');
 
-  if (earnBeforeCommEl) earnBeforeCommEl.textContent = formatWageDecimals(calc.earningsBeforeCommission, 3);
+  if (earnBeforeCommEl) earnBeforeCommEl.textContent = formatWageDecimals(calc.earningsBeforeCommission, 2);
   if (earnEl) earnEl.textContent = formatWageDecimals(calc.earnings, 2);
   if (dedEl) dedEl.textContent = formatWageDecimals(calc.deductions, 3);
   if (remBeforeCommEl) {
-    remBeforeCommEl.textContent = formatWageDecimals(calc.remainingBeforeCommission, 3);
+    remBeforeCommEl.textContent = formatWageDecimals(calc.remainingBeforeCommission, 2);
     remBeforeCommEl.style.color = calc.remainingBeforeCommission < 0 ? '#dc2626' : '#0f766e';
   }
   if (netEl) {
@@ -3376,13 +3376,14 @@ function renderEmployeeMonthlyEntAnnualTable() {
   let yearTotalBeforeComm = 0;
   const earnBeforeCommCells = monthCalcs.map(c => {
     yearTotalBeforeComm += c.earningsBeforeCommission;
-    return `<td style="font-weight: 800; color: #0f766e; background: #f0fdfa;">${formatWageDecimals(c.earningsBeforeCommission, 3)}</td>`;
+    return `<td style="font-weight: 800; color: #0f766e; background: #f0fdfa;">${formatWageDecimals(c.earningsBeforeCommission, 2)}</td>`;
   }).join('');
+  yearTotalBeforeComm = Math.round(yearTotalBeforeComm * 100) / 100;
   rowsHtml.push(`
     <tr>
       <td class="emp-me-annual-label" style="background: #f0fdfa; color: #0f766e; font-weight: 800;">إجمالي المستحقات قبل العمولة</td>
       ${earnBeforeCommCells}
-      <td style="font-weight: 800; color: #0f766e; background: #ccfbf1;">${formatWageDecimals(yearTotalBeforeComm, 3)}</td>
+      <td style="font-weight: 800; color: #0f766e; background: #ccfbf1;">${formatWageDecimals(yearTotalBeforeComm, 2)}</td>
     </tr>
   `);
 
@@ -3438,15 +3439,15 @@ function renderEmployeeMonthlyEntAnnualTable() {
   `);
 
   // صف المتبقي من الراتب قبل العمولة
-  const yearTotalRemBeforeComm = Math.round((yearTotalBeforeComm - yearTotalDeductions) * 1000) / 1000;
+  const yearTotalRemBeforeComm = Math.round(monthCalcs.reduce((acc, c) => acc + c.remainingBeforeCommission, 0) * 100) / 100;
   const remBeforeCommCells = monthCalcs.map(c => {
-    return `<td style="font-weight: 800; color: ${c.remainingBeforeCommission < 0 ? '#dc2626' : '#0f766e'}; background: #f8fafc;">${formatWageDecimals(c.remainingBeforeCommission, 3)}</td>`;
+    return `<td style="font-weight: 800; color: ${c.remainingBeforeCommission < 0 ? '#dc2626' : '#0f766e'}; background: #f8fafc;">${formatWageDecimals(c.remainingBeforeCommission, 2)}</td>`;
   }).join('');
   rowsHtml.push(`
     <tr>
       <td class="emp-me-annual-label" style="background: #f8fafc; color: #0f766e; font-weight: 800;">المتبقي من الراتب قبل العمولة</td>
       ${remBeforeCommCells}
-      <td style="font-weight: 800; color: ${yearTotalRemBeforeComm < 0 ? '#dc2626' : '#0f766e'}; background: #e2e8f0;">${formatWageDecimals(yearTotalRemBeforeComm, 3)}</td>
+      <td style="font-weight: 800; color: ${yearTotalRemBeforeComm < 0 ? '#dc2626' : '#0f766e'}; background: #e2e8f0;">${formatWageDecimals(yearTotalRemBeforeComm, 2)}</td>
     </tr>
   `);
 

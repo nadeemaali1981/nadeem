@@ -218,9 +218,9 @@ export function calculateMonthlyPayroll(
     deduction_social_security: round3(deductionSocialSecurity),
     deduction_advances: round3(deductionAdvances),
     deduction_incomplete_hours: round3(deductionIncompleteHours),
-    total_entitlements_before_commission: round3(totalEntitlementsBeforeCommission),
+    total_entitlements_before_commission: round2(totalEntitlementsBeforeCommission),
     total_deductions: round3(totalDeductions),
-    remaining_salary_before_commission: round3(remainingSalaryBeforeCommission),
+    remaining_salary_before_commission: round2(remainingSalaryBeforeCommission),
     total_entitlements_with_commission: round2(totalEntitlementsWithCommission),
     net_payable_with_commission: round2(netPayableWithCommission)
   };
