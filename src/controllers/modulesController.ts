@@ -4525,7 +4525,7 @@ function updateEmployeeAttendanceSummaryUI(precomputedRows?: any[]) {
       const adjRowHtml = showAdjustmentNoteRow
         ? `
           <tr style="background: ${adjBg}; font-weight: 800;">
-            <td colspan="11" style="text-align: right; color: ${adjColor}; padding-right: 0.9rem;">⚖️ ${escapeHtml(adjustmentSummaryText)}</td>
+            <td colspan="12" style="text-align: right; color: ${adjColor}; padding-right: 0.9rem;">⚖️ ${escapeHtml(adjustmentSummaryText)}</td>
             <td style="text-align: center; color: ${adjColor}; direction: ltr; font-weight: 900;">${formatSignedMinutesAsTime(totalAdjustmentMins)}</td>
             <td colspan="2" style="text-align: center; font-size: 0.78rem; color: ${adjColor};">قاعدة 30 يوماً</td>
           </tr>
@@ -4535,7 +4535,7 @@ function updateEmployeeAttendanceSummaryUI(precomputedRows?: any[]) {
       const finalApprovedRowHtml = totalAdjustmentMins !== 0
         ? `
           <tr style="background: #eff6ff; font-weight: 900; border-top: 2px solid #1e3a5f;">
-            <td colspan="11" style="text-align: right; color: #1e3a8a; padding-right: 0.9rem;">✅ الإجمالي النهائي المعتمد لساعات العمل (بعد تسوية نظام 30 يوماً)</td>
+            <td colspan="12" style="text-align: right; color: #1e3a8a; padding-right: 0.9rem;">✅ الإجمالي النهائي المعتمد لساعات العمل (بعد تسوية نظام 30 يوماً)</td>
             <td style="text-align: center; color: #1e3a8a; background: #dbeafe; direction: ltr; font-size: 10.5pt;">${formatHoursAsTime(adjustedFinalMins / 60)}</td>
             <td colspan="2"></td>
           </tr>
@@ -4544,7 +4544,7 @@ function updateEmployeeAttendanceSummaryUI(precomputedRows?: any[]) {
 
       tfoot.innerHTML = `
         <tr style="background: #f1f5f9; font-weight: 800;">
-          <td colspan="5" style="text-align: center; color: #1e293b;">الإجمالي الفعلي (${rows.length} يوم | دوام فعلي: ${workedDaysCount} يوم)</td>
+          <td colspan="6" style="text-align: center; color: #1e293b;">الإجمالي الفعلي (${rows.length} يوم | دوام فعلي: ${workedDaysCount} يوم)</td>
           <td style="text-align: center; color: #0284c7;">${holidayDaysCount} يوم</td>
           <td style="text-align: center; color: #b45309;">${leaveDaysCount} يوم</td>
           <td style="text-align: center; color: #0284c7; direction: ltr;">${formatHoursAsTime(sumHolidayMins / 60)}</td>
@@ -4571,10 +4571,32 @@ function renderEmployeeAttendanceTable() {
     const emptyMsg = isTerminated && terminationDate
       ? `الموظف منقطع عن العمل بتاريخ ${terminationDate} — لا توجد أيام تُعرض في الفترة المحددة بعد تاريخ الانقطاع.`
       : 'لا توجد أيام في الفترة المحددة.';
-    tbody.innerHTML = `<tr><td colspan="14" style="text-align: center; padding: 1.25rem; color: #991b1b; font-weight: 700;">${emptyMsg}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="15" style="text-align: center; padding: 1.25rem; color: #991b1b; font-weight: 700;">${emptyMsg}</td></tr>`;
     updateEmployeeAttendanceSummaryUI(rows);
     return;
   }
+
+  const activeEmpObj = (allEmployeesList || []).find((e: any) => Number(e.id) === Number(activeEmployeeDetailId));
+  const defaultEmpArrival = String(activeEmpObj?.scheduled_arrival_time || '09:00').trim() || '09:00';
+  const defArrivalInput = document.getElementById('empDefaultScheduledArrivalInput') as HTMLInputElement | null;
+  if (defArrivalInput && document.activeElement !== defArrivalInput) {
+    defArrivalInput.value = defaultEmpArrival;
+  }
+
+  const parseHHMM = (t: string) => {
+    const m = String(t || '').trim().match(/^(\d{1,2}):(\d{2})/);
+    if (!m) return null;
+    return parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+  };
+
+  const formatDiffMinsAr = (mins: number) => {
+    const abs = Math.abs(Math.round(mins));
+    const h = Math.floor(abs / 60);
+    const m = abs % 60;
+    if (h > 0 && m > 0) return `${h} س ${m} د`;
+    if (h > 0) return `${h} س`;
+    return `${m} د`;
+  };
 
   const htmlParts: string[] = [];
   rows.forEach((row: any) => {
@@ -4589,6 +4611,24 @@ function renderEmployeeAttendanceTable() {
     const finalH = Number(row.final_work_hours || 0);
     const offHol = String(row.official_holiday || '').trim();
     const lvStat = String(row.leave_status || '').trim();
+    const rowSched = String(row.scheduled_arrival_time || '').trim();
+    const effectiveSched = rowSched || defaultEmpArrival;
+    const isCustomDaySched = Boolean(rowSched && rowSched !== defaultEmpArrival);
+
+    let arrivalBadgeHtml = '';
+    const checkInMins = parseHHMM(row.check_in || '');
+    const schedMins = parseHHMM(effectiveSched);
+    if (checkInMins !== null && schedMins !== null) {
+      const diff = checkInMins - schedMins;
+      if (diff > 0) {
+        arrivalBadgeHtml = `<div style="margin-top: 2px; font-size: 0.7rem; font-weight: 800; color: #b91c1c; background: #fee2e2; border-radius: 4px; padding: 1px 4px; text-align: center;">⚠️ متأخر ${formatDiffMinsAr(diff)}</div>`;
+      } else if (diff < 0) {
+        arrivalBadgeHtml = `<div style="margin-top: 2px; font-size: 0.7rem; font-weight: 800; color: #1d4ed8; background: #dbeafe; border-radius: 4px; padding: 1px 4px; text-align: center;">⏰ مبكر ${formatDiffMinsAr(diff)}</div>`;
+      } else {
+        arrivalBadgeHtml = `<div style="margin-top: 2px; font-size: 0.7rem; font-weight: 800; color: #047857; background: #dcfce7; border-radius: 4px; padding: 1px 4px; text-align: center;">✅ في الموعد</div>`;
+      }
+    }
+
     const hasAnyData = Boolean(
       row.id ||
       row.check_in ||
@@ -4615,8 +4655,12 @@ function renderEmployeeAttendanceTable() {
           <div style="font-weight: 800; color: #1e293b; direction: ltr; font-size: 9.8pt;">${escapeHtml(wd)}</div>
           <div style="font-size: 0.76rem; font-weight: 700; color: ${isFriday ? '#b45309' : '#475569'}; margin-top: 1px;">${escapeHtml(dayName || '-')}</div>
         </td>
+        <td style="background: ${isCustomDaySched ? '#eff6ff' : '#f8fafc'};">
+          <input type="time" class="form-input" id="empAttScheduled_${key}" value="${escapeHtml(effectiveSched)}" onchange="onEmployeeAttendanceDateChange('${key}', 'scheduled_arrival_time', this.value)" title="موعد وصول الموظف لهذا اليوم (أي محاولة دخول قبل هذا الوقت تُرسل أمر موافقة للمدير)" style="text-align: center; direction: ltr; font-weight: 700; color: #1e40af; border-color: ${isCustomDaySched ? '#60a5fa' : '#cbd5e1'};">
+        </td>
         <td>
           <input type="time" class="form-input" id="empAttIn_${key}" value="${escapeHtml(row.check_in || '')}" onchange="onEmployeeAttendanceDateChange('${key}', 'check_in', this.value)" style="text-align: center; direction: ltr;">
+          ${arrivalBadgeHtml}
         </td>
         <td>
           <input type="time" class="form-input" id="empAttBreakOut_${key}" value="${escapeHtml(row.break_out || '')}" onchange="onEmployeeAttendanceDateChange('${key}', 'break_out', this.value)" style="text-align: center; direction: ltr;">
@@ -4731,7 +4775,85 @@ async function reloadActiveEmployeeAttendancePreservingFilters() {
 (window as any).refreshActiveEmployeeQrAttendance = async function() {
   if (!activeEmployeeDetailId) return;
   await reloadActiveEmployeeAttendancePreservingFilters();
+  await loadActiveEmployeeEarlyRequests(activeEmployeeDetailId);
   notifyToastSafe('تم تحديث ومزامنة حركات QR على جدول دوام الموظف');
+};
+
+(window as any).saveActiveEmployeeDefaultArrivalTime = async function() {
+  if (!activeEmployeeDetailId) return;
+  const inp = document.getElementById('empDefaultScheduledArrivalInput') as HTMLInputElement | null;
+  const val = String(inp?.value || '').trim();
+  if (!/^\d{2}:\d{2}$/.test(val)) {
+    notifyToastSafe('يرجى تحديد موعد وصول صحيح (مثال 09:00)');
+    return;
+  }
+  try {
+    const res = await fetch('/api/attendance/admin/employees/' + activeEmployeeDetailId + '/schedule', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scheduled_arrival_time: val })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success) {
+      notifyToastSafe(data?.error || 'تعذر حفظ موعد الوصول الافتراضي');
+      return;
+    }
+    const empObj = (allEmployeesList || []).find((e: any) => Number(e.id) === Number(activeEmployeeDetailId));
+    if (empObj) empObj.scheduled_arrival_time = val;
+    renderEmployeeAttendanceTable();
+    notifyToastSafe(`تم حفظ موعد الوصول الافتراضي (${val}) بنجاح — أي محاولة دخول قبله ستتطلب موافقة المدير`);
+  } catch {
+    notifyToastSafe('تعذر الاتصال بالخادم');
+  }
+};
+
+async function loadActiveEmployeeEarlyRequests(empId: any) {
+  const banner = document.getElementById('empEarlyCheckInApprovalBanner');
+  if (!banner || !empId) return;
+  try {
+    const res = await fetch('/api/attendance/admin/employees/' + empId + '/early-requests', { cache: 'no-store' });
+    const data = await res.json().catch(() => ({}));
+    const reqs = Array.isArray(data?.requests) ? data.requests : [];
+    if (reqs.length === 0) {
+      banner.style.display = 'none';
+      banner.innerHTML = '';
+      return;
+    }
+    banner.style.display = 'block';
+    banner.innerHTML = reqs.map((req: any) => `
+      <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.6rem;">
+        <div style="font-size: 0.86rem; font-weight: 800; color: #92400e;">
+          🔔 أمر موافقة دخول مبكر: الموظف <b>${escapeHtml(req.employee_name)}</b> طلب الدخول بتاريخ <b>${escapeHtml(req.work_date)}</b> قبل موعد وصوله المعتمد (<b>${escapeHtml(req.scheduled_arrival_time)}</b>) بـ <b>${Number(req.early_minutes || 0)} دقيقة</b>!
+        </div>
+        <div style="display: flex; gap: 0.45rem;">
+          <button type="button" class="btn btn-primary btn-sm" style="background: #059669; border-color: #047857; font-weight: 800;" onclick="decideActiveEmployeeEarlyRequest(${req.id}, 'approve')">✅ موافقة وبدء الدوام فوراً</button>
+          <button type="button" class="btn btn-sm" style="background: #fef2f2; color: #b91c1c; border: 1px solid #fca5a5; font-weight: 800;" onclick="decideActiveEmployeeEarlyRequest(${req.id}, 'reject')">❌ رفض</button>
+        </div>
+      </div>
+    `).join('<hr style="border:0; border-top:1px solid #fcd34d; margin:0.5rem 0;">');
+  } catch {}
+}
+
+(window as any).decideActiveEmployeeEarlyRequest = async function(reqId: number, decision: 'approve' | 'reject') {
+  try {
+    const res = await fetch('/api/attendance/admin/early-requests/' + reqId + '/decision', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.success) {
+      notifyToastSafe(data?.error || 'تعذر تنفيذ القرار');
+      return;
+    }
+    notifyToastSafe(data.message || 'تم تحديث قرار الدخول المبكر');
+    if (activeEmployeeDetailId) {
+      await loadActiveEmployeeEarlyRequests(activeEmployeeDetailId);
+      await reloadActiveEmployeeAttendancePreservingFilters();
+    }
+  } catch {
+    notifyToastSafe('تعذر الاتصال بالخادم');
+  }
 };
 
 // Live auto-refresh of Employee Attendance Schedule when a QR scan occurs
@@ -4784,6 +4906,7 @@ async function loadEmployeeAttendance(empId: any) {
     if (!res.ok) throw new Error('تعذر جلب سجل الدوام');
     const rows = await res.json();
     currentEmployeeAttendanceList = Array.isArray(rows) ? rows : [];
+    loadActiveEmployeeEarlyRequests(empId);
 
     // فحص وتحديث العطل الرسمية الأردنية تلقائياً لأي يوم فيه تسجيل دخول (مع إلغاء وقفة عرفة وتحديث مسميات أيام العيد)
     const autoUpdates: Array<Promise<any>> = [];
@@ -4877,6 +5000,7 @@ function onEmployeeAttendanceDateChange(workDate: string, field: string, rawValu
       id: null,
       employee_id: Number(activeEmployeeDetailId),
       work_date: key,
+      scheduled_arrival_time: '',
       check_in: '',
       break_out: '',
       break_in: '',
@@ -4926,7 +5050,10 @@ function onEmployeeAttendanceDateChange(workDate: string, field: string, rawValu
     }
   };
 
-  if (field === 'check_in' || field === 'check_out') {
+  if (field === 'scheduled_arrival_time') {
+    row.scheduled_arrival_time = String(rawValue || '').trim();
+    renderEmployeeAttendanceTable();
+  } else if (field === 'check_in' || field === 'check_out') {
     row[field] = String(rawValue || '').trim();
     const diffMins = computeMinutesDiffBetweenTimes(row.check_in, row.check_out);
     const workInp = document.getElementById(`empAttWorkHrs_${key}`) as HTMLInputElement | null;
@@ -4939,6 +5066,7 @@ function onEmployeeAttendanceDateChange(workDate: string, field: string, rawValu
     }
     if (field === 'check_in') {
       applyJordanOfficialHolidayAuto();
+      renderEmployeeAttendanceTable();
     }
   } else if (field === 'break_out' || field === 'break_in') {
     row[field] = String(rawValue || '').trim();
@@ -5013,6 +5141,7 @@ function onEmployeeAttendanceDateChange(workDate: string, field: string, rawValu
   const nextChain = prevChain.then(async () => {
     const payload = {
       work_date: row.work_date || key,
+      scheduled_arrival_time: row.scheduled_arrival_time || '',
       check_in: row.check_in || '',
       break_out: row.break_out || '',
       break_in: row.break_in || '',

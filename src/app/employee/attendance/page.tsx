@@ -7,7 +7,9 @@ import {
   formatAmmanTime12Ar,
   formatSecondsHMS,
   formatSecondsHoursMinutesAr,
-  getAmmanMonthString
+  getAmmanMonthString,
+  getAmmanShortTime,
+  parseTimeToMinutes
 } from '@/lib/ammanTime';
 import { broadcastAttendanceUpdated } from '@/lib/terminalSync';
 
@@ -50,6 +52,7 @@ interface AttendanceLog {
   id: number;
   employee_id: number;
   work_date: string;
+  scheduled_arrival_time?: string;
   status: 'active' | 'on_break' | 'completed';
   check_in_at: string;
   check_out_at: string | null;
@@ -1826,6 +1829,7 @@ export default function EmployeeAttendancePage() {
                   <thead>
                     <tr style={{ background: '#f1f5f9', borderBottom: '2px solid #cbd5e1' }}>
                       <th style={{ padding: '0.75rem', textAlign: 'center' }}>التاريخ</th>
+                      <th style={{ padding: '0.75rem', textAlign: 'center', color: '#1e40af', background: '#eff6ff' }}>موعد وصول الموظف</th>
                       <th style={{ padding: '0.75rem', textAlign: 'center' }}>وقت الدخول</th>
                       <th style={{ padding: '0.75rem', textAlign: 'center' }}>وقت الخروج</th>
                       <th style={{ padding: '0.75rem', textAlign: 'center' }}>إجمالي الشفت</th>
@@ -1837,15 +1841,37 @@ export default function EmployeeAttendancePage() {
                   <tbody>
                     {monthlyLogs.length === 0 ? (
                       <tr>
-                        <td colSpan={7} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                        <td colSpan={8} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
                           لا توجد حركات دوام مسجلة لهذا الشهر حتى الآن.
                         </td>
                       </tr>
                     ) : (
-                      monthlyLogs.map((log) => (
+                      monthlyLogs.map((log) => {
+                        const schedStr = log.scheduled_arrival_time || user?.scheduled_arrival_time || '09:00';
+                        const schedMins = parseTimeToMinutes(schedStr);
+                        const inShort = log.check_in_at ? getAmmanShortTime(new Date(log.check_in_at)) : '';
+                        const inMins = parseTimeToMinutes(inShort);
+                        const diffMins = schedMins !== null && inMins !== null ? inMins - schedMins : null;
+
+                        return (
                         <tr key={log.id} style={{ borderBottom: '1px solid #e2e8f0' }}>
                           <td style={{ padding: '0.7rem', textAlign: 'center', fontWeight: 700 }}>{log.work_date}</td>
-                          <td style={{ padding: '0.7rem', textAlign: 'center' }}>{formatAmmanShortTime12Ar(log.check_in_at)}</td>
+                          <td style={{ padding: '0.7rem', textAlign: 'center', fontWeight: 800, color: '#1e40af', background: '#f8fafc', direction: 'ltr' }}>
+                            {schedStr}
+                          </td>
+                          <td style={{ padding: '0.7rem', textAlign: 'center' }}>
+                            <div>{formatAmmanShortTime12Ar(log.check_in_at)}</div>
+                            {diffMins !== null && diffMins > 0 && (
+                              <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#b91c1c', background: '#fee2e2', borderRadius: 6, padding: '1px 6px', display: 'inline-block', marginTop: 2 }}>
+                                ⚠️ متأخر {diffMins} د
+                              </div>
+                            )}
+                            {diffMins !== null && diffMins < 0 && (
+                              <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#1d4ed8', background: '#dbeafe', borderRadius: 6, padding: '1px 6px', display: 'inline-block', marginTop: 2 }}>
+                                ⏰ مبكر {Math.abs(diffMins)} د
+                              </div>
+                            )}
+                          </td>
                           <td style={{ padding: '0.7rem', textAlign: 'center' }}>
                             {log.check_out_at ? formatAmmanShortTime12Ar(log.check_out_at) : '—'}
                           </td>
@@ -1897,7 +1923,8 @@ export default function EmployeeAttendancePage() {
                             </span>
                           </td>
                         </tr>
-                      ))
+                        );
+                      })
                     )}
                   </tbody>
                 </table>

@@ -730,6 +730,16 @@ app.put('/api/attendance/admin/employees/:id/schedule', async (c) => {
   }
 });
 
+app.get('/api/attendance/admin/employees/:id/early-requests', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    const requests = await attendanceDb.getEmployeePendingEarlyRequests(id);
+    return c.json({ success: true, requests });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر جلب طلبات الدخول المبكر' }, 500);
+  }
+});
+
 app.post('/api/attendance/admin/early-requests/:id/decision', async (c) => {
   try {
     const id = parseInt(c.req.param('id'), 10);

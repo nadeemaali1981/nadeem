@@ -54,6 +54,7 @@ export async function ensureAttendanceSchema(): Promise<void> {
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS weekly_off_day TEXT DEFAULT 'الجمعة';
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS attendance_pin TEXT DEFAULT '';
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS lunch_free_minutes INTEGER DEFAULT NULL;
+      ALTER TABLE employee_attendance ADD COLUMN IF NOT EXISTS scheduled_arrival_time TEXT DEFAULT '';
 
       UPDATE employees SET scheduled_arrival_time = '09:00'
       WHERE scheduled_arrival_time IS NULL OR scheduled_arrival_time = '';
@@ -398,6 +399,24 @@ function secToExactMinuteHours(seconds: number): number {
   return Math.round((mins / 60) * 10000) / 10000;
 }
 
+async function getEffectiveScheduledArrival(
+  employeeId: number,
+  workDate: string,
+  defaultArrival?: string | null
+): Promise<string> {
+  const dayRes = await pool.query(
+    `SELECT scheduled_arrival_time FROM employee_attendance
+     WHERE employee_id = $1 AND work_date = $2
+     ORDER BY id ASC LIMIT 1`,
+    [employeeId, workDate]
+  );
+  const dayVal = String(dayRes.rows[0]?.scheduled_arrival_time || '').trim();
+  if (/^\d{1,2}:\d{2}/.test(dayVal)) return dayVal.slice(0, 5);
+  const fallback = String(defaultArrival || '').trim();
+  if (/^\d{1,2}:\d{2}/.test(fallback)) return fallback.slice(0, 5);
+  return '09:00';
+}
+
 async function syncLogToErpAttendance(logId: number) {
   const settings = await getAttendanceSettings();
   if (!settings.auto_sync_to_erp_attendance) return;
@@ -405,6 +424,12 @@ async function syncLogToErpAttendance(logId: number) {
   const logRes = await pool.query(`SELECT * FROM attendance_logs WHERE id = $1`, [logId]);
   const log = logRes.rows[0];
   if (!log) return;
+
+  const empRowRes = await pool.query(
+    `SELECT COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time FROM employees WHERE id = $1`,
+    [log.employee_id]
+  );
+  const empDefaultArrival = String(empRowRes.rows[0]?.scheduled_arrival_time || '09:00').trim();
 
   const breaksRes = await pool.query(
     `SELECT * FROM attendance_breaks WHERE attendance_log_id = $1 ORDER BY departed_at ASC`,
@@ -457,27 +482,30 @@ async function syncLogToErpAttendance(logId: number) {
   const qrNote = noteParts.join(' • ');
 
   const existingRes = await pool.query(
-    `SELECT id, notes FROM employee_attendance WHERE employee_id = $1 AND work_date = $2 ORDER BY id ASC LIMIT 1`,
+    `SELECT id, notes, scheduled_arrival_time FROM employee_attendance WHERE employee_id = $1 AND work_date = $2 ORDER BY id ASC LIMIT 1`,
     [log.employee_id, log.work_date]
   );
 
   if (existingRes.rows[0]?.id) {
     const existingNote = String(existingRes.rows[0].notes || '').trim();
+    const existingSched = String(existingRes.rows[0].scheduled_arrival_time || '').trim();
     const shouldOverwriteNote =
       !existingNote || existingNote.startsWith('QR') || existingNote.includes('عبر نظام QR');
     await pool.query(
       `UPDATE employee_attendance SET
-        check_in = $1,
-        break_out = $2,
-        break_in = $3,
-        check_out = $4,
-        work_hours = $5,
-        first_leave_hours = $6,
-        second_leave_hours = $7,
-        final_work_hours = $8,
-        notes = $9
-       WHERE id = $10`,
+        scheduled_arrival_time = $1,
+        check_in = $2,
+        break_out = $3,
+        break_in = $4,
+        check_out = $5,
+        work_hours = $6,
+        first_leave_hours = $7,
+        second_leave_hours = $8,
+        final_work_hours = $9,
+        notes = $10
+       WHERE id = $11`,
       [
+        existingSched || empDefaultArrival,
         checkInStr,
         breakOutStr,
         breakInStr,
@@ -493,12 +521,13 @@ async function syncLogToErpAttendance(logId: number) {
   } else {
     await pool.query(
       `INSERT INTO employee_attendance (
-        employee_id, work_date, check_in, break_out, break_in, check_out,
+        employee_id, work_date, scheduled_arrival_time, check_in, break_out, break_in, check_out,
         work_hours, first_leave_hours, second_leave_hours, final_work_hours, notes
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
       [
         log.employee_id,
         log.work_date,
+        empDefaultArrival,
         checkInStr,
         breakOutStr,
         breakInStr,
@@ -736,6 +765,7 @@ export async function getEmployeeAttendanceStatus(employeeId: number, monthParam
       : settings.lunch_free_minutes;
 
   const todayAmman = getAmmanDateString();
+  const todayEffectiveArrival = await getEffectiveScheduledArrival(employeeId, todayAmman, emp.scheduled_arrival_time);
   const targetMonth =
     monthParam && /^\d{4}-\d{2}$/.test(monthParam) ? monthParam : getAmmanMonthString();
 
@@ -791,9 +821,15 @@ export async function getEmployeeAttendanceStatus(employeeId: number, monthParam
     }
   }
 
-  // 3. Monthly attendance movements
+  // 3. Monthly attendance movements (joined with per-day scheduled_arrival_time)
   const monthLogsRes = await pool.query(
     `SELECT l.*,
+            COALESCE(
+              NULLIF((SELECT ea.scheduled_arrival_time FROM employee_attendance ea
+                      WHERE ea.employee_id = l.employee_id AND ea.work_date = l.work_date
+                      ORDER BY ea.id ASC LIMIT 1), ''),
+              $3
+            ) AS scheduled_arrival_time,
             COALESCE(
               (SELECT json_agg(
                 json_build_object(
@@ -811,7 +847,7 @@ export async function getEmployeeAttendanceStatus(employeeId: number, monthParam
      FROM attendance_logs l
      WHERE l.employee_id = $1 AND l.work_date LIKE $2
      ORDER BY l.work_date DESC, l.check_in_at DESC`,
-    [employeeId, `${targetMonth}-%`]
+    [employeeId, `${targetMonth}-%`, emp.scheduled_arrival_time || '09:00']
   );
 
   const monthly_logs = monthLogsRes.rows.map((r) => ({
@@ -840,7 +876,7 @@ export async function getEmployeeAttendanceStatus(employeeId: number, monthParam
       name: emp.name,
       job_title: emp.job_title,
       daily_working_hours: Number(emp.daily_working_hours || 8),
-      scheduled_arrival_time: emp.scheduled_arrival_time,
+      scheduled_arrival_time: todayEffectiveArrival,
       weekly_off_day: emp.weekly_off_day,
       lunch_free_minutes: lunchMinutes
     },
@@ -902,16 +938,26 @@ export async function performAttendanceCheckIn(params: {
     return { success: false, status: 409, error: 'تم تسجيل وإنهاء دوامك لهذا اليوم بالفعل' };
   }
 
-  // Check early arrival against employee's scheduled_arrival_time in Asia/Amman
+  // Check arrival against THIS DAY's scheduled_arrival_time in employee_attendance (or employee default)
+  const effectiveScheduledArrival = await getEffectiveScheduledArrival(
+    params.employeeId,
+    todayAmman,
+    emp.scheduled_arrival_time
+  );
   const nowMinutes = getAmmanMinutesFromMidnight();
-  const scheduledMinutes = parseTimeToMinutes(emp.scheduled_arrival_time);
+  const scheduledMinutes = parseTimeToMinutes(effectiveScheduledArrival);
   const grace = Number(qr.settings.early_checkin_grace_minutes || 0);
 
   let isEarly = false;
   let earlyMinutes = 0;
-  if (scheduledMinutes !== null && nowMinutes < scheduledMinutes - grace) {
-    isEarly = true;
-    earlyMinutes = scheduledMinutes - nowMinutes;
+  let lateMinutes = 0;
+  if (scheduledMinutes !== null) {
+    if (nowMinutes < scheduledMinutes - grace) {
+      isEarly = true;
+      earlyMinutes = scheduledMinutes - nowMinutes;
+    } else if (nowMinutes > scheduledMinutes) {
+      lateMinutes = nowMinutes - scheduledMinutes;
+    }
   }
 
   if (isEarly) {
@@ -940,7 +986,7 @@ export async function performAttendanceCheckIn(params: {
           reviewed_at = NULL,
           qr_device_id = EXCLUDED.qr_device_id
         RETURNING *`,
-        [params.employeeId, todayAmman, emp.scheduled_arrival_time, earlyMinutes, qr.deviceId]
+        [params.employeeId, todayAmman, effectiveScheduledArrival, earlyMinutes, qr.deviceId]
       );
 
       const fullStatus = await getEmployeeAttendanceStatus(params.employeeId);
@@ -950,7 +996,7 @@ export async function performAttendanceCheckIn(params: {
         early_checkin_required: true,
         early_checkin_status: 'pending',
         early_checkin_request: upsertedReq.rows[0],
-        message: `حضرت مبكراً قبل موعدك المعتمد (${emp.scheduled_arrival_time}) بـ ${earlyMinutes} دقيقة. تم إرسال طلب دخول مبكر للمدير تلقائياً، وسيبدأ دوامك فور الموافقة.`,
+        message: `حضرت مبكراً قبل موعد وصولك المعتمد (${effectiveScheduledArrival}) بـ ${earlyMinutes} دقيقة. تم إرسال أمر/طلب موافقة على دخولك للمدير تلقائياً، وفور الموافقة يبدأ دوامك.`,
         attendance: fullStatus
       };
     }
@@ -1016,7 +1062,12 @@ export async function performAttendanceCheckIn(params: {
   return {
     success: true,
     status: 200,
-    message: 'تم تسجيل الدخول بنجاح — نتمنى لك يوماً موفقاً!',
+    late_minutes: lateMinutes,
+    scheduled_arrival_time: effectiveScheduledArrival,
+    message:
+      lateMinutes > 0
+        ? `تم تسجيل الدخول (تأخير ${lateMinutes} دقيقة عن موعد الوصول ${effectiveScheduledArrival})`
+        : 'تم تسجيل الدخول بنجاح — نتمنى لك يوماً موفقاً!',
     attendance: fullStatus
   };
 }
@@ -1346,6 +1397,19 @@ export async function getAttendanceAdminOverview() {
       net_work_seconds: Number(l.net_work_seconds || 0)
     }))
   };
+}
+
+export async function getEmployeePendingEarlyRequests(employeeId: number) {
+  await ensureAttendanceSchema();
+  const res = await pool.query(
+    `SELECT r.*, e.name AS employee_name, e.employee_id AS employee_code
+     FROM early_checkin_requests r
+     JOIN employees e ON e.id = r.employee_id
+     WHERE r.employee_id = $1 AND r.status = 'pending'
+     ORDER BY r.requested_at DESC`,
+    [employeeId]
+  );
+  return res.rows;
 }
 
 export async function decideEarlyCheckInRequest(requestId: number, decision: 'approve' | 'reject') {

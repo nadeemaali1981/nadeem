@@ -405,6 +405,7 @@ async function initSchema() {
         id SERIAL PRIMARY KEY,
         employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
         work_date TEXT DEFAULT '',
+        scheduled_arrival_time TEXT DEFAULT '',
         check_in TEXT DEFAULT '',
         break_out TEXT DEFAULT '',
         break_in TEXT DEFAULT '',
@@ -571,6 +572,8 @@ async function initSchema() {
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS leave_carryover_year INTEGER DEFAULT 0;
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS overtime_purpose_hours TEXT DEFAULT '';
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS social_security_salary NUMERIC DEFAULT 0;
+        ALTER TABLE employees ADD COLUMN IF NOT EXISTS scheduled_arrival_time TEXT DEFAULT '09:00';
+        ALTER TABLE employee_attendance ADD COLUMN IF NOT EXISTS scheduled_arrival_time TEXT DEFAULT '';
         UPDATE employees SET current_year_start_date = hire_date WHERE (current_year_start_date IS NULL OR current_year_start_date = '') AND hire_date IS NOT NULL AND hire_date != '';
         UPDATE employees SET employment_status = 'على رأس عمله' WHERE employment_status IS NULL OR employment_status = '';
         UPDATE employees SET social_security_status = 'مستجد' WHERE social_security_status IS NULL OR social_security_status = '';
@@ -3184,7 +3187,8 @@ async function getEmployeeAttendance(empId) {
   await initSchema();
   const idNum = Number(empId);
   const rows = await all(
-    `SELECT id, employee_id, work_date, check_in, break_out, break_in, check_out,
+    `SELECT id, employee_id, work_date, COALESCE(scheduled_arrival_time, '') as scheduled_arrival_time,
+            check_in, break_out, break_in, check_out,
             official_holiday, leave_status, holiday_hours, work_hours,
             first_leave_hours, second_leave_hours, final_work_hours, notes, created_at
      FROM employee_attendance
@@ -3202,6 +3206,7 @@ async function createEmployeeAttendance(empId, data = {}) {
   if (!emp) throw new Error('الموظف غير موجود');
 
   const workDate = String(data.work_date || '').trim();
+  const scheduledArrivalTime = String(data.scheduled_arrival_time || '').trim();
   const checkIn = String(data.check_in || '').trim();
   const breakOut = String(data.break_out || '').trim();
   const breakIn = String(data.break_in || '').trim();
@@ -3217,12 +3222,12 @@ async function createEmployeeAttendance(empId, data = {}) {
 
   const res = await run(
     `INSERT INTO employee_attendance (
-      employee_id, work_date, check_in, break_out, break_in, check_out,
+      employee_id, work_date, scheduled_arrival_time, check_in, break_out, break_in, check_out,
       official_holiday, leave_status, holiday_hours, work_hours,
       first_leave_hours, second_leave_hours, final_work_hours, notes
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
-      idNum, workDate, checkIn, breakOut, breakIn, checkOut,
+      idNum, workDate, scheduledArrivalTime, checkIn, breakOut, breakIn, checkOut,
       officialHoliday, leaveStatus, holidayHours, workHours,
       firstLeaveHours, secondLeaveHours, finalWorkHours, notes
     ]
@@ -3232,6 +3237,7 @@ async function createEmployeeAttendance(empId, data = {}) {
     id: res.lastInsertRowid,
     employee_id: idNum,
     work_date: workDate,
+    scheduled_arrival_time: scheduledArrivalTime,
     check_in: checkIn,
     break_out: breakOut,
     break_in: breakIn,
@@ -3274,6 +3280,7 @@ async function updateEmployeeAttendance(attId, data = {}) {
   if (!existing) throw new Error('سجل الدوام غير موجود');
 
   const workDate = data.work_date !== undefined ? String(data.work_date).trim() : (existing.work_date || '');
+  const scheduledArrivalTime = data.scheduled_arrival_time !== undefined ? String(data.scheduled_arrival_time).trim() : (existing.scheduled_arrival_time || '');
   const checkIn = data.check_in !== undefined ? String(data.check_in).trim() : (existing.check_in || '');
   const breakOut = data.break_out !== undefined ? String(data.break_out).trim() : (existing.break_out || '');
   const breakIn = data.break_in !== undefined ? String(data.break_in).trim() : (existing.break_in || '');
@@ -3290,6 +3297,7 @@ async function updateEmployeeAttendance(attId, data = {}) {
   await run(
     `UPDATE employee_attendance SET
       work_date = ?,
+      scheduled_arrival_time = ?,
       check_in = ?,
       break_out = ?,
       break_in = ?,
@@ -3304,7 +3312,7 @@ async function updateEmployeeAttendance(attId, data = {}) {
       notes = ?
      WHERE id = ?`,
     [
-      workDate, checkIn, breakOut, breakIn, checkOut,
+      workDate, scheduledArrivalTime, checkIn, breakOut, breakIn, checkOut,
       officialHoliday, leaveStatus, holidayHours, workHours,
       firstLeaveHours, secondLeaveHours, finalWorkHours, notes, idNum
     ]
@@ -3314,6 +3322,7 @@ async function updateEmployeeAttendance(attId, data = {}) {
     id: idNum,
     employee_id: existing.employee_id,
     work_date: workDate,
+    scheduled_arrival_time: scheduledArrivalTime,
     check_in: checkIn,
     break_out: breakOut,
     break_in: breakIn,
