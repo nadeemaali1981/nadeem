@@ -149,7 +149,9 @@ export function calculateMonthlyPayroll(
 
   const ministerialOvertimeDiff =
     dailyHours > 8 && finalHours > 0
-      ? Math.max(0, num(input.overtimeDaysOver9h)) * overtimeHourRate
+      ? finalHours >= plannedMonthlyHours
+        ? (dailyHours - 8) * 26 * overtimeHourRate
+        : Math.max(0, num(input.overtimeDaysOver9h)) * overtimeHourRate
       : 0;
 
   const overtimeHoursAmount = Math.max(0, num(input.overtimeHours)) * overtimeHourRate;

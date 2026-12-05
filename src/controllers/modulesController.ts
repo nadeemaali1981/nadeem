@@ -2346,13 +2346,13 @@ function recalcEmployeeEntitlementsUI() {
   setTxt('empEntMinisterialDiff', formatWageDecimals(calc.ministerialDiff, 3));
   setTxt('empEntHolidayHourly', formatWageDecimals(calc.holidayHourly, 3));
   setTxt('empEntHolidayMinute', formatWageDecimals(calc.holidayMinute, 3));
-  setTxt('empEntTotalSalary', formatWageDecimals(calc.totalSalary, 3));
-  setTxt('empEntTotalPill', formatWageDecimals(calc.totalSalary, 3));
+  setTxt('empEntTotalSalary', formatWageDecimals(calc.totalSalary, 2));
+  setTxt('empEntTotalPill', formatWageDecimals(calc.totalSalary, 2));
 
   const noteEl = document.getElementById('empEntFormulaNote');
   if (noteEl) {
     noteEl.textContent = dailyHours > 8
-      ? `أجر اليوم = الراتب ÷ 30 | أجر الساعة = أجر اليوم ÷ 8 | فروقات الوزاري فوق 8 ساعات (مرجع ${calc.extraMultiplier} ساعة × 1.25)، وتُحتسب شهرياً وفق الأيام الفعلية فوق 9 ساعات`
+      ? `أجر اليوم = الراتب ÷ 30 | أجر الساعة = أجر اليوم ÷ 8 | فروقات الوزاري فوق 8 ساعات (${calc.extraMultiplier} × أجر الساعة الإضافي) وتُرحّل كما هي عند اكتمال الساعات الشهرية المقررة`
       : dailyHours === 8
         ? `أجر اليوم = الراتب ÷ 30 | أجر الساعة = أجر اليوم ÷ 8 (فروقات الوزاري = 0.000)، والمساعدات الإضافية تُجمع مع إجمالي الراتب فقط`
         : `أجر اليوم = الراتب ÷ 30 | أجر الساعة = أجر اليوم ÷ ${dailyHours} (فروقات الوزاري = 0.000)، والمساعدات الإضافية تُجمع مع إجمالي الراتب فقط`;
@@ -3181,11 +3181,13 @@ function computeEmployeeMonthlyEntitlementForMonth(year: number, month: number) 
     holiday_minutes_amount: `${holidayM} دقيقة عطلة رسمية × ${formatWageDecimals(rates.holidayMinute, 3)}`,
     ministerial_overtime_diff: isMonthAfterTermination
       ? `متوقف بعد تاريخ الانقطاع (${terminationDate})`
-      : dailyHours > 8 && payroll.final_work_hours > 0
-        ? `${overtimeDaysOver9h} وحدة فوق 8 ساعات × أجر الساعة الإضافي (${formatWageDecimals(rates.overtimeHourly, 3)})`
-        : dailyHours <= 8
-          ? `الدوام اليومي ${dailyHours} ساعات (لا ينطبق فرق وزاري)`
-          : `لا توجد ساعات دوام مسجّلة في هذا الشهر`,
+      : dailyHours > 8 && payroll.final_work_hours >= monthlyHoursTarget && monthlyHoursTarget > 0
+        ? `مرحّل كما هو من معلومات الموظف (دوام ≥ ${monthlyHoursTarget} ساعة: ${rates.extraMultiplier} × ${formatWageDecimals(rates.overtimeHourly, 3)})`
+        : dailyHours > 8 && payroll.final_work_hours > 0
+          ? `${overtimeDaysOver9h} وحدة فوق 8 ساعات × أجر الساعة الإضافي (${formatWageDecimals(rates.overtimeHourly, 3)})`
+          : dailyHours <= 8
+            ? `الدوام اليومي ${dailyHours} ساعات (لا ينطبق فرق وزاري)`
+            : `لا توجد ساعات دوام مسجّلة في هذا الشهر`,
     remaining_annual_leave_value: monthCashedLeaveDays > 0
       ? `${monthCashedLeaveDays} يوم إجازة مستبدل × أجر اليوم (${formatWageDecimals(rates.dailyWage, 3)})`
       : `0 يوم مستبدل في شهر ${pad(month)}/${year}`,
