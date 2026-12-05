@@ -69,12 +69,19 @@ export default function TerminalQrPage() {
     [clearCanvas]
   );
 
-  const drawQrOnCanvas = useCallback(async (qrText: string) => {
+  const drawQrOnCanvas = useCallback(async (qrToken: string) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     try {
-      await QRCode.toCanvas(canvas, qrText, {
-        width: 310,
+      // Encode as direct HTTPS URL so native iPhone/Android Camera opens & registers automatically,
+      // while still carrying the exact HMAC-SHA256 SHOP2_... token for in-app scanner too!
+      const directScanUrl =
+        typeof window !== 'undefined' && window.location?.origin
+          ? `${window.location.origin}/q?t=${encodeURIComponent(qrToken)}`
+          : qrToken;
+
+      await QRCode.toCanvas(canvas, directScanUrl, {
+        width: 320,
         margin: 2,
         errorCorrectionLevel: 'M',
         color: {
@@ -850,8 +857,8 @@ export default function TerminalQrPage() {
               </div>
 
               <div style={{ fontSize: '0.82rem', color: '#94a3b8', lineHeight: 1.65 }}>
-                📱 امسح رمز QR مباشرة من صفحة <b style={{ color: '#e2e8f0' }}>دوام الموظف</b> لتسجيل الدخول،
-                العودة من المغادرة، أو تسجيل الخروج. الرمز محمي بتوقيع HMAC-SHA256 ولا يعمل بعد انتهاء مدته.
+                📷 يمكن للموظف المسح مباشرة من <b style={{ color: '#e2e8f0' }}>كاميرا الهاتف العادية</b> (بعد ربط جهازه مرة واحدة)
+                أو من صفحة دوام الموظف لتسجيل الدخول والمغادرات والخروج تلقائياً. الرمز محمي بتوقيع HMAC-SHA256.
               </div>
             </div>
 

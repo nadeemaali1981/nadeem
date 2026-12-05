@@ -68,8 +68,24 @@ export interface VerifyQrResult {
   error?: string;
 }
 
+export function extractQrTokenString(rawInput: string): string {
+  const trimmed = String(rawInput || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('SHOP2_')) return trimmed;
+  // Support direct phone-camera URLs like https://domain/q?t=SHOP2_... or /employee/attendance?qr=SHOP2_...
+  try {
+    if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith('/')) {
+      const parsed = new URL(trimmed, 'http://localhost');
+      const fromParam = parsed.searchParams.get('t') || parsed.searchParams.get('qr') || parsed.searchParams.get('token') || '';
+      if (fromParam.trim().startsWith('SHOP2_')) return fromParam.trim();
+    }
+  } catch {}
+  const match = trimmed.match(/SHOP2_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
+  return match ? match[0] : trimmed;
+}
+
 export function verifyQrToken(rawToken: string, ttlSeconds: number = 22): VerifyQrResult {
-  const token = String(rawToken || '').trim();
+  const token = extractQrTokenString(rawToken);
   if (!token.startsWith('SHOP2_')) {
     return { valid: false, error: 'صيغة رمز QR غير صالحة — يجب مسح الرمز المباشر من شاشة المحل' };
   }

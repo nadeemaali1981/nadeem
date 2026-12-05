@@ -84,7 +84,31 @@ interface MonthlySummary {
 
 const EMP_TOKEN_KEY = 'nadeem_emp_attendance_token';
 const EMP_USER_KEY = 'nadeem_emp_attendance_user';
+const EMP_COOKIE_NAME = 'nadeem_emp_token';
 const SCAN_COOLDOWN_MS = 2500;
+
+function saveEmployeeCookie(token: string) {
+  try {
+    const maxAge = 60 * 60 * 24 * 365; // 1 year
+    const secure = window.location.protocol === 'https:' ? '; Secure' : '';
+    document.cookie = `${EMP_COOKIE_NAME}=${encodeURIComponent(token)}; path=/; max-age=${maxAge}; SameSite=Lax${secure}`;
+  } catch {}
+}
+
+function readEmployeeCookie(): string {
+  try {
+    const match = document.cookie.match(new RegExp(`(?:^|;\\s*)${EMP_COOKIE_NAME}=([^;]*)`));
+    return match ? decodeURIComponent(match[1]) : '';
+  } catch {
+    return '';
+  }
+}
+
+function clearEmployeeCookie() {
+  try {
+    document.cookie = `${EMP_COOKIE_NAME}=; path=/; max-age=0; SameSite=Lax`;
+  } catch {}
+}
 
 export default function EmployeeAttendancePage() {
   // Login & employee selector state
@@ -126,6 +150,8 @@ export default function EmployeeAttendancePage() {
   const [manualQrInput, setManualQrInput] = useState('');
   const [pendingActiveQrToken, setPendingActiveQrToken] = useState<string | null>(null);
   const [personalLinkBound, setPersonalLinkBound] = useState(false);
+  const [cameraAutoProcessing, setCameraAutoProcessing] = useState(false);
+  const [hasPendingCameraQr, setHasPendingCameraQr] = useState(false);
 
   // Mandatory React Refs to prevent stale closures & duplicate camera submissions
   const isProcessingRef = useRef<boolean>(false);
@@ -137,6 +163,8 @@ export default function EmployeeAttendancePage() {
   const html5QrRef = useRef<any>(null);
   const selectedMonthRef = useRef<string>(selectedMonth);
   const justCompletedWorkDateRef = useRef<string | null>(null);
+  const pendingCameraQrRef = useRef<string | null>(null);
+  const statusLoadedForUserIdRef = useRef<number | null>(null);
 
   // Keep refs in sync on every render
   useEffect(() => {
@@ -167,15 +195,25 @@ export default function EmployeeAttendancePage() {
     return () => window.clearInterval(id);
   }, []);
 
-  // Load employees list & auto-login via personal ?link= OR restore saved session
+  // Load employees list, capture direct phone-camera QR (?t= / ?qr=), & auto-restore recognized phone!
   useEffect(() => {
     let mounted = true;
     (async () => {
-      // 1. Check personal link query param (?link=EMP1_...) for zero-friction phone binding
+      // 0. Check if employee arrived directly from native phone camera scan (/q?t=SHOP2_... or ?qr=SHOP2_...)
+      let params: URLSearchParams | null = null;
+      try {
+        params = new URLSearchParams(window.location.search);
+        const directCameraQr = (params.get('t') || params.get('qr') || '').trim();
+        if (directCameraQr && directCameraQr.startsWith('SHOP2_')) {
+          pendingCameraQrRef.current = directCameraQr;
+          if (mounted) setHasPendingCameraQr(true);
+        }
+      } catch {}
+
+      // 1. Check personal link query param (?link=EMP1_...) for zero-friction first-time phone binding
       let autoLoggedViaLink = false;
       try {
-        const params = new URLSearchParams(window.location.search);
-        const linkToken = params.get('link') || '';
+        const linkToken = (params?.get('link') || '').trim();
         if (linkToken) {
           const linkRes = await fetch(`/api/attendance/me-from-link?link=${encodeURIComponent(linkToken)}`, {
             cache: 'no-store'
@@ -188,18 +226,22 @@ export default function EmployeeAttendancePage() {
             setUser(linkData.employee);
             setPersonalLinkBound(true);
             autoLoggedViaLink = true;
+            saveEmployeeCookie(linkData.token);
             try {
               localStorage.setItem(EMP_TOKEN_KEY, linkData.token);
               localStorage.setItem(EMP_USER_KEY, JSON.stringify(linkData.employee));
               localStorage.setItem('nadeem_emp_personal_link_bound', '1');
             } catch {}
-            // Clean URL without losing session
-            try {
-              window.history.replaceState({}, '', '/employee/attendance');
-            } catch {}
           } else if (mounted && linkData?.error) {
             setLoginError(linkData.error);
           }
+        }
+      } catch {}
+
+      // Clean URL params (?t=, ?qr=, ?link=) cleanly so refreshing never replays an old QR token
+      try {
+        if (window.location.pathname === '/q' || window.location.search) {
+          window.history.replaceState({}, '', '/employee/attendance');
         }
       } catch {}
 
@@ -215,6 +257,7 @@ export default function EmployeeAttendancePage() {
       }
 
       if (!autoLoggedViaLink) {
+        let restored = false;
         try {
           const savedToken = localStorage.getItem(EMP_TOKEN_KEY) || '';
           const savedUserStr = localStorage.getItem(EMP_USER_KEY) || '';
@@ -227,9 +270,36 @@ export default function EmployeeAttendancePage() {
               setEmpToken(savedToken);
               setUser(parsedUser);
               setPersonalLinkBound(wasBound);
+              saveEmployeeCookie(savedToken);
+              restored = true;
             }
           }
         } catch {}
+
+        // Cookie fallback: if localStorage wasn't populated, restore device identity from 1-year cookie!
+        if (!restored) {
+          const cookieToken = readEmployeeCookie();
+          if (cookieToken) {
+            try {
+              const res = await fetch(`/api/attendance/me-from-link?link=${encodeURIComponent(cookieToken)}`, {
+                cache: 'no-store'
+              });
+              const data = await res.json().catch(() => ({}));
+              if (mounted && res.ok && data?.success && data?.employee) {
+                empTokenRef.current = data.token;
+                userRef.current = data.employee;
+                setEmpToken(data.token);
+                setUser(data.employee);
+                setPersonalLinkBound(true);
+                try {
+                  localStorage.setItem(EMP_TOKEN_KEY, data.token);
+                  localStorage.setItem(EMP_USER_KEY, JSON.stringify(data.employee));
+                  localStorage.setItem('nadeem_emp_personal_link_bound', '1');
+                } catch {}
+              }
+            } catch {}
+          }
+        }
       }
     })();
     return () => {
@@ -321,21 +391,17 @@ export default function EmployeeAttendancePage() {
         const data = await res.json();
         if (res.ok && data?.success) {
           applyAttendancePayload(data, false);
+          statusLoadedForUserIdRef.current = currentUser.id;
+          return data;
         }
       } catch {
       } finally {
         if (!silent) setStatusLoading(false);
       }
+      return null;
     },
     [applyAttendancePayload]
   );
-
-  // Initial status fetch when user or month changes
-  useEffect(() => {
-    if (user?.id) {
-      fetchStatus(selectedMonth, false);
-    }
-  }, [user?.id, selectedMonth, fetchStatus]);
 
   // Smart Polling: polls faster (4s) while waiting for early check-in approval,
   // and gently (15s) while active/on_break; never reactivates completed shifts!
@@ -517,6 +583,47 @@ export default function EmployeeAttendancePage() {
     [applyAttendancePayload, fetchStatus, stopScannerInstance]
   );
 
+  // Initial status fetch when user or month changes + auto-process direct native phone camera QR scan!
+  useEffect(() => {
+    if (!user?.id) return;
+    let active = true;
+    (async () => {
+      const statusData = await fetchStatus(selectedMonth, false);
+      if (!active || !statusData) return;
+
+      const cameraQr = pendingCameraQrRef.current;
+      if (!cameraQr) return;
+
+      // Consume immediately so it can NEVER execute twice
+      pendingCameraQrRef.current = null;
+      setHasPendingCameraQr(false);
+
+      if (statusData.state === 'completed') {
+        setFeedback({
+          type: 'success',
+          text: '✅ دوامك لهذا اليوم مكتمل بالفعل وتم تثبيته في صفحة جدول دوامك.'
+        });
+        return;
+      }
+
+      setCameraAutoProcessing(true);
+      try {
+        if (statusData.state === 'not_checked_in') {
+          await processQrToken(cameraQr, 'check_in');
+        } else if (statusData.state === 'on_break') {
+          await processQrToken(cameraQr, 'return');
+        } else if (statusData.state === 'active') {
+          setPendingActiveQrToken(cameraQr);
+        }
+      } finally {
+        if (active) setCameraAutoProcessing(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [user?.id, selectedMonth, fetchStatus, processQrToken]);
+
   // Start html5-qrcode rear camera when modal opens in camera mode
   useEffect(() => {
     if (!scannerOpen || manualMode) {
@@ -680,10 +787,13 @@ export default function EmployeeAttendancePage() {
       setEmpToken(data.token);
       setUser(data.employee);
       setEmpPin('');
+      setPersonalLinkBound(true);
       justCompletedWorkDateRef.current = null;
+      saveEmployeeCookie(data.token);
       try {
         localStorage.setItem(EMP_TOKEN_KEY, data.token);
         localStorage.setItem(EMP_USER_KEY, JSON.stringify(data.employee));
+        localStorage.setItem('nadeem_emp_personal_link_bound', '1');
       } catch {}
     } catch {
       setLoginError('تعذر الاتصال بالخادم');
@@ -693,16 +803,20 @@ export default function EmployeeAttendancePage() {
   };
 
   const handleEmployeeLogout = () => {
+    clearEmployeeCookie();
     try {
       localStorage.removeItem(EMP_TOKEN_KEY);
       localStorage.removeItem(EMP_USER_KEY);
+      localStorage.removeItem('nadeem_emp_personal_link_bound');
     } catch {}
     empTokenRef.current = '';
     userRef.current = null;
     activeLogRef.current = null;
     justCompletedWorkDateRef.current = null;
+    statusLoadedForUserIdRef.current = null;
     setEmpToken('');
     setUser(null);
+    setPersonalLinkBound(false);
     setActiveCheckinLog(null);
     setCompletedLog(null);
     setMonthlyLogs([]);
@@ -890,9 +1004,27 @@ export default function EmployeeAttendancePage() {
                 تسجيل دخول الموظف
               </h1>
               <p style={{ fontSize: '0.85rem', color: '#64748b' }}>
-                اختر اسمك لمتابعة دوامك وتسجيل الحضور والمغادرات والانصراف عبر QR
+                اختر اسمك لمرة واحدة فقط لربط جهازك — وبعدها يمكنك المسح مباشرة من كاميرا الهاتف العادية كل يوم!
               </p>
             </div>
+
+            {hasPendingCameraQr && (
+              <div
+                style={{
+                  background: '#ecfdf5',
+                  border: '1.5px solid #10b981',
+                  color: '#065f46',
+                  padding: '0.75rem 0.9rem',
+                  borderRadius: 12,
+                  fontSize: '0.84rem',
+                  fontWeight: 700,
+                  marginBottom: '1rem',
+                  textAlign: 'center'
+                }}
+              >
+                📷 تم التقاط رمز QR من كاميرا هاتفك — اختر اسمك الآن لربط جهازك وإتمام التسجيل تلقائياً!
+              </div>
+            )}
 
             {loadingEmployees ? (
               <div style={{ textAlign: 'center', padding: '1.5rem', color: '#64748b' }}>جاري تحميل قائمة الموظفين...</div>
@@ -1027,8 +1159,24 @@ export default function EmployeeAttendancePage() {
                   gap: '0.5rem'
                 }}
               >
-                <span>📲 هذا الهاتف مرتبط تلقائياً بحساب الموظف ({user.name}) — كل مسحة QR تُثبّت فوراً في جدول دوامك.</span>
-                <span style={{ fontSize: '0.75rem', opacity: 0.9 }}>💡 أضف الصفحة للشاشة الرئيسية لهاتفك</span>
+                <span>📲 تم التعرف على هاتفك تلقائياً ({user.name}) — يمكنك المسح مباشرة من كاميرا الهاتف العادية كل يوم بدون الرجوع لأي رابط!</span>
+              </div>
+            )}
+
+            {cameraAutoProcessing && (
+              <div
+                style={{
+                  background: '#eff6ff',
+                  border: '1.5px solid #3b82f6',
+                  color: '#1d4ed8',
+                  padding: '0.9rem 1rem',
+                  borderRadius: 12,
+                  fontSize: '0.92rem',
+                  fontWeight: 800,
+                  textAlign: 'center'
+                }}
+              >
+                📷 جاري التحقق من مسح كاميرا الهاتف وتسجيل حركتك وتثبيتها في جدول دوامك تلقائياً...
               </div>
             )}
 
