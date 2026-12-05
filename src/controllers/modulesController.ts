@@ -1,5 +1,5 @@
 // @ts-nocheck
-import { calculateMonthlyPayroll, calculatePayrollRates } from '../lib/payroll';
+import { calculateMonthlyPayroll, calculatePayrollRates, computeNextEmployeeNumber } from '../lib/payroll';
 
 export function mountModulesController() {
   if (typeof window === 'undefined') return;
@@ -7,6 +7,7 @@ export function mountModulesController() {
   (window as any).__mountModulesController_loaded = true;
   (window as any).calculateMonthlyPayroll = calculateMonthlyPayroll;
   (window as any).calculatePayrollRates = calculatePayrollRates;
+  (window as any).computeNextEmployeeNumber = computeNextEmployeeNumber;
 
 // modules.js - Logic for ERP modules: Sales, Expenses, Suppliers, Employees, Checks, Partners, Investments, Imports, Receivables, Profit & Loss
 
@@ -6227,9 +6228,25 @@ window.onExpenseSettingInputBlur = function() {
   }, 120);
 };
 
+function getNextEmployeeNumberFromCache(): string {
+  const codes: Array<string | number | null | undefined> = [];
+  if (Array.isArray(currentEmployeesList)) {
+    currentEmployeesList.forEach((emp: any) => {
+      if (emp && emp.employee_id) codes.push(emp.employee_id);
+    });
+  }
+  if (Array.isArray(expenseSettingsState?.employees)) {
+    expenseSettingsState.employees.forEach((row: any) => {
+      if (row && row.employeeId) codes.push(row.employeeId);
+    });
+  }
+  return computeNextEmployeeNumber(codes);
+}
+
 window.addEmployeeSettingRow = function() {
   if (!Array.isArray(expenseSettingsState.employees)) expenseSettingsState.employees = [];
-  expenseSettingsState.employees.push({ name: '', employeeId: '', basicSalary: '' });
+  const nextEmployeeId = getNextEmployeeNumberFromCache();
+  expenseSettingsState.employees.push({ name: '', employeeId: nextEmployeeId, basicSalary: '' });
   saveExpenseSettingsData(expenseSettingsState);
   window.renderExpenseSettingsTables();
 };
@@ -6383,6 +6400,26 @@ window.openModal = function(modalId) {
     const modal = document.getElementById('modalAddEmployee');
     const titleEl = modal?.querySelector('.modal-header h3');
     if (titleEl) titleEl.textContent = '+ إضافة موظف جديد';
+    const empIdInput = form?.querySelector('[name="employee_id"]') as HTMLInputElement | null;
+    if (empIdInput) {
+      const cachedNext = getNextEmployeeNumberFromCache();
+      empIdInput.value = cachedNext;
+      empIdInput.dataset.autoAssigned = cachedNext;
+      fetch('/api/modules/employees/next-number')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((resData) => {
+          const serverNext = String(resData?.next_employee_id || '').trim();
+          if (
+            serverNext &&
+            editingEmployeeId === null &&
+            empIdInput.value === empIdInput.dataset.autoAssigned
+          ) {
+            empIdInput.value = serverNext;
+            empIdInput.dataset.autoAssigned = serverNext;
+          }
+        })
+        .catch(() => {});
+    }
     const dailyHoursInput = form?.querySelector('[name="daily_working_hours"]') as HTMLInputElement;
     if (dailyHoursInput) dailyHoursInput.value = '8';
     syncEmpFormMonthlyHours(8);

@@ -240,6 +240,7 @@ app.delete('/api/modules/suppliers/:id', async (c) => {
   }
 });
 app.get('/api/modules/employees', async (c) => c.json(await db.getEmployeesList()));
+app.get('/api/modules/employees/next-number', async (c) => c.json({ next_employee_id: await db.getNextEmployeeNumber() }));
 app.get('/api/modules/employees/transactions', async (c) => c.json(await db.getAllEmployeeTransactions()));
 app.get('/api/modules/employees/:id/statement', async (c) => {
   const id = parseInt(c.req.param('id'), 10);

@@ -224,3 +224,41 @@ export function calculateMonthlyPayroll(
     net_payable_with_commission: round3(netPayableWithCommission)
   };
 }
+
+export function computeNextEmployeeNumber(
+  existingCodes: Array<string | number | null | undefined>,
+  defaultCode: string = 'EMP-001'
+): string {
+  const normalizeDigits = (raw: string) =>
+    raw
+      .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+      .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
+
+  let bestNum = -1;
+  let bestPrefix = '';
+  let bestDigits = '';
+
+  for (const item of existingCodes || []) {
+    const cleaned = normalizeDigits(String(item ?? '').trim());
+    if (!cleaned) continue;
+    const match = cleaned.match(/^(.*?)(\d+)$/);
+    if (!match) continue;
+    const numVal = parseInt(match[2], 10);
+    if (!Number.isFinite(numVal) || numVal < 0) continue;
+    if (numVal > bestNum) {
+      bestNum = numVal;
+      bestPrefix = match[1];
+      bestDigits = match[2];
+    }
+  }
+
+  if (bestNum < 0) return defaultCode;
+
+  const nextNum = bestNum + 1;
+  const isZeroPadded = bestDigits.length > 1 && bestDigits.startsWith('0');
+  const nextDigits = isZeroPadded
+    ? String(nextNum).padStart(bestDigits.length, '0')
+    : String(nextNum);
+
+  return `${bestPrefix}${nextDigits}`;
+}

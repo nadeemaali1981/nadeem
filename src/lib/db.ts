@@ -1,7 +1,7 @@
 // @ts-nocheck
 import historicalData from "./historicalData";
-import { calculateMonthlyPayroll, calculatePayrollRates } from "./payroll";
-export { calculateMonthlyPayroll, calculatePayrollRates };
+import { calculateMonthlyPayroll, calculatePayrollRates, computeNextEmployeeNumber } from "./payroll";
+export { calculateMonthlyPayroll, calculatePayrollRates, computeNextEmployeeNumber };
 export type { PayrollCalculationInput, PayrollCalculationResult } from "./payroll";
 import { Pool } from 'pg';
 import fs from 'node:fs';
@@ -3613,9 +3613,15 @@ async function deleteEmployeeFile(fileId) {
   return { success: true };
 }
 
+async function getNextEmployeeNumber() {
+  await initSchema();
+  const rows = await all('SELECT employee_id FROM employees');
+  return computeNextEmployeeNumber((rows || []).map((r) => r?.employee_id));
+}
+
 async function createEmployee(data) {
   await initSchema();
-  const nextId = (data.employee_id && String(data.employee_id).trim()) || await generateNextNumber('EMP', 'employees', 'employee_id');
+  const nextId = (data.employee_id && String(data.employee_id).trim()) || await getNextEmployeeNumber();
   const hireDate = data.current_year_start_date || data.hire_date || new Date().toISOString().split('T')[0];
   const currentYearDate = data.current_year_start_date || hireDate;
   const officialHireDate = data.official_hire_date || '';
@@ -5555,6 +5561,7 @@ const db = {
   createEmployeeSocialSecurityHistory,
   updateEmployeeSocialSecurityHistory,
   deleteEmployeeSocialSecurityHistory,
+  getNextEmployeeNumber,
   createEmployee,
   updateEmployee,
   deleteEmployee,
