@@ -49,6 +49,8 @@ interface EmployeeScheduleRow {
   employee_id: string;
   name: string;
   job_title: string;
+  phone?: string;
+  personal_token?: string;
   daily_working_hours: number;
   scheduled_arrival_time: string;
   weekly_off_day: string;
@@ -316,6 +318,33 @@ export default function AttendanceSettingsPanel() {
     const full = `${originUrl || window.location.origin}${path}`;
     navigator.clipboard?.writeText(full);
     notifyToast(`تم نسخ رابط ${label}`);
+  };
+
+  const buildPersonalEmployeeUrl = (emp: EmployeeScheduleRow) => {
+    const base = originUrl || (typeof window !== 'undefined' ? window.location.origin : '');
+    if (!emp.personal_token) return `${base}/employee/attendance`;
+    return `${base}/employee/attendance?link=${encodeURIComponent(emp.personal_token)}`;
+  };
+
+  const handleCopyEmployeePhoneLink = (emp: EmployeeScheduleRow) => {
+    const url = buildPersonalEmployeeUrl(emp);
+    navigator.clipboard?.writeText(url);
+    notifyToast(`تم نسخ رابط هاتف الموظف (${emp.name}) بنجاح`);
+    setBanner({
+      type: 'success',
+      text: `تم نسخ الرابط الشخصي للموظف "${emp.name}" — أرسله له ليفتحه من هاتفه ويمسح QR المحل تلقائياً`
+    });
+  };
+
+  const handleWhatsAppEmployeeLink = (emp: EmployeeScheduleRow) => {
+    const url = buildPersonalEmployeeUrl(emp);
+    const digits = String(emp.phone || '').replace(/[^\d]/g, '');
+    const intlPhone = digits.startsWith('07') && digits.length === 10 ? `962${digits.slice(1)}` : digits;
+    const msg = `مرحباً ${emp.name}،\nهذا رابطك الشخصي لتسجيل الحضور والمغادرات والانصراف عبر مسح رمز QR من هاتفك في ${settings.shop_name}:\n${url}\n\n💡 افتح الرابط واحفظه على الشاشة الرئيسية لهاتفك للاستخدام اليومي بضغطة واحدة.`;
+    const waUrl = intlPhone
+      ? `https://wa.me/${intlPhone}?text=${encodeURIComponent(msg)}`
+      : `https://wa.me/?text=${encodeURIComponent(msg)}`;
+    window.open(waUrl, '_blank', 'noopener,noreferrer');
   };
 
   const pendingEarlyCount = earlyRequests.filter((r) => r.status === 'pending').length;
@@ -891,13 +920,14 @@ export default function AttendanceSettingsPanel() {
                       <th style={{ textAlign: 'center', width: 135 }}>العطلة الأسبوعية</th>
                       <th style={{ textAlign: 'center', width: 135 }}>غداء مجاني (د)</th>
                       <th style={{ textAlign: 'center', width: 130 }}>رمز PIN اختياري</th>
-                      <th style={{ textAlign: 'center', width: 95 }}>حفظ</th>
+                      <th style={{ textAlign: 'center', width: 190 }}>رابط هاتف الموظف (QR)</th>
+                      <th style={{ textAlign: 'center', width: 85 }}>حفظ</th>
                     </tr>
                   </thead>
                   <tbody>
                     {employees.length === 0 ? (
                       <tr>
-                        <td colSpan={7} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                        <td colSpan={8} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
                           لا يوجد موظفون مضافون في النظام بعد.
                         </td>
                       </tr>
@@ -972,6 +1002,34 @@ export default function AttendanceSettingsPanel() {
                               onChange={(e) => handleEmpFieldChange(emp.id, 'attendance_pin', e.target.value)}
                               style={{ height: 32, textAlign: 'center', fontFamily: 'monospace' }}
                             />
+                          </td>
+                          <td style={{ textAlign: 'center' }}>
+                            <div style={{ display: 'flex', gap: '0.3rem', justifyContent: 'center', flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyEmployeePhoneLink(emp)}
+                                className="btn btn-secondary btn-sm"
+                                title="نسخ الرابط الشخصي لفتح صفحة QR على هاتف الموظف تلقائياً"
+                                style={{ fontWeight: 700, fontSize: '0.76rem' }}
+                              >
+                                🔗 نسخ الرابط
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleWhatsAppEmployeeLink(emp)}
+                                className="btn btn-sm"
+                                title="إرسال الرابط الشخصي للموظف عبر واتساب"
+                                style={{
+                                  background: '#ecfdf5',
+                                  color: '#047857',
+                                  border: '1px solid #6ee7b7',
+                                  fontWeight: 700,
+                                  fontSize: '0.76rem'
+                                }}
+                              >
+                                💬 واتساب
+                              </button>
+                            </div>
                           </td>
                           <td style={{ textAlign: 'center' }}>
                             <button

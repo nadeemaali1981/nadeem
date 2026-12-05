@@ -4671,6 +4671,104 @@ function renderEmployeeAttendanceTable() {
 }
 (window as any).renderEmployeeAttendanceTable = renderEmployeeAttendanceTable;
 
+// Personal QR Phone Link + Live Attendance Schedule Sync for Active Employee
+async function fetchActiveEmployeePersonalLink() {
+  if (!activeEmployeeDetailId) {
+    notifyToastSafe('يرجى فتح ملف الموظف أولاً');
+    return null;
+  }
+  const res = await fetch('/api/attendance/admin/employees/' + activeEmployeeDetailId + '/personal-link', { cache: 'no-store' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data?.success || !data?.path) {
+    notifyToastSafe(data?.error || 'تعذر توليد رابط هاتف الموظف');
+    return null;
+  }
+  return {
+    ...data,
+    fullUrl: window.location.origin + data.path
+  };
+}
+
+(window as any).copyActiveEmployeeQrLink = async function() {
+  try {
+    const info = await fetchActiveEmployeePersonalLink();
+    if (!info) return;
+    await navigator.clipboard.writeText(info.fullUrl);
+    notifyToastSafe(`تم نسخ رابط هاتف الموظف (${info.name}) بنجاح — أرسله له لمسح QR المحل من هاتفه`);
+  } catch {
+    notifyToastSafe('تعذر نسخ الرابط تلقائياً');
+  }
+};
+
+(window as any).sendActiveEmployeeQrLinkWhatsApp = async function() {
+  try {
+    const info = await fetchActiveEmployeePersonalLink();
+    if (!info) return;
+    const digits = String(info.phone || '').replace(/[^\d]/g, '');
+    const intlPhone = digits.startsWith('07') && digits.length === 10 ? ('962' + digits.slice(1)) : digits;
+    const msg = `مرحباً ${info.name}،\nهذا رابطك الشخصي لتسجيل الحضور والمغادرات والانصراف عبر مسح رمز QR من هاتفك:\n${info.fullUrl}\n\n💡 افتح الرابط واحفظه على الشاشة الرئيسية لهاتفك ليتم تثبيت دوامك تلقائياً على جدول دوامك.`;
+    const waUrl = intlPhone
+      ? `https://wa.me/${intlPhone}?text=${encodeURIComponent(msg)}`
+      : `https://wa.me/?text=${encodeURIComponent(msg)}`;
+    window.open(waUrl, '_blank', 'noopener,noreferrer');
+  } catch {
+    notifyToastSafe('تعذر فتح واتساب');
+  }
+};
+
+async function reloadActiveEmployeeAttendancePreservingFilters() {
+  if (!activeEmployeeDetailId) return;
+  const yearEl = document.getElementById('empAttendanceYearFilter') as HTMLSelectElement | null;
+  const monthEl = document.getElementById('empAttendanceMonthFilter') as HTMLSelectElement | null;
+  const prevYear = yearEl ? yearEl.value : '';
+  const prevMonth = monthEl ? monthEl.value : '';
+  await loadEmployeeAttendance(activeEmployeeDetailId);
+  if (yearEl && prevYear) yearEl.value = prevYear;
+  if (monthEl && prevMonth) monthEl.value = prevMonth;
+  renderEmployeeAttendanceTable();
+}
+
+(window as any).refreshActiveEmployeeQrAttendance = async function() {
+  if (!activeEmployeeDetailId) return;
+  await reloadActiveEmployeeAttendancePreservingFilters();
+  notifyToastSafe('تم تحديث ومزامنة حركات QR على جدول دوام الموظف');
+};
+
+// Live auto-refresh of Employee Attendance Schedule when a QR scan occurs
+try {
+  if (typeof window !== 'undefined' && !(window as any).__nadeemQrAttendanceSyncBound) {
+    (window as any).__nadeemQrAttendanceSyncBound = true;
+    const triggerLiveReload = (empId?: number) => {
+      if (!activeEmployeeDetailId) return;
+      if (empId && Number(empId) !== Number(activeEmployeeDetailId)) return;
+      const card = document.getElementById('empDetailCardAttendance');
+      if (card && !card.classList.contains('emp-card-collapsed')) {
+        reloadActiveEmployeeAttendancePreservingFilters();
+      }
+    };
+    if ('BroadcastChannel' in window) {
+      const ch = new BroadcastChannel('nadeem_attendance_updated_v1');
+      ch.onmessage = (ev: MessageEvent) => triggerLiveReload(ev.data?.employeeId);
+    }
+    window.addEventListener('storage', (ev: StorageEvent) => {
+      if (ev.key === 'nadeem_attendance_updated_event' && ev.newValue) {
+        try {
+          const parsed = JSON.parse(ev.newValue);
+          triggerLiveReload(parsed?.employeeId);
+        } catch {}
+      }
+    });
+    window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      if (!activeEmployeeDetailId) return;
+      const card = document.getElementById('empDetailCardAttendance');
+      if (card && !card.classList.contains('emp-card-collapsed')) {
+        reloadActiveEmployeeAttendancePreservingFilters();
+      }
+    }, 15000);
+  }
+} catch {}
+
 async function loadEmployeeAttendance(empId: any) {
   try {
     // ضبط السنة الافتراضية على السنة الحالية عند فتح صفحة الموظف

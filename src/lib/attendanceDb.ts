@@ -389,7 +389,15 @@ async function verifyAndValidateQr(qrToken: string) {
 
 // ------------------------------------------------------------------
 // Helper: Sync shift to ERP's existing employee_attendance table
+// Mirrors every movement (check_in, break_out, break_in, check_out,
+// work_hours, first_leave_hours, second_leave_hours, final_work_hours)
+// with exact minute-based decimal hours matching modulesController.ts!
 // ------------------------------------------------------------------
+function secToExactMinuteHours(seconds: number): number {
+  const mins = Math.max(0, Math.round((Number(seconds) || 0) / 60));
+  return Math.round((mins / 60) * 10000) / 10000;
+}
+
 async function syncLogToErpAttendance(logId: number) {
   const settings = await getAttendanceSettings();
   if (!settings.auto_sync_to_erp_attendance) return;
@@ -402,23 +410,61 @@ async function syncLogToErpAttendance(logId: number) {
     `SELECT * FROM attendance_breaks WHERE attendance_log_id = $1 ORDER BY departed_at ASC`,
     [logId]
   );
-  const firstBreak = breaksRes.rows[0] || null;
+  const allBreaks = breaksRes.rows || [];
+  const firstBreak = allBreaks[0] || null;
+  const extraBreaks = allBreaks.slice(1);
 
   const checkInStr = log.check_in_at ? getAmmanShortTime(new Date(log.check_in_at)) : '';
   const breakOutStr = firstBreak?.departed_at ? getAmmanShortTime(new Date(firstBreak.departed_at)) : '';
   const breakInStr = firstBreak?.returned_at ? getAmmanShortTime(new Date(firstBreak.returned_at)) : '';
   const checkOutStr = log.check_out_at ? getAmmanShortTime(new Date(log.check_out_at)) : '';
 
-  const workHours = Math.round(((Number(log.total_shift_seconds) || 0) / 3600) * 10000) / 10000;
-  const deductibleHours = Math.round(((Number(log.deductible_break_seconds) || 0) / 3600) * 10000) / 10000;
-  const finalWorkHours = Math.round(((Number(log.net_work_seconds) || 0) / 3600) * 10000) / 10000;
+  const isCompleted = log.status === 'completed';
+
+  // Exact minutes for 1st break deductible & 2nd+ breaks deductible
+  const firstLeaveMins = firstBreak?.returned_at
+    ? Math.max(0, Math.round((Number(firstBreak.deductible_seconds) || 0) / 60))
+    : 0;
+  const secondLeaveMins = extraBreaks.reduce(
+    (sum, b) => sum + (b.returned_at ? Math.max(0, Math.round((Number(b.deductible_seconds) || 0) / 60)) : 0),
+    0
+  );
+
+  const workMins = isCompleted ? Math.max(0, Math.round((Number(log.total_shift_seconds) || 0) / 60)) : 0;
+  const finalMins = isCompleted ? Math.max(0, workMins - firstLeaveMins - secondLeaveMins) : 0;
+
+  const workHours = isCompleted ? Math.round((workMins / 60) * 10000) / 10000 : 0;
+  const firstLeaveHours = Math.round((firstLeaveMins / 60) * 10000) / 10000;
+  const secondLeaveHours = Math.round((secondLeaveMins / 60) * 10000) / 10000;
+  const finalWorkHours = isCompleted ? Math.round((finalMins / 60) * 10000) / 10000 : 0;
+
+  // Build informative Arabic note for the ERP schedule table
+  const noteParts: string[] = ['QR'];
+  if (log.status === 'active') noteParts.push('على رأس عمله');
+  else if (log.status === 'on_break') {
+    const openB = allBreaks.find((b) => !b.returned_at);
+    noteParts.push(openB?.break_type === 'lunch' ? 'في مغادرة غداء' : 'في مغادرة استراحة');
+  } else if (isCompleted) {
+    noteParts.push('مكتمل');
+  }
+  const freeLunchMins = Math.round((Number(log.free_lunch_seconds) || 0) / 60);
+  if (freeLunchMins > 0) {
+    noteParts.push(`غداء مجاني ${freeLunchMins} د`);
+  }
+  if (allBreaks.length > 1) {
+    noteParts.push(`${allBreaks.length} مغادرات`);
+  }
+  const qrNote = noteParts.join(' • ');
 
   const existingRes = await pool.query(
-    `SELECT id FROM employee_attendance WHERE employee_id = $1 AND work_date = $2 ORDER BY id ASC LIMIT 1`,
+    `SELECT id, notes FROM employee_attendance WHERE employee_id = $1 AND work_date = $2 ORDER BY id ASC LIMIT 1`,
     [log.employee_id, log.work_date]
   );
 
   if (existingRes.rows[0]?.id) {
+    const existingNote = String(existingRes.rows[0].notes || '').trim();
+    const shouldOverwriteNote =
+      !existingNote || existingNote.startsWith('QR') || existingNote.includes('عبر نظام QR');
     await pool.query(
       `UPDATE employee_attendance SET
         check_in = $1,
@@ -427,20 +473,93 @@ async function syncLogToErpAttendance(logId: number) {
         check_out = $4,
         work_hours = $5,
         first_leave_hours = $6,
-        final_work_hours = $7,
-        notes = CASE WHEN COALESCE(notes, '') = '' THEN 'مسجل عبر نظام QR' ELSE notes END
-       WHERE id = $8`,
-      [checkInStr, breakOutStr, breakInStr, checkOutStr, workHours, deductibleHours, finalWorkHours, existingRes.rows[0].id]
+        second_leave_hours = $7,
+        final_work_hours = $8,
+        notes = $9
+       WHERE id = $10`,
+      [
+        checkInStr,
+        breakOutStr,
+        breakInStr,
+        checkOutStr,
+        workHours,
+        firstLeaveHours,
+        secondLeaveHours,
+        finalWorkHours,
+        shouldOverwriteNote ? qrNote : existingNote,
+        existingRes.rows[0].id
+      ]
     );
   } else {
     await pool.query(
       `INSERT INTO employee_attendance (
         employee_id, work_date, check_in, break_out, break_in, check_out,
-        work_hours, first_leave_hours, final_work_hours, notes
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'مسجل عبر نظام QR')`,
-      [log.employee_id, log.work_date, checkInStr, breakOutStr, breakInStr, checkOutStr, workHours, deductibleHours, finalWorkHours]
+        work_hours, first_leave_hours, second_leave_hours, final_work_hours, notes
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+      [
+        log.employee_id,
+        log.work_date,
+        checkInStr,
+        breakOutStr,
+        breakInStr,
+        checkOutStr,
+        workHours,
+        firstLeaveHours,
+        secondLeaveHours,
+        finalWorkHours,
+        qrNote
+      ]
     );
   }
+}
+
+export async function getEmployeePersonalLinkInfo(employeeId: number) {
+  await ensureAttendanceSchema();
+  const res = await pool.query(
+    `SELECT id, employee_id, name, job_title, phone
+     FROM employees WHERE id = $1`,
+    [employeeId]
+  );
+  const emp = res.rows[0];
+  if (!emp) return null;
+  const token = signEmployeeSessionToken(emp.id);
+  return {
+    id: emp.id,
+    employee_id: emp.employee_id,
+    name: emp.name,
+    job_title: emp.job_title,
+    phone: emp.phone || '',
+    token,
+    path: `/employee/attendance?link=${encodeURIComponent(token)}`
+  };
+}
+
+export async function resolveEmployeeFromPersonalLink(employeeId: number) {
+  await ensureAttendanceSchema();
+  const settings = await getAttendanceSettings();
+  const res = await pool.query(
+    `SELECT id, employee_id, name, job_title, daily_working_hours,
+            COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
+            COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
+            lunch_free_minutes
+     FROM employees WHERE id = $1`,
+    [employeeId]
+  );
+  const emp = res.rows[0];
+  if (!emp) return null;
+  return {
+    id: emp.id,
+    employee_id: emp.employee_id,
+    name: emp.name,
+    job_title: emp.job_title,
+    daily_working_hours: Number(emp.daily_working_hours || 8),
+    scheduled_arrival_time: emp.scheduled_arrival_time,
+    weekly_off_day: emp.weekly_off_day,
+    lunch_free_minutes:
+      emp.lunch_free_minutes !== null && emp.lunch_free_minutes !== undefined
+        ? Number(emp.lunch_free_minutes)
+        : settings.lunch_free_minutes
+  };
 }
 
 // ------------------------------------------------------------------
@@ -1185,7 +1304,7 @@ export async function getAttendanceAdminOverview() {
       [todayAmman]
     ),
     pool.query(
-      `SELECT id, employee_id, name, job_title, daily_working_hours,
+      `SELECT id, employee_id, name, job_title, phone, daily_working_hours,
               COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
               COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
               COALESCE(attendance_pin, '') AS attendance_pin,
@@ -1216,7 +1335,9 @@ export async function getAttendanceAdminOverview() {
     early_requests: earlyRes.rows,
     employees: empRes.rows.map((e) => ({
       ...e,
-      daily_working_hours: Number(e.daily_working_hours || 8)
+      phone: e.phone || '',
+      daily_working_hours: Number(e.daily_working_hours || 8),
+      personal_token: signEmployeeSessionToken(e.id)
     })),
     today_logs: todayLogsRes.rows.map((l) => ({
       ...l,

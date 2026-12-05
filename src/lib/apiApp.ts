@@ -625,6 +625,33 @@ app.post('/api/attendance/employee-login', async (c) => {
   }
 });
 
+app.get('/api/attendance/me-from-link', async (c) => {
+  try {
+    const linkToken = String(c.req.query('link') || '').trim();
+    if (!linkToken) return c.json({ success: false, error: 'رابط الموظف غير صالح' }, 400);
+    const verified = verifyEmployeeSessionToken(linkToken);
+    if (!verified.valid || !verified.employeeId) {
+      return c.json({ success: false, error: 'رابط الموظف غير صالح أو منتهي' }, 401);
+    }
+    const employee = await attendanceDb.resolveEmployeeFromPersonalLink(verified.employeeId);
+    if (!employee) return c.json({ success: false, error: 'الموظف غير موجود' }, 404);
+    return c.json({ success: true, token: linkToken, employee });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر فتح رابط الموظف' }, 500);
+  }
+});
+
+app.get('/api/attendance/admin/employees/:id/personal-link', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    const info = await attendanceDb.getEmployeePersonalLinkInfo(id);
+    if (!info) return c.json({ success: false, error: 'الموظف غير موجود' }, 404);
+    return c.json({ success: true, ...info });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر توليد رابط الموظف' }, 500);
+  }
+});
+
 app.get('/api/attendance/status', async (c) => {
   try {
     const employeeId = resolveEmployeeIdFromRequest(c);

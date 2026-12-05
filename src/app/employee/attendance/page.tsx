@@ -9,8 +9,9 @@ import {
   formatSecondsHoursMinutesAr,
   getAmmanMonthString
 } from '@/lib/ammanTime';
+import { broadcastAttendanceUpdated } from '@/lib/terminalSync';
 
-type ScannerAction = 'check_in' | 'return' | 'check_out';
+type ScannerAction = 'auto' | 'check_in' | 'return' | 'check_out';
 
 interface EmployeeOption {
   id: number;
@@ -123,6 +124,8 @@ export default function EmployeeAttendancePage() {
   const [cameraReady, setCameraReady] = useState(false);
   const [manualMode, setManualMode] = useState(false);
   const [manualQrInput, setManualQrInput] = useState('');
+  const [pendingActiveQrToken, setPendingActiveQrToken] = useState<string | null>(null);
+  const [personalLinkBound, setPersonalLinkBound] = useState(false);
 
   // Mandatory React Refs to prevent stale closures & duplicate camera submissions
   const isProcessingRef = useRef<boolean>(false);
@@ -164,10 +167,42 @@ export default function EmployeeAttendancePage() {
     return () => window.clearInterval(id);
   }, []);
 
-  // Load employees list & restore saved session
+  // Load employees list & auto-login via personal ?link= OR restore saved session
   useEffect(() => {
     let mounted = true;
     (async () => {
+      // 1. Check personal link query param (?link=EMP1_...) for zero-friction phone binding
+      let autoLoggedViaLink = false;
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const linkToken = params.get('link') || '';
+        if (linkToken) {
+          const linkRes = await fetch(`/api/attendance/me-from-link?link=${encodeURIComponent(linkToken)}`, {
+            cache: 'no-store'
+          });
+          const linkData = await linkRes.json().catch(() => ({}));
+          if (mounted && linkRes.ok && linkData?.success && linkData?.employee) {
+            empTokenRef.current = linkData.token;
+            userRef.current = linkData.employee;
+            setEmpToken(linkData.token);
+            setUser(linkData.employee);
+            setPersonalLinkBound(true);
+            autoLoggedViaLink = true;
+            try {
+              localStorage.setItem(EMP_TOKEN_KEY, linkData.token);
+              localStorage.setItem(EMP_USER_KEY, JSON.stringify(linkData.employee));
+              localStorage.setItem('nadeem_emp_personal_link_bound', '1');
+            } catch {}
+            // Clean URL without losing session
+            try {
+              window.history.replaceState({}, '', '/employee/attendance');
+            } catch {}
+          } else if (mounted && linkData?.error) {
+            setLoginError(linkData.error);
+          }
+        }
+      } catch {}
+
       try {
         const res = await fetch('/api/attendance/employees', { cache: 'no-store' });
         const data = await res.json();
@@ -179,19 +214,23 @@ export default function EmployeeAttendancePage() {
         if (mounted) setLoadingEmployees(false);
       }
 
-      try {
-        const savedToken = localStorage.getItem(EMP_TOKEN_KEY) || '';
-        const savedUserStr = localStorage.getItem(EMP_USER_KEY) || '';
-        if (savedToken && savedUserStr) {
-          const parsedUser = JSON.parse(savedUserStr) as EmployeeUser;
-          if (parsedUser?.id && mounted) {
-            empTokenRef.current = savedToken;
-            userRef.current = parsedUser;
-            setEmpToken(savedToken);
-            setUser(parsedUser);
+      if (!autoLoggedViaLink) {
+        try {
+          const savedToken = localStorage.getItem(EMP_TOKEN_KEY) || '';
+          const savedUserStr = localStorage.getItem(EMP_USER_KEY) || '';
+          const wasBound = localStorage.getItem('nadeem_emp_personal_link_bound') === '1';
+          if (savedToken && savedUserStr) {
+            const parsedUser = JSON.parse(savedUserStr) as EmployeeUser;
+            if (parsedUser?.id && mounted) {
+              empTokenRef.current = savedToken;
+              userRef.current = parsedUser;
+              setEmpToken(savedToken);
+              setUser(parsedUser);
+              setPersonalLinkBound(wasBound);
+            }
           }
-        }
-      } catch {}
+        } catch {}
+      }
     })();
     return () => {
       mounted = false;
@@ -345,18 +384,44 @@ export default function EmployeeAttendancePage() {
 
   // Submit scanned (or manually entered) QR token using REFS (zero stale closures!)
   const processQrToken = useCallback(
-    async (rawQrText: string) => {
+    async (rawQrText: string, explicitAction?: 'check_in' | 'return' | 'check_out') => {
       const token = String(rawQrText || '').trim();
       if (!token) return;
 
       // Cooldown & in-flight duplicate request guard
       const now = Date.now();
       if (isProcessingRef.current) return;
-      if (now - lastScanAtRef.current < SCAN_COOLDOWN_MS) return;
+      if (!explicitAction && now - lastScanAtRef.current < SCAN_COOLDOWN_MS) return;
 
-      const currentAction = scannerActionRef.current;
+      const requestedAction = explicitAction || scannerActionRef.current;
       const currentUser = userRef.current;
-      if (!currentAction || !currentUser?.id) return;
+      if (!requestedAction || !currentUser?.id) return;
+
+      // Resolve Smart Auto Action based on live activeLogRef!
+      let resolvedAction: 'check_in' | 'return' | 'check_out' | null = null;
+      if (requestedAction === 'auto') {
+        const liveLog = activeLogRef.current;
+        if (!liveLog) {
+          resolvedAction = 'check_in';
+        } else if (liveLog.status === 'on_break') {
+          resolvedAction = 'return';
+        } else if (liveLog.status === 'active') {
+          // Employee is currently working: stop camera and let them tap Check-Out or Break using this fresh QR!
+          lastScanAtRef.current = now;
+          await stopScannerInstance();
+          setScannerOpen(false);
+          setScannerAction(null);
+          scannerActionRef.current = null;
+          setManualQrInput('');
+          setManualMode(false);
+          setPendingActiveQrToken(token);
+          return;
+        } else {
+          return;
+        }
+      } else {
+        resolvedAction = requestedAction;
+      }
 
       isProcessingRef.current = true;
       lastScanAtRef.current = now;
@@ -374,11 +439,11 @@ export default function EmployeeAttendancePage() {
         let endpoint = '/api/attendance/action';
         let bodyPayload: Record<string, any> = {
           employeeId: currentUser.id,
-          action: currentAction,
+          action: resolvedAction,
           qrToken: token
         };
 
-        if (currentAction === 'check_in') {
+        if (resolvedAction === 'check_in') {
           endpoint = '/api/attendance/check-in';
           bodyPayload = {
             employeeId: currentUser.id,
@@ -397,6 +462,7 @@ export default function EmployeeAttendancePage() {
         setScannerOpen(false);
         setScannerAction(null);
         scannerActionRef.current = null;
+        setPendingActiveQrToken(null);
         setManualQrInput('');
         setManualMode(false);
 
@@ -421,7 +487,7 @@ export default function EmployeeAttendancePage() {
           return;
         }
 
-        if (currentAction === 'check_out') {
+        if (resolvedAction === 'check_out') {
           // Strictly reset early check-in and active log on check_out
           setEarlyCheckinStatus('none');
           setEarlyCheckinRequest(null);
@@ -436,9 +502,10 @@ export default function EmployeeAttendancePage() {
           await fetchStatus(selectedMonthRef.current, true);
         }
 
+        broadcastAttendanceUpdated(currentUser.id, resolvedAction);
         setFeedback({
           type: 'success',
-          text: data.message || 'تم تسجيل الحركة بنجاح'
+          text: `${data.message || 'تم تسجيل الحركة بنجاح'} — ✅ تم التثبيت تلقائياً في صفحة جدول دوامك`
         });
       } catch {
         setFeedback({ type: 'error', text: 'حدث خطأ في الاتصال بالخادم — حاول مرة أخرى' });
@@ -534,16 +601,19 @@ export default function EmployeeAttendancePage() {
   };
 
   // Direct break depart (no QR required)
-  const handleDepart = async (breakType: 'regular' | 'lunch') => {
+  const handleDepart = async (breakType: 'regular' | 'lunch', skipConfirm = false) => {
     const currentUser = userRef.current;
     if (!currentUser?.id || isProcessingRef.current) return;
 
-    const confirmText =
-      breakType === 'lunch'
-        ? `هل تريد بدء مغادرة غداء؟ (مدة مجانية حتى ${currentUser.lunch_free_minutes} دقيقة بدون خصم، وما يتجاوزها يُخصم من الدوام)`
-        : 'هل تريد تسجيل مغادرة استراحة عادية؟ سيتم إيقاف عداد الدوام فوراً واحتساب الوقت كمغادرة مخصومة.';
-    if (!window.confirm(confirmText)) return;
+    if (!skipConfirm) {
+      const confirmText =
+        breakType === 'lunch'
+          ? `هل تريد بدء مغادرة غداء؟ (مدة مجانية حتى ${currentUser.lunch_free_minutes} دقيقة بدون خصم، وما يتجاوزها يُخصم من الدوام)`
+          : 'هل تريد تسجيل مغادرة استراحة عادية؟ سيتم إيقاف عداد الدوام فوراً واحتساب الوقت كمغادرة مخصومة.';
+      if (!window.confirm(confirmText)) return;
+    }
 
+    setPendingActiveQrToken(null);
     isProcessingRef.current = true;
     setActionBusy(true);
     setFeedback(null);
@@ -570,7 +640,11 @@ export default function EmployeeAttendancePage() {
         return;
       }
       if (data.attendance) applyAttendancePayload(data.attendance, false);
-      setFeedback({ type: 'success', text: data.message || 'تم تسجيل المغادرة بنجاح' });
+      broadcastAttendanceUpdated(currentUser.id, `depart_${breakType}`);
+      setFeedback({
+        type: 'success',
+        text: `${data.message || 'تم تسجيل المغادرة بنجاح'} — ✅ تم التثبيت تلقائياً في صفحة جدول دوامك`
+      });
     } catch {
       setFeedback({ type: 'error', text: 'تعذر الاتصال بالخادم' });
     } finally {
@@ -684,6 +758,11 @@ export default function EmployeeAttendancePage() {
   const selectedOptionObj = employeesList.find((e) => String(e.id) === selectedEmpId);
 
   const scannerActionMeta: Record<ScannerAction, { title: string; subtitle: string; accent: string }> = {
+    auto: {
+      title: 'المسح الذكي التلقائي لرمز QR',
+      subtitle: 'وجّه الكاميرا نحو شاشة المحل ليتم تسجيل حركتك وتثبيتها في جدول دوامك تلقائياً',
+      accent: '#1e3a5f'
+    },
     check_in: {
       title: 'مسح QR لتسجيل الدخول',
       subtitle: 'وجّه الكاميرا نحو رمز QR المتجدد على شاشة المحل لبدء دوامك',
@@ -930,6 +1009,63 @@ export default function EmployeeAttendancePage() {
         ) : (
           /* Authenticated Employee Attendance Dashboard */
           <div style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
+            {/* Personal Phone Binding Tip & Smart Auto Scan Hero */}
+            {personalLinkBound && (
+              <div
+                style={{
+                  background: '#eef6ff',
+                  border: '1px solid #bfdbfe',
+                  color: '#1e40af',
+                  padding: '0.65rem 1rem',
+                  borderRadius: 12,
+                  fontSize: '0.82rem',
+                  fontWeight: 700,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: '0.5rem'
+                }}
+              >
+                <span>📲 هذا الهاتف مرتبط تلقائياً بحساب الموظف ({user.name}) — كل مسحة QR تُثبّت فوراً في جدول دوامك.</span>
+                <span style={{ fontSize: '0.75rem', opacity: 0.9 }}>💡 أضف الصفحة للشاشة الرئيسية لهاتفك</span>
+              </div>
+            )}
+
+            {attendanceState !== 'completed' && (
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={() => openScannerFor('auto')}
+                style={{
+                  width: '100%',
+                  padding: '1.1rem 1.25rem',
+                  borderRadius: 16,
+                  border: 'none',
+                  background: 'linear-gradient(135deg, #0f172a 0%, #1e3a5f 55%, #0284c7 100%)',
+                  color: '#ffffff',
+                  fontSize: '1.08rem',
+                  fontWeight: 900,
+                  cursor: actionBusy ? 'wait' : 'pointer',
+                  boxShadow: '0 10px 26px rgba(15, 23, 42, 0.22)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '0.65rem',
+                  flexWrap: 'wrap'
+                }}
+              >
+                <span style={{ fontSize: '1.35rem' }}>📷</span>
+                <span>
+                  {attendanceState === 'not_checked_in'
+                    ? 'امسح QR المحل الآن لتسجيل دخولك تلقائياً'
+                    : attendanceState === 'on_break'
+                      ? 'امسح QR المحل الآن للعودة من المغادرة تلقائياً'
+                      : 'امسح QR المحل الآن (تسجيل خروج / مغادرة تلقائي)'}
+                </span>
+              </button>
+            )}
+
             {/* Feedback Alert */}
             {feedback && (
               <div
@@ -1622,6 +1758,122 @@ export default function EmployeeAttendancePage() {
           </div>
         )}
       </main>
+
+      {/* Post-Scan Quick Choice Sheet (when employee is Active and tapped Smart Auto Scan) */}
+      {pendingActiveQrToken && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 1050,
+            background: 'rgba(2, 6, 23, 0.78)',
+            backdropFilter: 'blur(6px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '1rem'
+          }}
+        >
+          <div
+            style={{
+              width: '100%',
+              maxWidth: 420,
+              background: '#ffffff',
+              borderRadius: 20,
+              padding: '1.4rem',
+              boxShadow: '0 25px 60px rgba(0, 0, 0, 0.4)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.8rem'
+            }}
+          >
+            <div style={{ textAlign: 'center' }}>
+              <div style={{ fontSize: '1.5rem', marginBottom: 4 }}>✅</div>
+              <div style={{ fontSize: '1.08rem', fontWeight: 900, color: '#152b47' }}>
+                تم التقاط رمز QR بنجاح — اختر الحركة المطلوبة:
+              </div>
+              <div style={{ fontSize: '0.8rem', color: '#64748b', marginTop: 2 }}>
+                سيتم تنفيذ الحركة وتثبيتها تلقائياً في صفحة جدول دوامك
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={() => processQrToken(pendingActiveQrToken, 'check_out')}
+              style={{
+                width: '100%',
+                padding: '0.9rem',
+                borderRadius: 12,
+                border: 'none',
+                background: 'linear-gradient(135deg, #dc2626, #b91c1c)',
+                color: '#fff',
+                fontSize: '0.98rem',
+                fontWeight: 800,
+                cursor: 'pointer'
+              }}
+            >
+              🚪 تسجيل الخروج وإنهاء الدوام
+            </button>
+
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={() => handleDepart('regular', true)}
+              style={{
+                width: '100%',
+                padding: '0.85rem',
+                borderRadius: 12,
+                border: '1.5px solid #f59e0b',
+                background: '#fffbeb',
+                color: '#92400e',
+                fontSize: '0.92rem',
+                fontWeight: 800,
+                cursor: 'pointer'
+              }}
+            >
+              ☕ تسجيل مغادرة استراحة عادية (تُخصم من الدوام)
+            </button>
+
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={() => handleDepart('lunch', true)}
+              style={{
+                width: '100%',
+                padding: '0.85rem',
+                borderRadius: 12,
+                border: '1.5px solid #0284c7',
+                background: '#f0f9ff',
+                color: '#075985',
+                fontSize: '0.92rem',
+                fontWeight: 800,
+                cursor: 'pointer'
+              }}
+            >
+              🍽️ تسجيل مغادرة غداء ({user?.lunch_free_minutes ?? 30} دقيقة مجانية)
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPendingActiveQrToken(null)}
+              style={{
+                width: '100%',
+                padding: '0.65rem',
+                borderRadius: 10,
+                border: '1px solid #cbd5e1',
+                background: '#f8fafc',
+                color: '#475569',
+                fontSize: '0.85rem',
+                fontWeight: 700,
+                cursor: 'pointer'
+              }}
+            >
+              إلغاء
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* QR Scanner Modal */}
       {scannerOpen && scannerAction && (
