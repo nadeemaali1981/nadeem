@@ -2033,7 +2033,7 @@ function applyEmployeesFilters() {
               <button type="button" class="btn-del-row" style="color:#0f766e;" title="الصفحة الخاصة بالموظف" onclick="openEmployeeDetailPage(${e.id})">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
               </button>
-              <button type="button" class="btn-del-row" style="color:#0284c7;" title="تعديل بيانات الموظف" onclick="openEditEmployeeModal(${e.id})">
+              <button type="button" class="btn-del-row" style="color:#0284c7;" title="تعديل بيانات الموظف" onclick="openEditEmployeeModal(${e.id}, 'performance_table')">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
               </button>
               <button type="button" class="btn-del-row" title="حذف الموظف" onclick="deleteModuleItem('/api/modules/employees/${e.id}', loadEmployeesTab)">
@@ -5380,7 +5380,46 @@ function handleEmpDailyHoursChange(val: any) {
 }
 (window as any).handleEmpDailyHoursChange = handleEmpDailyHoursChange;
 
-window.openEditEmployeeModal = function(empId: number) {
+let empEditModalQrUrl = '';
+let empEditModalQrEmpName = '';
+let empEditModalQrEmpPhone = '';
+
+(window as any).copyEmpEditModalQrLink = async function() {
+  const inp = document.getElementById('empFormQrLinkPreview') as HTMLInputElement | null;
+  const url = String(empEditModalQrUrl || inp?.value || '').trim();
+  if (!url) {
+    notifyToastSafe('جاري تجهيز رابط QR — حاول بعد لحظة');
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(url);
+    notifyToastSafe(`تم نسخ رابط QR للموظف (${empEditModalQrEmpName || ''}) بنجاح`);
+  } catch {
+    if (inp) {
+      inp.select();
+      document.execCommand('copy');
+      notifyToastSafe('تم نسخ رابط QR بنجاح');
+    }
+  }
+};
+
+(window as any).sendEmpEditModalQrWhatsApp = function() {
+  const inp = document.getElementById('empFormQrLinkPreview') as HTMLInputElement | null;
+  const url = String(empEditModalQrUrl || inp?.value || '').trim();
+  if (!url) {
+    notifyToastSafe('جاري تجهيز رابط QR — حاول بعد لحظة');
+    return;
+  }
+  const digits = String(empEditModalQrEmpPhone || '').replace(/[^\d]/g, '');
+  const intlPhone = digits.startsWith('07') && digits.length === 10 ? ('962' + digits.slice(1)) : digits;
+  const msg = `مرحباً ${empEditModalQrEmpName || ''}،\nهذا رابطك الشخصي لتسجيل الحضور والمغادرات والانصراف عبر مسح رمز QR من هاتفك:\n${url}\n\n💡 افتح الرابط مرة واحدة لربط هاتفك، وبعدها يمكنك المسح مباشرة من كاميرا الهاتف العادية كل يوم.`;
+  const waUrl = intlPhone
+    ? `https://wa.me/${intlPhone}?text=${encodeURIComponent(msg)}`
+    : `https://wa.me/?text=${encodeURIComponent(msg)}`;
+  window.open(waUrl, '_blank', 'noopener,noreferrer');
+};
+
+window.openEditEmployeeModal = function(empId: number, source?: string) {
   const emp = currentEmployeesList.find(item => Number(item.id) === Number(empId));
   if (!emp) return;
   editingEmployeeId = Number(emp.id);
@@ -5391,6 +5430,39 @@ window.openEditEmployeeModal = function(empId: number) {
 
   const titleEl = modal.querySelector('.modal-header h3');
   if (titleEl) titleEl.textContent = '✏️ تعديل بيانات الموظف';
+
+  const qrOnlySection = document.getElementById('empEditQrOnlySection');
+  const showQrFields = source === 'performance_table';
+  empEditModalQrUrl = '';
+  empEditModalQrEmpName = emp.name || '';
+  empEditModalQrEmpPhone = emp.phone || '';
+  if (qrOnlySection) {
+    qrOnlySection.style.display = showQrFields ? 'block' : 'none';
+  }
+  if (showQrFields) {
+    const schedInp = document.getElementById('empFormScheduledArrival') as HTMLInputElement | null;
+    const lunchInp = document.getElementById('empFormLunchMinutes') as HTMLInputElement | null;
+    const qrPreviewInp = document.getElementById('empFormQrLinkPreview') as HTMLInputElement | null;
+    if (schedInp) schedInp.value = String(emp.scheduled_arrival_time || '09:00').trim() || '09:00';
+    if (lunchInp) {
+      lunchInp.value = emp.lunch_free_minutes !== undefined && emp.lunch_free_minutes !== null && emp.lunch_free_minutes !== ''
+        ? String(emp.lunch_free_minutes)
+        : '';
+    }
+    if (qrPreviewInp) qrPreviewInp.value = 'جاري تجهيز رابط QR...';
+    fetch('/api/attendance/admin/employees/' + emp.id + '/personal-link', { cache: 'no-store' })
+      .then(r => r.ok ? r.json() : null)
+      .then(linkData => {
+        if (linkData?.success && linkData?.path && Number(editingEmployeeId) === Number(emp.id)) {
+          const fullUrl = window.location.origin + linkData.path;
+          empEditModalQrUrl = fullUrl;
+          if (qrPreviewInp) qrPreviewInp.value = fullUrl;
+        }
+      })
+      .catch(() => {
+        if (qrPreviewInp) qrPreviewInp.value = '';
+      });
+  }
 
   const nameInput = form.querySelector('[name="name"]') as HTMLInputElement;
   const empIdInput = form.querySelector('[name="employee_id"]') as HTMLInputElement;
@@ -6630,6 +6702,9 @@ window.openModal = function(modalId) {
     if (filesInput) filesInput.value = '';
     renderEmpFormFilesList();
     const modal = document.getElementById('modalAddEmployee');
+    const qrOnlySection = document.getElementById('empEditQrOnlySection');
+    if (qrOnlySection) qrOnlySection.style.display = 'none';
+    empEditModalQrUrl = '';
     const titleEl = modal?.querySelector('.modal-header h3');
     if (titleEl) titleEl.textContent = '+ إضافة موظف جديد';
     const empIdInput = form?.querySelector('[name="employee_id"]') as HTMLInputElement | null;
@@ -6672,6 +6747,9 @@ window.closeModal = function(modalId) {
     editingEmployeeId = null;
     pendingEmployeeFormFiles = [];
     existingEmployeeFormFiles = [];
+    const qrOnlySection = document.getElementById('empEditQrOnlySection');
+    if (qrOnlySection) qrOnlySection.style.display = 'none';
+    empEditModalQrUrl = '';
   }
   const m = document.getElementById(modalId);
   if (m) m.classList.remove('open');
@@ -6715,7 +6793,14 @@ window.submitAddEmployee = async function(e) {
   const form = document.getElementById('formAddEmployee') as HTMLFormElement;
   if (!form) return;
   const formData = new FormData(form);
-  const data = Object.fromEntries(formData.entries());
+  const data: Record<string, any> = Object.fromEntries(formData.entries());
+
+  const qrOnlySection = document.getElementById('empEditQrOnlySection');
+  const isQrSectionVisible = Boolean(qrOnlySection && qrOnlySection.style.display !== 'none');
+  if (!isQrSectionVisible) {
+    delete data.scheduled_arrival_time;
+    delete data.lunch_free_minutes;
+  }
 
   if (data.current_year_start_date && !data.hire_date) {
     data.hire_date = data.current_year_start_date;

@@ -573,6 +573,7 @@ async function initSchema() {
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS overtime_purpose_hours TEXT DEFAULT '';
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS social_security_salary NUMERIC DEFAULT 0;
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS scheduled_arrival_time TEXT DEFAULT '09:00';
+        ALTER TABLE employees ADD COLUMN IF NOT EXISTS lunch_free_minutes INTEGER DEFAULT NULL;
         ALTER TABLE employee_attendance ADD COLUMN IF NOT EXISTS scheduled_arrival_time TEXT DEFAULT '';
         UPDATE employees SET current_year_start_date = hire_date WHERE (current_year_start_date IS NULL OR current_year_start_date = '') AND hire_date IS NOT NULL AND hire_date != '';
         UPDATE employees SET employment_status = 'على رأس عمله' WHERE employment_status IS NULL OR employment_status = '';
@@ -3743,6 +3744,14 @@ async function updateEmployee(id, data) {
   const newSocialSecuritySalary = data.social_security_salary !== undefined && data.social_security_salary !== ''
     ? Number(data.social_security_salary)
     : (data.social_security_salary === '' ? 0 : Number(existing.social_security_salary || 0));
+  const newScheduledArrivalTime = data.scheduled_arrival_time !== undefined && String(data.scheduled_arrival_time).trim()
+    ? String(data.scheduled_arrival_time).trim()
+    : (existing.scheduled_arrival_time || '09:00');
+  const newLunchFreeMinutes = data.lunch_free_minutes !== undefined
+    ? (data.lunch_free_minutes === '' || data.lunch_free_minutes === null
+        ? null
+        : Math.min(180, Math.max(0, Math.round(Number(data.lunch_free_minutes)))))
+    : (existing.lunch_free_minutes ?? null);
 
   await run(
     `UPDATE employees SET
@@ -3764,7 +3773,9 @@ async function updateEmployee(id, data) {
       leave_carryover_days = ?,
       leave_carryover_year = ?,
       overtime_purpose_hours = ?,
-      social_security_salary = ?
+      social_security_salary = ?,
+      scheduled_arrival_time = ?,
+      lunch_free_minutes = ?
     WHERE id = ?`,
     [
       newEmpId,
@@ -3786,6 +3797,8 @@ async function updateEmployee(id, data) {
       newLeaveCarryoverYear,
       newOvertimePurpose,
       newSocialSecuritySalary,
+      newScheduledArrivalTime,
+      newLunchFreeMinutes,
       Number(id)
     ]
   );
@@ -3813,6 +3826,8 @@ async function updateEmployee(id, data) {
     emergency_phone: newEmergencyPhone,
     employment_status: newEmploymentStatus,
     termination_date: newTerminationDate,
+    scheduled_arrival_time: newScheduledArrivalTime,
+    lunch_free_minutes: newLunchFreeMinutes,
     social_security_status: newSocialSecurityStatus,
     leave_carryover_days: newLeaveCarryoverDays,
     leave_carryover_year: newLeaveCarryoverYear,
