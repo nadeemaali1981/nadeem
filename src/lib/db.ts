@@ -1,5 +1,8 @@
 // @ts-nocheck
 import historicalData from "./historicalData";
+import { calculateMonthlyPayroll, calculatePayrollRates } from "./payroll";
+export { calculateMonthlyPayroll, calculatePayrollRates };
+export type { PayrollCalculationInput, PayrollCalculationResult } from "./payroll";
 import { Pool } from 'pg';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -3383,24 +3386,28 @@ async function upsertEmployeeMonthlyEntitlement(empId, data = {}) {
   const cleanNum = (v) => {
     const n = parseFloat(String(v ?? '0'));
     if (!Number.isFinite(n) || n < 0) return 0;
-    return Math.round(n * 100) / 100;
+    return Math.round(n * 1000) / 1000;
   };
 
+  const computed = data.payrollInput && typeof data.payrollInput === 'object'
+    ? calculateMonthlyPayroll(data.payrollInput)
+    : null;
+
   const payload = {
-    month_hours_wage: cleanNum(data.month_hours_wage),
-    month_minutes_wage: cleanNum(data.month_minutes_wage),
-    overtime_hours_amount: cleanNum(data.overtime_hours_amount),
-    overtime_minutes_amount: cleanNum(data.overtime_minutes_amount),
-    holiday_hours_amount: cleanNum(data.holiday_hours_amount),
-    holiday_minutes_amount: cleanNum(data.holiday_minutes_amount),
-    ministerial_overtime_diff: cleanNum(data.ministerial_overtime_diff),
-    remaining_annual_leave_value: cleanNum(data.remaining_annual_leave_value),
-    extra_allowance: cleanNum(data.extra_allowance),
+    month_hours_wage: cleanNum(computed ? computed.month_hours_wage : data.month_hours_wage),
+    month_minutes_wage: cleanNum(computed ? computed.month_minutes_wage : data.month_minutes_wage),
+    overtime_hours_amount: cleanNum(computed ? computed.overtime_hours_amount : data.overtime_hours_amount),
+    overtime_minutes_amount: cleanNum(computed ? computed.overtime_minutes_amount : data.overtime_minutes_amount),
+    holiday_hours_amount: cleanNum(computed ? computed.holiday_hours_amount : data.holiday_hours_amount),
+    holiday_minutes_amount: cleanNum(computed ? computed.holiday_minutes_amount : data.holiday_minutes_amount),
+    ministerial_overtime_diff: cleanNum(computed ? computed.ministerial_overtime_diff : data.ministerial_overtime_diff),
+    remaining_annual_leave_value: cleanNum(computed ? computed.remaining_annual_leave_value : data.remaining_annual_leave_value),
+    extra_allowance: cleanNum(computed ? computed.extra_allowance : data.extra_allowance),
     social_security_entitlement: cleanNum(data.social_security_entitlement),
-    sales_commission: cleanNum(data.sales_commission),
-    deduction_social_security: cleanNum(data.deduction_social_security),
-    deduction_advances: cleanNum(data.deduction_advances),
-    deduction_incomplete_hours: cleanNum(data.deduction_incomplete_hours),
+    sales_commission: cleanNum(computed ? computed.sales_commission : data.sales_commission),
+    deduction_social_security: cleanNum(computed ? computed.deduction_social_security : data.deduction_social_security),
+    deduction_advances: cleanNum(computed ? computed.deduction_advances : data.deduction_advances),
+    deduction_incomplete_hours: cleanNum(computed ? computed.deduction_incomplete_hours : data.deduction_incomplete_hours),
     notes: String(data.notes || '').trim()
   };
 
@@ -5542,6 +5549,8 @@ const db = {
   deleteEmployeeAttendance,
   getEmployeeMonthlyEntitlements,
   upsertEmployeeMonthlyEntitlement,
+  calculateMonthlyPayroll,
+  calculatePayrollRates,
   getEmployeeSocialSecurityHistory,
   createEmployeeSocialSecurityHistory,
   updateEmployeeSocialSecurityHistory,

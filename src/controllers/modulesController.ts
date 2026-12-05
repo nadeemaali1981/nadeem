@@ -1,8 +1,12 @@
 // @ts-nocheck
+import { calculateMonthlyPayroll, calculatePayrollRates } from '../lib/payroll';
+
 export function mountModulesController() {
   if (typeof window === 'undefined') return;
   if ((window as any).__mountModulesController_loaded) return;
   (window as any).__mountModulesController_loaded = true;
+  (window as any).calculateMonthlyPayroll = calculateMonthlyPayroll;
+  (window as any).calculatePayrollRates = calculatePayrollRates;
 
 // modules.js - Logic for ERP modules: Sales, Expenses, Suppliers, Employees, Checks, Partners, Investments, Imports, Receivables, Profit & Loss
 
@@ -2292,65 +2296,7 @@ function formatWageDecimals(val: number, decimals: number = 2): string {
 }
 
 function calculateEmployeeEntitlements(basicSalary: number, dailyHours: number, extraAllowance: number = 0) {
-  const B = Math.max(0, Number(basicSalary) || 0);
-  const A = Math.max(0, Number(extraAllowance) || 0);
-  const H = Math.max(0, Number(dailyHours) || 0);
-  if (B <= 0 || H <= 0) {
-    return {
-      basicSalary: B,
-      extraAllowance: A,
-      dailyHours: H,
-      extraMultiplier: 0,
-      dailyWage: 0,
-      hourlyWage: 0,
-      minuteWage: 0,
-      overtimeHourly: 0,
-      overtimeMinute: 0,
-      ministerialDiff: 0,
-      holidayHourly: 0,
-      holidayMinute: 0,
-      totalSalary: B + A
-    };
-  }
-
-  let extraMultiplier = 0;
-  if (H > 8) {
-    if (H === 9) extraMultiplier = 26;
-    else if (H === 10) extraMultiplier = 52;
-    else if (H === 11) extraMultiplier = 78;
-    else if (H === 12) extraMultiplier = 104;
-    else extraMultiplier = (H - 8) * 26;
-  }
-
-  // جميع الأجور وفروقات الساعات الإضافية تُحتسب من الراتب الأساسي فقط دون إدخال "مساعدات إضافية"
-  // وبند "مساعدات إضافية" يُجمع مع إجمالي الراتب فقط
-  const ratio = extraMultiplier > 0 ? (1.25 * extraMultiplier) / (30 * H) : 0;
-  const salaryForWages = ratio < 1 ? B / (1 - ratio) : B;
-  const dailyWage = salaryForWages / 30;
-  const hourlyWage = dailyWage / H;
-  const minuteWage = hourlyWage / 60;
-  const overtimeHourly = hourlyWage * 1.25;
-  const overtimeMinute = overtimeHourly / 60;
-  const ministerialDiff = extraMultiplier > 0 ? overtimeHourly * extraMultiplier : 0;
-  const holidayHourly = hourlyWage * 1.5;
-  const holidayMinute = holidayHourly / 60;
-  const totalSalary = salaryForWages + A;
-
-  return {
-    basicSalary: B,
-    extraAllowance: A,
-    dailyHours: H,
-    extraMultiplier,
-    dailyWage,
-    hourlyWage,
-    minuteWage,
-    overtimeHourly,
-    overtimeMinute,
-    ministerialDiff,
-    holidayHourly,
-    holidayMinute,
-    totalSalary
-  };
+  return calculatePayrollRates(basicSalary, dailyHours, extraAllowance);
 }
 
 function styleSocialSecurityStatusSelect(selectEl: HTMLSelectElement | null) {
@@ -2392,22 +2338,24 @@ function recalcEmployeeEntitlementsUI() {
     if (el) el.textContent = txt;
   };
 
-  setTxt('empEntDailyWage', formatWageDecimals(calc.dailyWage, 2));
-  setTxt('empEntHourlyWage', formatWageDecimals(calc.hourlyWage, 2));
-  setTxt('empEntMinuteWage', formatWageDecimals(calc.minuteWage, 2));
-  setTxt('empEntOvertimeHourly', formatWageDecimals(calc.overtimeHourly, 2));
-  setTxt('empEntOvertimeMinute', formatWageDecimals(calc.overtimeMinute, 2));
-  setTxt('empEntMinisterialDiff', formatWageDecimals(calc.ministerialDiff, 2));
-  setTxt('empEntHolidayHourly', formatWageDecimals(calc.holidayHourly, 2));
-  setTxt('empEntHolidayMinute', formatWageDecimals(calc.holidayMinute, 2));
-  setTxt('empEntTotalSalary', formatWageDecimals(calc.totalSalary, 2));
-  setTxt('empEntTotalPill', formatWageDecimals(calc.totalSalary, 2));
+  setTxt('empEntDailyWage', formatWageDecimals(calc.dailyWage, 3));
+  setTxt('empEntHourlyWage', formatWageDecimals(calc.hourlyWage, 3));
+  setTxt('empEntMinuteWage', formatWageDecimals(calc.minuteWage, 3));
+  setTxt('empEntOvertimeHourly', formatWageDecimals(calc.overtimeHourly, 3));
+  setTxt('empEntOvertimeMinute', formatWageDecimals(calc.overtimeMinute, 3));
+  setTxt('empEntMinisterialDiff', formatWageDecimals(calc.ministerialDiff, 3));
+  setTxt('empEntHolidayHourly', formatWageDecimals(calc.holidayHourly, 3));
+  setTxt('empEntHolidayMinute', formatWageDecimals(calc.holidayMinute, 3));
+  setTxt('empEntTotalSalary', formatWageDecimals(calc.totalSalary, 3));
+  setTxt('empEntTotalPill', formatWageDecimals(calc.totalSalary, 3));
 
   const noteEl = document.getElementById('empEntFormulaNote');
   if (noteEl) {
-    noteEl.textContent = calc.extraMultiplier > 0
-      ? `الأجور محتسبة على أساس ${dailyHours} ساعات يومياً من الراتب الأساسي (فروقات الوزاري × ${calc.extraMultiplier})، والمساعدات الإضافية تُجمع مع إجمالي الراتب فقط`
-      : `الأجور محتسبة على أساس ${dailyHours} ساعات يومياً من الراتب الأساسي (فروقات الوزاري = 0.00)، والمساعدات الإضافية تُجمع مع إجمالي الراتب فقط`;
+    noteEl.textContent = dailyHours > 8
+      ? `أجر اليوم = الراتب ÷ 30 | أجر الساعة = أجر اليوم ÷ 8 | فروقات الوزاري فوق 8 ساعات (مرجع ${calc.extraMultiplier} ساعة × 1.25)، وتُحتسب شهرياً وفق الأيام الفعلية فوق 9 ساعات`
+      : dailyHours === 8
+        ? `أجر اليوم = الراتب ÷ 30 | أجر الساعة = أجر اليوم ÷ 8 (فروقات الوزاري = 0.000)، والمساعدات الإضافية تُجمع مع إجمالي الراتب فقط`
+        : `أجر اليوم = الراتب ÷ 30 | أجر الساعة = أجر اليوم ÷ ${dailyHours} (فروقات الوزاري = 0.000)، والمساعدات الإضافية تُجمع مع إجمالي الراتب فقط`;
   }
 
   // تحديث مؤشرات KPI في الأعلى بشكل متزامن
@@ -3021,9 +2969,9 @@ function computeMonthlyEntitlementTotals(rec: any) {
     if (v > 0) hasAnyValue = true;
     deductions += v;
   });
-  earnings = Math.round(earnings * 100) / 100;
-  deductions = Math.round(deductions * 100) / 100;
-  const net = Math.round((earnings - deductions) * 100) / 100;
+  earnings = Math.round(earnings * 1000) / 1000;
+  deductions = Math.round(deductions * 1000) / 1000;
+  const net = Math.round((earnings - deductions) * 1000) / 1000;
   return { earnings, deductions, net, hasAnyValue };
 }
 
@@ -3041,7 +2989,7 @@ function calculateMonthlySalesCommission(monthlySales: number): { rate: number; 
   else if (s >= 3000) rate = 0.015;
   else if (s >= 2000) rate = 0.010;
   else rate = 0.000;
-  const commission = Math.round(s * rate * 100) / 100;
+  const commission = Math.round(s * rate * 1000) / 1000;
   const ratePctLabel = `${(rate * 100).toFixed(1)}% (${rate.toFixed(3)})`;
   return { rate, ratePctLabel, commission };
 }
@@ -3050,6 +2998,7 @@ function calculateMonthlySalesCommission(monthlySales: number): { rate: number; 
 function computeEmployeeMonthlyEntitlementForMonth(year: number, month: number) {
   const pad = (n: number) => String(n).padStart(2, '0');
   const round2 = (v: number) => Math.round((Number(v) || 0) * 100) / 100;
+  const round3 = (v: number) => Math.round((Number(v) || 0) * 1000) / 1000;
   const monthPrefix = `${year}-${pad(month)}-`;
 
   const emp = currentEmployeesList.find(item => Number(item.id) === Number(activeEmployeeDetailId));
@@ -3067,11 +3016,14 @@ function computeEmployeeMonthlyEntitlementForMonth(year: number, month: number) 
     ? Math.max(0, parseFloat(socialInput.value) || 0)
     : Math.max(0, Number(emp?.social_security_salary || 0));
   const dailyHours = emp && emp.daily_working_hours !== undefined && emp.daily_working_hours !== null && emp.daily_working_hours !== ''
-    ? Math.max(0, Number(emp.daily_working_hours))
+    ? Math.max(0, Number(emp.daily_working_hours) || 8)
     : 8;
-
-  const monthlyHoursTarget = dailyHours > 0 ? round2(dailyHours * 30) : 0;
+  const plannedMonthlyOverride = emp && emp.monthly_working_hours !== undefined && emp.monthly_working_hours !== null && Number(emp.monthly_working_hours) > 0
+    ? Number(emp.monthly_working_hours)
+    : null;
+  const monthlyHoursTarget = plannedMonthlyOverride !== null ? plannedMonthlyOverride : round2(dailyHours * 30);
   const monthlyMinutesTarget = Math.round(monthlyHoursTarget * 60);
+
   const rates = calculateEmployeeEntitlements(basicSal, dailyHours, extraAllow);
   const ssStatus = resolveEmployeeSocialSecurityStatusForMonth(year, month);
 
@@ -3080,37 +3032,50 @@ function computeEmployeeMonthlyEntitlementForMonth(year: number, month: number) 
     isTerminated && terminationDate && `${year}-${pad(month)}-01` > terminationDate
   );
 
-  // 1) تجميع ساعات ودقائق الدوام والعطل الرسمية من كشف الدوام خلال هذا الشهر مع تسوية نظام الـ 30 يوماً
+  // 1) تجميع ساعات ودقائق الدوام والعطل الرسمية والأيام فوق 9 ساعات من كشف الدوام مع تسوية نظام الـ 30 يوماً
   const attMonthSummary = computeMonthlyAttendance30DaySummary(year, month);
+  const rawWorkMins = attMonthSummary.rawWorkMins;
+  const adjustmentMins = attMonthSummary.adjustmentMins;
   const totalWorkMins = attMonthSummary.adjustedWorkMins;
   const totalHolidayMins = attMonthSummary.totalHolidayMins;
 
-  const regularMins = monthlyMinutesTarget > 0 ? Math.min(totalWorkMins, monthlyMinutesTarget) : totalWorkMins;
-  const regularH = Math.floor(regularMins / 60);
-  const regularM = regularMins % 60;
+  let actualHours = 0;
+  let plusHours = 0;
+  let minusHours = 0;
+  if (adjustmentMins % 60 === 0) {
+    actualHours = Math.floor(rawWorkMins / 60);
+    plusHours = adjustmentMins > 0 ? adjustmentMins / 60 : 0;
+    minusHours = adjustmentMins < 0 ? Math.abs(adjustmentMins) / 60 : 0;
+  } else {
+    actualHours = Math.floor(totalWorkMins / 60);
+  }
 
+  const finalMinutes = totalWorkMins >= monthlyMinutesTarget ? 0 : (totalWorkMins % 60);
   const overtimeMins = monthlyMinutesTarget > 0 ? Math.max(0, totalWorkMins - monthlyMinutesTarget) : 0;
   const overtimeH = Math.floor(overtimeMins / 60);
   const overtimeM = overtimeMins % 60;
 
   const holidayH = Math.floor(totalHolidayMins / 60);
   const holidayM = totalHolidayMins % 60;
+  const overtimeDaysOver9h = isMonthAfterTermination ? 0 : Number(attMonthSummary.overtimeDaysOver9h || 0);
 
-  // ساعات العمل غير المكتملة: إن وُجد دوام في الشهر وكان أقل من الساعات الشهرية المقررة
-  const hasIncompleteDeficit = totalWorkMins > 0 && monthlyMinutesTarget > 0 && totalWorkMins < monthlyMinutesTarget;
-  const deficitMins = hasIncompleteDeficit ? (monthlyMinutesTarget - totalWorkMins) : 0;
-  const deficitH = Math.floor(deficitMins / 60);
-  const deficitM = deficitMins % 60;
-
-  // 2) تجميع قيمة الإجازات المستبدلة نقداً من جدول الإجازات السنوية حسب تاريخ الشهر
-  let leaveCashVal = 0;
+  // 2) تجميع أيام الإجازات السنوية المستبدلة نقداً من جدول الإجازات السنوية حسب تاريخ الشهر
+  let monthCashedLeaveDays = 0;
   (currentEmployeeLeavesList || []).forEach((row: any) => {
     const refDate = String(row.from_date || row.to_date || '').trim();
     if (refDate.startsWith(monthPrefix)) {
-      leaveCashVal += Math.max(0, Number(row.cash_value || 0));
+      const cDays = Math.max(0, Number(row.cashed_days || 0));
+      if (cDays > 0) {
+        monthCashedLeaveDays += cDays;
+      } else {
+        const cVal = Math.max(0, Number(row.cash_value || 0));
+        if (cVal > 0 && rates.dailyWage > 0) {
+          monthCashedLeaveDays += cVal / rates.dailyWage;
+        }
+      }
     }
   });
-  leaveCashVal = round2(leaveCashVal);
+  monthCashedLeaveDays = Math.round(monthCashedLeaveDays * 10000) / 10000;
 
   // 3) تجميع عمولة المبيعات والمسحوبات (السلف) من حركات الموظف لهذا الشهر فقط
   let monthSales = 0;
@@ -3122,118 +3087,133 @@ function computeEmployeeMonthlyEntitlementForMonth(year: number, month: number) 
     if (tx.type === 'advance') monthAdvances += amt;
     else if (tx.type === 'sale') monthSales += amt;
   });
-  monthSales = round2(monthSales);
-  monthAdvances = round2(monthAdvances);
-
-  // 4) احتساب كافة الـ 14 بنداً وفق المعادلات المعتمدة
-  const month_hours_wage = round2(regularH * rates.hourlyWage);
-  const month_minutes_wage = round2(regularM * rates.minuteWage);
-  const overtime_hours_amount = round2(overtimeH * rates.overtimeHourly);
-  const overtime_minutes_amount = round2(overtimeM * rates.overtimeMinute);
-  const holiday_hours_amount = round2(holidayH * rates.holidayHourly);
-  const holiday_minutes_amount = round2(holidayM * rates.holidayMinute);
-  const ministerial_overtime_diff = isMonthAfterTermination ? 0 : round2(rates.ministerialDiff);
-  const remaining_annual_leave_value = leaveCashVal;
-  const extra_allowance = isMonthAfterTermination ? 0 : round2(extraAllow);
-  const social_security_entitlement = (!isMonthAfterTermination && ssStatus === 'مسجّل مدفوع')
-    ? round2(socialSal * 0.1425)
-    : 0;
+  monthSales = round3(monthSales);
+  monthAdvances = round3(monthAdvances);
   const salesCommInfo = calculateMonthlySalesCommission(monthSales);
-  const sales_commission = salesCommInfo.commission;
 
-  const deduction_social_security = (!isMonthAfterTermination && ssStatus === 'مسجّل')
-    ? round2(socialSal * 0.075)
-    : 0;
-  const deduction_advances = monthAdvances;
-  const deduction_incomplete_hours = hasIncompleteDeficit
-    ? round2(deficitH * rates.hourlyWage + deficitM * rates.minuteWage)
+  // 4) احتساب الراتب الشهري عبر الدالة المعتمدة calculateMonthlyPayroll
+  const payrollInput = {
+    salary: basicSal,
+    dailyWorkingHours: dailyHours,
+    monthlyWorkingHours: plannedMonthlyOverride,
+    actualHours,
+    plusHours,
+    minusHours,
+    finalMinutes,
+    overtimeDaysOver9h,
+    overtimeHours: overtimeH,
+    overtimeMinutes: overtimeM,
+    holidayHours: holidayH,
+    holidayMinutes: holidayM,
+    remainingLeaveDays: monthCashedLeaveDays,
+    extraAllowance: isMonthAfterTermination ? 0 : extraAllow,
+    salesCommission: salesCommInfo.commission,
+    socialSecurityStatus: isMonthAfterTermination ? '' : ssStatus,
+    socialSecuritySalary: socialSal,
+    advancesTotal: monthAdvances
+  };
+
+  const payroll = calculateMonthlyPayroll(payrollInput);
+
+  // بند مستحقات الضمان الاجتماعي لحالة "مسجّل مدفوع" (يساوي 0 في حالتي مستجد ومسجّل)
+  const social_security_entitlement = (!isMonthAfterTermination && ssStatus === 'مسجّل مدفوع')
+    ? round3(socialSal * 0.1425)
     : 0;
 
   const values: Record<string, number> = {
-    month_hours_wage,
-    month_minutes_wage,
-    overtime_hours_amount,
-    overtime_minutes_amount,
-    holiday_hours_amount,
-    holiday_minutes_amount,
-    ministerial_overtime_diff,
-    remaining_annual_leave_value,
-    extra_allowance,
+    month_hours_wage: payroll.month_hours_wage,
+    month_minutes_wage: payroll.month_minutes_wage,
+    overtime_hours_amount: payroll.overtime_hours_amount,
+    overtime_minutes_amount: payroll.overtime_minutes_amount,
+    holiday_hours_amount: payroll.holiday_hours_amount,
+    holiday_minutes_amount: payroll.holiday_minutes_amount,
+    ministerial_overtime_diff: payroll.ministerial_overtime_diff,
+    remaining_annual_leave_value: payroll.remaining_annual_leave_value,
+    extra_allowance: payroll.extra_allowance,
     social_security_entitlement,
-    sales_commission,
-    deduction_social_security,
-    deduction_advances,
-    deduction_incomplete_hours
+    sales_commission: payroll.sales_commission,
+    deduction_social_security: payroll.deduction_social_security,
+    deduction_advances: payroll.deduction_advances,
+    deduction_incomplete_hours: payroll.deduction_incomplete_hours
   };
 
-  const earnings = round2(
-    month_hours_wage +
-    month_minutes_wage +
-    overtime_hours_amount +
-    overtime_minutes_amount +
-    holiday_hours_amount +
-    holiday_minutes_amount +
-    ministerial_overtime_diff +
-    remaining_annual_leave_value +
-    extra_allowance +
-    social_security_entitlement +
-    sales_commission
+  const earningsBeforeCommission = round3(
+    payroll.total_entitlements_before_commission + social_security_entitlement
+  );
+  const earnings = round3(
+    payroll.total_entitlements_with_commission + social_security_entitlement
+  );
+  const deductions = payroll.total_deductions;
+  const remainingBeforeCommission = round3(
+    payroll.remaining_salary_before_commission + social_security_entitlement
+  );
+  const net = round3(
+    payroll.net_payable_with_commission + social_security_entitlement
   );
 
-  const deductions = round2(
-    deduction_social_security +
-    deduction_advances +
-    deduction_incomplete_hours
-  );
-
-  const net = round2(earnings - deductions);
   const hasMonthlyActivity = Boolean(
-    totalWorkMins > 0 || totalHolidayMins > 0 || leaveCashVal > 0 || monthSales > 0 || monthAdvances > 0
+    totalWorkMins > 0 || totalHolidayMins > 0 || monthCashedLeaveDays > 0 || monthSales > 0 || monthAdvances > 0
   );
   const hasAnyValue = Boolean(earnings > 0 || deductions > 0);
 
   const adjHintSuffix = attMonthSummary.adjustmentMins !== 0
     ? ` — بعد تسوية 30 يوماً (${formatSignedMinutesAsTime(attMonthSummary.adjustmentMins)} لشهر ${attMonthSummary.daysInMonth} يوماً)`
     : '';
+  const billedHours = payroll.final_work_hours === 0
+    ? 0
+    : (dailyHours > 8 && payroll.final_work_hours > 240 ? 240 : payroll.final_work_hours);
+  const billedMinutes = payroll.final_work_hours === 0 ? 0 : finalMinutes;
 
   const hints: Record<string, string> = {
-    month_hours_wage: `${regularH} ساعة × أجر الساعة (${formatWageDecimals(rates.hourlyWage, 2)})${adjHintSuffix}`,
-    month_minutes_wage: `${regularM} دقيقة × أجر الدقيقة (${formatWageDecimals(rates.minuteWage, 2)})`,
+    month_hours_wage: payroll.final_work_hours === 0
+      ? `0 ساعة مسجّلة في هذا الشهر`
+      : dailyHours > 8 && payroll.final_work_hours > 240
+        ? `سقف 240 ساعة (من أصل ${payroll.final_work_hours} ساعة) × أجر الساعة (${formatWageDecimals(rates.hourlyWage, 3)})${adjHintSuffix}`
+        : `${billedHours} ساعة × أجر الساعة (${formatWageDecimals(rates.hourlyWage, 3)})${adjHintSuffix}`,
+    month_minutes_wage: `${billedMinutes} دقيقة × أجر الدقيقة (${formatWageDecimals(rates.minuteWage, 3)})`,
     overtime_hours_amount: overtimeH > 0
-      ? `${overtimeH} ساعة إضافية فوق ${monthlyHoursTarget} ساعة × ${formatWageDecimals(rates.overtimeHourly, 2)}`
+      ? `${overtimeH} ساعة إضافية فوق ${monthlyHoursTarget} ساعة × ${formatWageDecimals(rates.overtimeHourly, 3)}`
       : `0 ساعة إضافية (المقرر الشهري ${monthlyHoursTarget} ساعة)`,
     overtime_minutes_amount: overtimeM > 0
-      ? `${overtimeM} دقيقة إضافية × ${formatWageDecimals(rates.overtimeMinute, 2)}`
+      ? `${overtimeM} دقيقة إضافية × ${formatWageDecimals(rates.overtimeMinute, 3)}`
       : `0 دقيقة إضافية`,
-    holiday_hours_amount: `${holidayH} ساعة عطلة رسمية × ${formatWageDecimals(rates.holidayHourly, 2)}`,
-    holiday_minutes_amount: `${holidayM} دقيقة عطلة رسمية × ${formatWageDecimals(rates.holidayMinute, 2)}`,
+    holiday_hours_amount: `${holidayH} ساعة عطلة رسمية × ${formatWageDecimals(rates.holidayHourly, 3)}`,
+    holiday_minutes_amount: `${holidayM} دقيقة عطلة رسمية × ${formatWageDecimals(rates.holidayMinute, 3)}`,
     ministerial_overtime_diff: isMonthAfterTermination
       ? `متوقف بعد تاريخ الانقطاع (${terminationDate})`
-      : `مرحّل تلقائياً من جدول معلومات الموظف`,
-    remaining_annual_leave_value: `مرحّل من «قيمة الإجازات / دينار أردني» لشهر ${pad(month)}/${year}`,
+      : dailyHours > 8 && payroll.final_work_hours > 0
+        ? `${overtimeDaysOver9h} وحدة فوق 8 ساعات × أجر الساعة الإضافي (${formatWageDecimals(rates.overtimeHourly, 3)})`
+        : dailyHours <= 8
+          ? `الدوام اليومي ${dailyHours} ساعات (لا ينطبق فرق وزاري)`
+          : `لا توجد ساعات دوام مسجّلة في هذا الشهر`,
+    remaining_annual_leave_value: monthCashedLeaveDays > 0
+      ? `${monthCashedLeaveDays} يوم إجازة مستبدل × أجر اليوم (${formatWageDecimals(rates.dailyWage, 3)})`
+      : `0 يوم مستبدل في شهر ${pad(month)}/${year}`,
     extra_allowance: isMonthAfterTermination
       ? `متوقف بعد تاريخ الانقطاع (${terminationDate})`
-      : `مرحّل تلقائياً من جدول معلومات الموظف`,
+      : payroll.final_work_hours === 0
+        ? `0.000 لعدم وجود ساعات عمل مسجّلة في الشهر`
+        : `مرحّل تلقائياً من جدول معلومات الموظف`,
     social_security_entitlement: isMonthAfterTermination
       ? `متوقف بعد تاريخ الانقطاع (${terminationDate})`
       : ssStatus === 'مسجّل مدفوع'
-        ? `مسجّل مدفوع: راتب الضمان (${formatWageDecimals(socialSal, 2)}) × 14.25%`
-        : `حالة الضمان (${ssStatus}) ← 0.00`,
+        ? `مسجّل مدفوع: راتب الضمان (${formatWageDecimals(socialSal, 3)}) × 14.25%`
+        : `حالة الضمان (${ssStatus}) ← 0.000`,
     sales_commission: monthSales > 0
       ? (salesCommInfo.rate > 0
-          ? `مبيعات شهر ${pad(month)}/${year} (${formatWageDecimals(monthSales, 2)} د.أ) × ${salesCommInfo.ratePctLabel}`
-          : `مبيعات شهر ${pad(month)}/${year} (${formatWageDecimals(monthSales, 2)} د.أ) — 1,999 فما دون ← نسبة 0.000`)
-      : `مبيعات شهر ${pad(month)}/${year}: 0.00 د.أ ← 0.00`,
+          ? `مبيعات شهر ${pad(month)}/${year} (${formatWageDecimals(monthSales, 3)} د.أ) × ${salesCommInfo.ratePctLabel}`
+          : `مبيعات شهر ${pad(month)}/${year} (${formatWageDecimals(monthSales, 3)} د.أ) — 1,999 فما دون ← نسبة 0.000`)
+      : `مبيعات شهر ${pad(month)}/${year}: 0.000 د.أ ← 0.000`,
     deduction_social_security: isMonthAfterTermination
       ? `متوقف بعد تاريخ الانقطاع (${terminationDate})`
       : ssStatus === 'مسجّل'
-        ? `مسجّل: راتب الضمان (${formatWageDecimals(socialSal, 2)}) × 7.50%`
-        : `حالة الضمان (${ssStatus}) ← 0.00`,
+        ? `مسجّل: راتب الضمان (${formatWageDecimals(socialSal, 3)}) × 7.50%`
+        : `حالة الضمان (${ssStatus}) ← 0.000`,
     deduction_advances: `مرحّل تلقائياً من سحوبات وسلف الموظف لشهر ${pad(month)}/${year}`,
-    deduction_incomplete_hours: hasIncompleteDeficit
-      ? `نقص ${deficitH} ساعة × ${formatWageDecimals(rates.hourlyWage, 2)} + ${deficitM} دقيقة × ${formatWageDecimals(rates.minuteWage, 2)} (دوام ${Math.floor(totalWorkMins / 60)}:${pad(totalWorkMins % 60)} من أصل ${monthlyHoursTarget} ساعة)`
-      : totalWorkMins > 0
-        ? `مكتمل (دوام ${Math.floor(totalWorkMins / 60)}:${pad(totalWorkMins % 60)} من أصل ${monthlyHoursTarget} ساعة)`
+    deduction_incomplete_hours: dailyHours > 8 && payroll.final_work_hours > 0 && payroll.final_work_hours < monthlyHoursTarget
+      ? `تسوية عدم اكتمال ${monthlyHoursTarget} ساعة (دوام ${payroll.final_work_hours} س و ${billedMinutes} د)`
+      : payroll.final_work_hours > 0
+        ? `مكتمل أو دوام ≤ 8 ساعات (${payroll.final_work_hours} من أصل ${monthlyHoursTarget} ساعة)`
         : `لا يوجد دوام مسجّل في هذا الشهر بعد`
   };
 
@@ -3241,10 +3221,14 @@ function computeEmployeeMonthlyEntitlementForMonth(year: number, month: number) 
     ent_year: year,
     ent_month: month,
     ssStatus,
+    payrollInput,
+    payroll,
     values,
     hints,
+    earningsBeforeCommission,
     earnings,
     deductions,
+    remainingBeforeCommission,
     net,
     hasMonthlyActivity,
     hasAnyValue
@@ -3264,7 +3248,7 @@ function renderEmployeeMonthlyEntMonthsBar() {
       isActive ? 'active' : '',
       calc.hasMonthlyActivity ? 'has-data' : ''
     ].filter(Boolean).join(' ');
-    const valText = calc.hasAnyValue ? formatWageDecimals(calc.net, 2) : '0.00';
+    const valText = calc.hasAnyValue ? formatWageDecimals(calc.net, 3) : '0.000';
     const valClass = calc.hasAnyValue ? 'emp-me-month-val' : 'emp-me-month-val is-empty';
     const monthSSClass = getSocialSecurityStatusCssClass(calc.ssStatus);
     return `
@@ -3289,7 +3273,7 @@ function populateActiveEmployeeMonthlyEntitlementForm() {
     const input = document.getElementById(f.inputId) as HTMLInputElement | null;
     if (input) {
       const val = Number(calc.values[f.key] || 0);
-      input.value = formatWageDecimals(val, 2);
+      input.value = formatWageDecimals(val, 3);
     }
     const hintEl = document.getElementById(`empMeHint_${f.key}`);
     if (hintEl) {
@@ -3297,15 +3281,22 @@ function populateActiveEmployeeMonthlyEntitlementForm() {
     }
   });
 
+  const earnBeforeCommEl = document.getElementById('empMeEarningsBeforeCommission');
   const earnEl = document.getElementById('empMeSubtotalEarnings');
   const dedEl = document.getElementById('empMeSubtotalDeductions');
+  const remBeforeCommEl = document.getElementById('empMeRemainingBeforeCommission');
   const netEl = document.getElementById('empMeNetTotal');
   const pillEl = document.getElementById('empMonthlyEntNetPill');
 
-  if (earnEl) earnEl.textContent = formatWageDecimals(calc.earnings, 2);
-  if (dedEl) dedEl.textContent = formatWageDecimals(calc.deductions, 2);
+  if (earnBeforeCommEl) earnBeforeCommEl.textContent = formatWageDecimals(calc.earningsBeforeCommission, 3);
+  if (earnEl) earnEl.textContent = formatWageDecimals(calc.earnings, 3);
+  if (dedEl) dedEl.textContent = formatWageDecimals(calc.deductions, 3);
+  if (remBeforeCommEl) {
+    remBeforeCommEl.textContent = formatWageDecimals(calc.remainingBeforeCommission, 3);
+    remBeforeCommEl.style.color = calc.remainingBeforeCommission < 0 ? '#dc2626' : '#0f766e';
+  }
   if (netEl) {
-    netEl.textContent = formatWageDecimals(calc.net, 2);
+    netEl.textContent = formatWageDecimals(calc.net, 3);
     netEl.style.color = calc.net < 0 ? '#dc2626' : '#1e3a8a';
   }
 
@@ -3315,7 +3306,7 @@ function populateActiveEmployeeMonthlyEntitlementForm() {
     labelEl.textContent = `شهر ${monthMeta.pad} - ${monthMeta.name} ${activeEmployeeMonthlyEntYear}`;
   }
   if (pillEl) {
-    pillEl.textContent = `صافي ${monthMeta ? monthMeta.name : 'الشهر'}: ${formatWageDecimals(calc.net, 2)}`;
+    pillEl.textContent = `صافي ${monthMeta ? monthMeta.name : 'الشهر'}: ${formatWageDecimals(calc.net, 3)}`;
   }
   const socialBadgeEl = document.getElementById('empMonthlyEntSocialBadge');
   if (socialBadgeEl) {
@@ -3367,28 +3358,42 @@ function renderEmployeeMonthlyEntAnnualTable() {
     const cells = monthCalcs.map(c => {
       const v = Math.max(0, Number(c.values[f.key] || 0));
       rowTotal += v;
-      return `<td style="color: ${v > 0 ? '#0f766e' : '#94a3b8'}; font-weight: ${v > 0 ? '700' : '500'};">${v > 0 ? formatWageDecimals(v, 2) : '—'}</td>`;
+      return `<td style="color: ${v > 0 ? '#0f766e' : '#94a3b8'}; font-weight: ${v > 0 ? '700' : '500'};">${v > 0 ? formatWageDecimals(v, 3) : '—'}</td>`;
     }).join('');
     rowsHtml.push(`
       <tr>
         <td class="emp-me-annual-label">${f.label}</td>
         ${cells}
-        <td style="font-weight: 800; color: #065f46; background: #f0fdf4;">${formatWageDecimals(rowTotal, 2)}</td>
+        <td style="font-weight: 800; color: #065f46; background: #f0fdf4;">${formatWageDecimals(rowTotal, 3)}</td>
       </tr>
     `);
   });
 
-  // صف إجمالي تفصيل الأجور لكل شهر
-  let yearTotalEarnings = 0;
-  const earnSubtotalCells = monthCalcs.map(c => {
-    yearTotalEarnings += c.earnings;
-    return `<td style="font-weight: 900; color: #065f46; background: #ecfdf5;">${formatWageDecimals(c.earnings, 2)}</td>`;
+  // صف إجمالي المستحقات قبل العمولة
+  let yearTotalBeforeComm = 0;
+  const earnBeforeCommCells = monthCalcs.map(c => {
+    yearTotalBeforeComm += c.earningsBeforeCommission;
+    return `<td style="font-weight: 800; color: #0f766e; background: #f0fdfa;">${formatWageDecimals(c.earningsBeforeCommission, 3)}</td>`;
   }).join('');
   rowsHtml.push(`
     <tr>
-      <td class="emp-me-annual-label" style="background: #ecfdf5; color: #065f46; font-weight: 900;">إجمالي تفصيل الأجور</td>
+      <td class="emp-me-annual-label" style="background: #f0fdfa; color: #0f766e; font-weight: 800;">إجمالي المستحقات قبل العمولة</td>
+      ${earnBeforeCommCells}
+      <td style="font-weight: 800; color: #0f766e; background: #ccfbf1;">${formatWageDecimals(yearTotalBeforeComm, 3)}</td>
+    </tr>
+  `);
+
+  // صف إجمالي تفصيل الأجور مع العمولة لكل شهر
+  let yearTotalEarnings = 0;
+  const earnSubtotalCells = monthCalcs.map(c => {
+    yearTotalEarnings += c.earnings;
+    return `<td style="font-weight: 900; color: #065f46; background: #ecfdf5;">${formatWageDecimals(c.earnings, 3)}</td>`;
+  }).join('');
+  rowsHtml.push(`
+    <tr>
+      <td class="emp-me-annual-label" style="background: #ecfdf5; color: #065f46; font-weight: 900;">إجمالي تفصيل الأجور (مع العمولة)</td>
       ${earnSubtotalCells}
-      <td style="font-weight: 900; color: #065f46; background: #d1fae5;">${formatWageDecimals(yearTotalEarnings, 2)}</td>
+      <td style="font-weight: 900; color: #065f46; background: #d1fae5;">${formatWageDecimals(yearTotalEarnings, 3)}</td>
     </tr>
   `);
 
@@ -3403,13 +3408,13 @@ function renderEmployeeMonthlyEntAnnualTable() {
     const cells = monthCalcs.map(c => {
       const v = Math.max(0, Number(c.values[f.key] || 0));
       rowTotal += v;
-      return `<td style="color: ${v > 0 ? '#b91c1c' : '#94a3b8'}; font-weight: ${v > 0 ? '700' : '500'};">${v > 0 ? formatWageDecimals(v, 2) : '—'}</td>`;
+      return `<td style="color: ${v > 0 ? '#b91c1c' : '#94a3b8'}; font-weight: ${v > 0 ? '700' : '500'};">${v > 0 ? formatWageDecimals(v, 3) : '—'}</td>`;
     }).join('');
     rowsHtml.push(`
       <tr>
         <td class="emp-me-annual-label">${f.label}</td>
         ${cells}
-        <td style="font-weight: 800; color: #991b1b; background: #fef2f2;">${formatWageDecimals(rowTotal, 2)}</td>
+        <td style="font-weight: 800; color: #991b1b; background: #fef2f2;">${formatWageDecimals(rowTotal, 3)}</td>
       </tr>
     `);
   });
@@ -3418,26 +3423,39 @@ function renderEmployeeMonthlyEntAnnualTable() {
   let yearTotalDeductions = 0;
   const dedSubtotalCells = monthCalcs.map(c => {
     yearTotalDeductions += c.deductions;
-    return `<td style="font-weight: 900; color: #991b1b; background: #fef2f2;">${formatWageDecimals(c.deductions, 2)}</td>`;
+    return `<td style="font-weight: 900; color: #991b1b; background: #fef2f2;">${formatWageDecimals(c.deductions, 3)}</td>`;
   }).join('');
   rowsHtml.push(`
     <tr>
       <td class="emp-me-annual-label" style="background: #fef2f2; color: #991b1b; font-weight: 900;">إجمالي اقتطاعات الراتب</td>
       ${dedSubtotalCells}
-      <td style="font-weight: 900; color: #991b1b; background: #fecaca;">${formatWageDecimals(yearTotalDeductions, 2)}</td>
+      <td style="font-weight: 900; color: #991b1b; background: #fecaca;">${formatWageDecimals(yearTotalDeductions, 3)}</td>
     </tr>
   `);
 
-  // صف صافي المستحقات لكل شهر
-  const yearTotalNet = Math.round((yearTotalEarnings - yearTotalDeductions) * 100) / 100;
-  const netCells = monthCalcs.map(c => {
-    return `<td style="font-weight: 900; color: ${c.net < 0 ? '#dc2626' : '#1e3a8a'}; background: #eff6ff;">${formatWageDecimals(c.net, 2)}</td>`;
+  // صف المتبقي من الراتب قبل العمولة
+  const yearTotalRemBeforeComm = Math.round((yearTotalBeforeComm - yearTotalDeductions) * 1000) / 1000;
+  const remBeforeCommCells = monthCalcs.map(c => {
+    return `<td style="font-weight: 800; color: ${c.remainingBeforeCommission < 0 ? '#dc2626' : '#0f766e'}; background: #f8fafc;">${formatWageDecimals(c.remainingBeforeCommission, 3)}</td>`;
   }).join('');
   rowsHtml.push(`
     <tr>
-      <td class="emp-me-annual-label" style="background: #eff6ff; color: #1e3a8a; font-weight: 900;">صافي المستحقات والأجور</td>
+      <td class="emp-me-annual-label" style="background: #f8fafc; color: #0f766e; font-weight: 800;">المتبقي من الراتب قبل العمولة</td>
+      ${remBeforeCommCells}
+      <td style="font-weight: 800; color: ${yearTotalRemBeforeComm < 0 ? '#dc2626' : '#0f766e'}; background: #e2e8f0;">${formatWageDecimals(yearTotalRemBeforeComm, 3)}</td>
+    </tr>
+  `);
+
+  // صف صافي المستحقات مع العمولة لكل شهر
+  const yearTotalNet = Math.round((yearTotalEarnings - yearTotalDeductions) * 1000) / 1000;
+  const netCells = monthCalcs.map(c => {
+    return `<td style="font-weight: 900; color: ${c.net < 0 ? '#dc2626' : '#1e3a8a'}; background: #eff6ff;">${formatWageDecimals(c.net, 3)}</td>`;
+  }).join('');
+  rowsHtml.push(`
+    <tr>
+      <td class="emp-me-annual-label" style="background: #eff6ff; color: #1e3a8a; font-weight: 900;">صافي المستحقات والأجور (مع العمولة)</td>
       ${netCells}
-      <td style="font-weight: 900; color: ${yearTotalNet < 0 ? '#dc2626' : '#1e3a8a'}; background: #dbeafe;">${formatWageDecimals(yearTotalNet, 2)}</td>
+      <td style="font-weight: 900; color: ${yearTotalNet < 0 ? '#dc2626' : '#1e3a8a'}; background: #dbeafe;">${formatWageDecimals(yearTotalNet, 3)}</td>
     </tr>
   `);
 
@@ -3517,6 +3535,7 @@ async function saveActiveEmployeeMonthlyEntitlement(showExplicitToast: boolean =
   const payload: any = {
     ent_year: activeEmployeeMonthlyEntYear,
     ent_month: activeEmployeeMonthlyEntMonth,
+    payrollInput: calc.payrollInput,
     ...calc.values
   };
 
@@ -4320,6 +4339,7 @@ function computeMonthlyAttendance30DaySummary(year: number, month: number) {
   let rawWorkMins = 0;
   let totalHolidayMins = 0;
   let workedDaysCount = 0;
+  let rawOvertimeDaysOver9h = 0;
   let firstActivityDay: number | null = null;
   let lastActivityDay: number | null = null;
 
@@ -4337,6 +4357,10 @@ function computeMonthlyAttendance30DaySummary(year: number, month: number) {
     rawWorkMins += fMins;
     totalHolidayMins += hMins;
     if (hasCheckIn || fMins > 0) workedDaysCount++;
+    if (dailyHours > 8 && fMins >= 9 * 60) {
+      const dayExtraOver8 = Math.min(Math.max(1, dailyHours - 8), Math.floor(fMins / 60) - 8);
+      rawOvertimeDaysOver9h += dayExtraOver8;
+    }
 
     if (hasCheckIn || fMins > 0 || hasLeave) {
       if (firstActivityDay === null) firstActivityDay = d;
@@ -4353,6 +4377,17 @@ function computeMonthlyAttendance30DaySummary(year: number, month: number) {
   const adjustmentDays = isEligible ? (30 - daysInMonth) : 0;
   const adjustmentMins = Math.round(adjustmentDays * dailyHours * 60);
   const adjustedWorkMins = Math.max(0, rawWorkMins + adjustmentMins);
+  const extraHoursPerDay = dailyHours > 8 ? Math.max(1, dailyHours - 8) : 0;
+  const maxMonthlyOvertimeDaysOver9h = dailyHours > 8 ? Math.max(0, Math.round(dailyHours * 30 - 240)) : 0;
+  const overtimeDaysOver9h = dailyHours > 8 && rawOvertimeDaysOver9h > 0
+    ? Math.max(
+        0,
+        Math.min(
+          maxMonthlyOvertimeDaysOver9h,
+          rawOvertimeDaysOver9h + (isEligible ? adjustmentDays * extraHoursPerDay : 0)
+        )
+      )
+    : 0;
 
   let statusNote = '';
   if (isEligible) {
@@ -4393,6 +4428,8 @@ function computeMonthlyAttendance30DaySummary(year: number, month: number) {
     adjustmentDays,
     adjustmentMins,
     adjustedWorkMins,
+    rawOvertimeDaysOver9h,
+    overtimeDaysOver9h,
     statusNote
   };
 }
