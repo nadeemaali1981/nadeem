@@ -1,0 +1,1828 @@
+'use client';
+
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  formatAmmanFullDateAr,
+  formatAmmanShortTime12Ar,
+  formatAmmanTime12Ar,
+  formatSecondsHMS,
+  formatSecondsHoursMinutesAr,
+  getAmmanMonthString
+} from '@/lib/ammanTime';
+
+type ScannerAction = 'check_in' | 'return' | 'check_out';
+
+interface EmployeeOption {
+  id: number;
+  employee_id: string;
+  name: string;
+  job_title: string;
+  daily_working_hours: number;
+  scheduled_arrival_time: string;
+  weekly_off_day: string;
+  effective_lunch_free_minutes: number;
+  has_pin: boolean;
+}
+
+interface EmployeeUser {
+  id: number;
+  employee_id: string;
+  name: string;
+  job_title: string;
+  daily_working_hours: number;
+  scheduled_arrival_time: string;
+  weekly_off_day: string;
+  lunch_free_minutes: number;
+}
+
+interface AttendanceBreak {
+  id: number;
+  break_type: 'regular' | 'lunch';
+  departed_at: string;
+  returned_at: string | null;
+  total_seconds: number;
+  free_seconds: number;
+  deductible_seconds: number;
+}
+
+interface AttendanceLog {
+  id: number;
+  employee_id: number;
+  work_date: string;
+  status: 'active' | 'on_break' | 'completed';
+  check_in_at: string;
+  check_out_at: string | null;
+  total_shift_seconds: number;
+  deductible_break_seconds: number;
+  free_lunch_seconds: number;
+  net_work_seconds: number;
+  closed_deductible_seconds?: number;
+  lunch_allowance_seconds?: number;
+  remaining_free_lunch_seconds?: number;
+  is_early_checkin?: boolean;
+  breaks: AttendanceBreak[];
+  open_break: AttendanceBreak | null;
+}
+
+interface EarlyRequest {
+  id: number;
+  work_date: string;
+  requested_at: string;
+  scheduled_arrival_time: string;
+  early_minutes: number;
+  status: 'pending' | 'approved' | 'rejected' | 'consumed';
+}
+
+interface MonthlySummary {
+  month: string;
+  total_days: number;
+  completed_days: number;
+  total_net_seconds: number;
+  total_deductible_break_seconds: number;
+}
+
+const EMP_TOKEN_KEY = 'nadeem_emp_attendance_token';
+const EMP_USER_KEY = 'nadeem_emp_attendance_user';
+const SCAN_COOLDOWN_MS = 2500;
+
+export default function EmployeeAttendancePage() {
+  // Login & employee selector state
+  const [employeesList, setEmployeesList] = useState<EmployeeOption[]>([]);
+  const [loadingEmployees, setLoadingEmployees] = useState(true);
+  const [selectedEmpId, setSelectedEmpId] = useState<string>('');
+  const [empPin, setEmpPin] = useState('');
+  const [loginError, setLoginError] = useState('');
+  const [loginLoading, setLoginLoading] = useState(false);
+
+  // Authenticated employee & attendance state
+  const [user, setUser] = useState<EmployeeUser | null>(null);
+  const [empToken, setEmpToken] = useState<string>('');
+  const [attendanceState, setAttendanceState] = useState<'not_checked_in' | 'active' | 'on_break' | 'completed'>('not_checked_in');
+  const [activeCheckinLog, setActiveCheckinLog] = useState<AttendanceLog | null>(null);
+  const [completedLog, setCompletedLog] = useState<AttendanceLog | null>(null);
+  const [earlyCheckinStatus, setEarlyCheckinStatus] = useState<'none' | 'pending' | 'approved' | 'rejected'>('none');
+  const [earlyCheckinRequest, setEarlyCheckinRequest] = useState<EarlyRequest | null>(null);
+  const [monthlyLogs, setMonthlyLogs] = useState<AttendanceLog[]>([]);
+  const [monthlySummary, setMonthlySummary] = useState<MonthlySummary | null>(null);
+  const [selectedMonth, setSelectedMonth] = useState<string>(() => getAmmanMonthString());
+  const [ammanDate, setAmmanDate] = useState<string>('');
+  const [statusLoading, setStatusLoading] = useState(false);
+
+  // Live clock & server time offset
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const serverOffsetMsRef = useRef<number>(0);
+
+  // Feedback banner
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error' | 'warning'; text: string } | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
+
+  // Scanner modal state
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [scannerAction, setScannerAction] = useState<ScannerAction | null>(null);
+  const [cameraError, setCameraError] = useState('');
+  const [cameraReady, setCameraReady] = useState(false);
+  const [manualMode, setManualMode] = useState(false);
+  const [manualQrInput, setManualQrInput] = useState('');
+
+  // Mandatory React Refs to prevent stale closures & duplicate camera submissions
+  const isProcessingRef = useRef<boolean>(false);
+  const scannerActionRef = useRef<ScannerAction | null>(null);
+  const activeLogRef = useRef<AttendanceLog | null>(null);
+  const userRef = useRef<EmployeeUser | null>(null);
+  const empTokenRef = useRef<string>('');
+  const lastScanAtRef = useRef<number>(0);
+  const html5QrRef = useRef<any>(null);
+  const selectedMonthRef = useRef<string>(selectedMonth);
+  const justCompletedWorkDateRef = useRef<string | null>(null);
+
+  // Keep refs in sync on every render
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
+
+  useEffect(() => {
+    empTokenRef.current = empToken;
+  }, [empToken]);
+
+  useEffect(() => {
+    activeLogRef.current = activeCheckinLog;
+  }, [activeCheckinLog]);
+
+  useEffect(() => {
+    scannerActionRef.current = scannerAction;
+  }, [scannerAction]);
+
+  useEffect(() => {
+    selectedMonthRef.current = selectedMonth;
+  }, [selectedMonth]);
+
+  // Live 1-second clock tick
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setNowMs(Date.now() + serverOffsetMsRef.current);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Load employees list & restore saved session
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      try {
+        const res = await fetch('/api/attendance/employees', { cache: 'no-store' });
+        const data = await res.json();
+        if (mounted && data?.success && Array.isArray(data.employees)) {
+          setEmployeesList(data.employees);
+        }
+      } catch {
+      } finally {
+        if (mounted) setLoadingEmployees(false);
+      }
+
+      try {
+        const savedToken = localStorage.getItem(EMP_TOKEN_KEY) || '';
+        const savedUserStr = localStorage.getItem(EMP_USER_KEY) || '';
+        if (savedToken && savedUserStr) {
+          const parsedUser = JSON.parse(savedUserStr) as EmployeeUser;
+          if (parsedUser?.id && mounted) {
+            empTokenRef.current = savedToken;
+            userRef.current = parsedUser;
+            setEmpToken(savedToken);
+            setUser(parsedUser);
+          }
+        }
+      } catch {}
+    })();
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  const applyAttendancePayload = useCallback((data: any, isFromCheckout = false) => {
+    if (!data) return;
+
+    if (typeof data.serverTime === 'number') {
+      serverOffsetMsRef.current = data.serverTime - Date.now();
+      setNowMs(Date.now() + serverOffsetMsRef.current);
+    }
+    if (data.ammanDate) setAmmanDate(data.ammanDate);
+    if (data.employee) {
+      setUser(data.employee);
+      userRef.current = data.employee;
+      try {
+        localStorage.setItem(EMP_USER_KEY, JSON.stringify(data.employee));
+      } catch {}
+    }
+
+    // Never allow polling to reactivate a completed shift
+    if (isFromCheckout || data.state === 'completed') {
+      setAttendanceState('completed');
+      setActiveCheckinLog(null);
+      activeLogRef.current = null;
+      setCompletedLog(data.completed_log || null);
+      setEarlyCheckinStatus('none');
+      setEarlyCheckinRequest(null);
+      if (data.completed_log?.work_date) {
+        justCompletedWorkDateRef.current = data.completed_log.work_date;
+      }
+    } else if (data.state === 'active' || data.state === 'on_break') {
+      // Extra guard: if a log was already completed for this work_date, never reactivate it
+      if (
+        justCompletedWorkDateRef.current &&
+        data.active_checkin_log?.work_date === justCompletedWorkDateRef.current &&
+        data.active_checkin_log?.status === 'completed'
+      ) {
+        setAttendanceState('completed');
+        setActiveCheckinLog(null);
+        activeLogRef.current = null;
+        setEarlyCheckinStatus('none');
+      } else {
+        justCompletedWorkDateRef.current = null;
+        setAttendanceState(data.state);
+        setActiveCheckinLog(data.active_checkin_log || null);
+        activeLogRef.current = data.active_checkin_log || null;
+        setCompletedLog(null);
+        setEarlyCheckinStatus('none');
+        setEarlyCheckinRequest(null);
+      }
+    } else {
+      setAttendanceState('not_checked_in');
+      setActiveCheckinLog(null);
+      activeLogRef.current = null;
+      setCompletedLog(data.completed_log || null);
+      setEarlyCheckinStatus(data.early_checkin_status || 'none');
+      setEarlyCheckinRequest(data.early_checkin_request || null);
+    }
+
+    if (Array.isArray(data.monthly_logs)) {
+      setMonthlyLogs(data.monthly_logs);
+    }
+    if (data.monthly_summary) {
+      setMonthlySummary(data.monthly_summary);
+    }
+  }, []);
+
+  const fetchStatus = useCallback(
+    async (monthOverride?: string, silent = false) => {
+      const currentUser = userRef.current;
+      if (!currentUser?.id) return;
+      if (!silent) setStatusLoading(true);
+
+      try {
+        const month = monthOverride || selectedMonthRef.current;
+        const headers: Record<string, string> = {};
+        if (empTokenRef.current) {
+          headers['Authorization'] = `Bearer ${empTokenRef.current}`;
+          headers['X-Employee-Token'] = empTokenRef.current;
+        }
+        const res = await fetch(
+          `/api/attendance/status?employeeId=${currentUser.id}&month=${encodeURIComponent(month)}`,
+          { headers, cache: 'no-store' }
+        );
+        const data = await res.json();
+        if (res.ok && data?.success) {
+          applyAttendancePayload(data, false);
+        }
+      } catch {
+      } finally {
+        if (!silent) setStatusLoading(false);
+      }
+    },
+    [applyAttendancePayload]
+  );
+
+  // Initial status fetch when user or month changes
+  useEffect(() => {
+    if (user?.id) {
+      fetchStatus(selectedMonth, false);
+    }
+  }, [user?.id, selectedMonth, fetchStatus]);
+
+  // Smart Polling: polls faster (4s) while waiting for early check-in approval,
+  // and gently (15s) while active/on_break; never reactivates completed shifts!
+  useEffect(() => {
+    if (!user?.id) return;
+    if (attendanceState === 'completed') {
+      // Completed shift does NOT need aggressive polling and must never reactivate
+      return;
+    }
+    const intervalMs = earlyCheckinStatus === 'pending' ? 4000 : 15000;
+    const id = window.setInterval(() => {
+      if (!isProcessingRef.current && document.visibilityState === 'visible') {
+        fetchStatus(selectedMonthRef.current, true);
+      }
+    }, intervalMs);
+    return () => window.clearInterval(id);
+  }, [user?.id, attendanceState, earlyCheckinStatus, fetchStatus]);
+
+  // Stop and cleanly release camera scanner
+  const stopScannerInstance = useCallback(async () => {
+    const inst = html5QrRef.current;
+    html5QrRef.current = null;
+    if (inst) {
+      try {
+        const state = typeof inst.getState === 'function' ? inst.getState() : 2;
+        if (state === 2 || state === 3) {
+          await inst.stop();
+        }
+      } catch {}
+      try {
+        await inst.clear();
+      } catch {}
+    }
+    setCameraReady(false);
+  }, []);
+
+  const closeScanner = useCallback(async () => {
+    await stopScannerInstance();
+    setScannerOpen(false);
+    setScannerAction(null);
+    scannerActionRef.current = null;
+    setCameraError('');
+    setManualMode(false);
+    setManualQrInput('');
+  }, [stopScannerInstance]);
+
+  // Submit scanned (or manually entered) QR token using REFS (zero stale closures!)
+  const processQrToken = useCallback(
+    async (rawQrText: string) => {
+      const token = String(rawQrText || '').trim();
+      if (!token) return;
+
+      // Cooldown & in-flight duplicate request guard
+      const now = Date.now();
+      if (isProcessingRef.current) return;
+      if (now - lastScanAtRef.current < SCAN_COOLDOWN_MS) return;
+
+      const currentAction = scannerActionRef.current;
+      const currentUser = userRef.current;
+      if (!currentAction || !currentUser?.id) return;
+
+      isProcessingRef.current = true;
+      lastScanAtRef.current = now;
+      setActionBusy(true);
+
+      try {
+        await stopScannerInstance();
+
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (empTokenRef.current) {
+          headers['Authorization'] = `Bearer ${empTokenRef.current}`;
+          headers['X-Employee-Token'] = empTokenRef.current;
+        }
+
+        let endpoint = '/api/attendance/action';
+        let bodyPayload: Record<string, any> = {
+          employeeId: currentUser.id,
+          action: currentAction,
+          qrToken: token
+        };
+
+        if (currentAction === 'check_in') {
+          endpoint = '/api/attendance/check-in';
+          bodyPayload = {
+            employeeId: currentUser.id,
+            qrToken: token
+          };
+        }
+
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(bodyPayload)
+        });
+        const data = await res.json().catch(() => ({}));
+
+        // Close scanner modal cleanly
+        setScannerOpen(false);
+        setScannerAction(null);
+        scannerActionRef.current = null;
+        setManualQrInput('');
+        setManualMode(false);
+
+        if (data?.early_checkin_required) {
+          if (data.attendance) applyAttendancePayload(data.attendance, false);
+          else {
+            setEarlyCheckinStatus('pending');
+            setEarlyCheckinRequest(data.early_checkin_request || null);
+          }
+          setFeedback({
+            type: 'warning',
+            text: data.message || 'تم إرسال طلب دخول مبكر للمدير تلقائياً — بانتظار الموافقة'
+          });
+          return;
+        }
+
+        if (!res.ok || !data?.success) {
+          setFeedback({
+            type: 'error',
+            text: data?.error || 'تعذر تنفيذ العملية — تأكد من مسح الرمز المتجدد من شاشة المحل'
+          });
+          return;
+        }
+
+        if (currentAction === 'check_out') {
+          // Strictly reset early check-in and active log on check_out
+          setEarlyCheckinStatus('none');
+          setEarlyCheckinRequest(null);
+          setActiveCheckinLog(null);
+          activeLogRef.current = null;
+          if (data.attendance) {
+            applyAttendancePayload(data.attendance, true);
+          }
+        } else if (data.attendance) {
+          applyAttendancePayload(data.attendance, false);
+        } else {
+          await fetchStatus(selectedMonthRef.current, true);
+        }
+
+        setFeedback({
+          type: 'success',
+          text: data.message || 'تم تسجيل الحركة بنجاح'
+        });
+      } catch {
+        setFeedback({ type: 'error', text: 'حدث خطأ في الاتصال بالخادم — حاول مرة أخرى' });
+      } finally {
+        isProcessingRef.current = false;
+        setActionBusy(false);
+      }
+    },
+    [applyAttendancePayload, fetchStatus, stopScannerInstance]
+  );
+
+  // Start html5-qrcode rear camera when modal opens in camera mode
+  useEffect(() => {
+    if (!scannerOpen || manualMode) {
+      stopScannerInstance();
+      return;
+    }
+
+    let cancelled = false;
+    setCameraError('');
+    setCameraReady(false);
+
+    const startCamera = async () => {
+      try {
+        const mod = await import('html5-qrcode');
+        const Html5Qrcode = mod.Html5Qrcode;
+        if (cancelled) return;
+
+        const containerId = 'nadeem-qr-reader-region';
+        const el = document.getElementById(containerId);
+        if (!el) return;
+
+        const scanner = new Html5Qrcode(containerId, {
+          verbose: false,
+          experimentalFeatures: {
+            useBarCodeDetectorIfSupported: true
+          }
+        });
+        html5QrRef.current = scanner;
+
+        await scanner.start(
+          { facingMode: 'environment' },
+          {
+            fps: 15,
+            qrbox: (viewfinderWidth: number, viewfinderHeight: number) => {
+              const size = Math.max(190, Math.min(280, Math.floor(Math.min(viewfinderWidth, viewfinderHeight) * 0.72)));
+              return { width: size, height: size };
+            },
+            aspectRatio: 1
+          },
+          (decodedText: string) => {
+            if (!cancelled && decodedText) {
+              processQrToken(decodedText);
+            }
+          },
+          () => {
+            // Frame scan miss — expected and ignored
+          }
+        );
+
+        if (!cancelled) {
+          setCameraReady(true);
+        }
+      } catch (err: any) {
+        if (!cancelled) {
+          const msg = String(err?.message || err || '');
+          setCameraError(
+            msg.includes('NotAllowed') || msg.includes('Permission')
+              ? 'تم رفض إذن الكاميرا — يرجى السماح بالوصول للكاميرا أو استخدام الإدخال اليدوي بالأسفل.'
+              : 'تعذر تشغيل الكاميرا الخلفية على هذا الجهاز — يمكنك استخدام خيار إدخال الرمز يدوياً.'
+          );
+        }
+      }
+    };
+
+    const timer = window.setTimeout(startCamera, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      stopScannerInstance();
+    };
+  }, [scannerOpen, manualMode, processQrToken, stopScannerInstance]);
+
+  // Open QR scanner for a specific action
+  const openScannerFor = (action: ScannerAction) => {
+    setFeedback(null);
+    setManualMode(false);
+    setManualQrInput('');
+    setCameraError('');
+    scannerActionRef.current = action;
+    setScannerAction(action);
+    setScannerOpen(true);
+  };
+
+  // Direct break depart (no QR required)
+  const handleDepart = async (breakType: 'regular' | 'lunch') => {
+    const currentUser = userRef.current;
+    if (!currentUser?.id || isProcessingRef.current) return;
+
+    const confirmText =
+      breakType === 'lunch'
+        ? `هل تريد بدء مغادرة غداء؟ (مدة مجانية حتى ${currentUser.lunch_free_minutes} دقيقة بدون خصم، وما يتجاوزها يُخصم من الدوام)`
+        : 'هل تريد تسجيل مغادرة استراحة عادية؟ سيتم إيقاف عداد الدوام فوراً واحتساب الوقت كمغادرة مخصومة.';
+    if (!window.confirm(confirmText)) return;
+
+    isProcessingRef.current = true;
+    setActionBusy(true);
+    setFeedback(null);
+
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (empTokenRef.current) {
+        headers['Authorization'] = `Bearer ${empTokenRef.current}`;
+        headers['X-Employee-Token'] = empTokenRef.current;
+      }
+
+      const res = await fetch('/api/attendance/action', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          employeeId: currentUser.id,
+          action: 'depart',
+          breakType
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        setFeedback({ type: 'error', text: data?.error || 'تعذر تسجيل المغادرة' });
+        return;
+      }
+      if (data.attendance) applyAttendancePayload(data.attendance, false);
+      setFeedback({ type: 'success', text: data.message || 'تم تسجيل المغادرة بنجاح' });
+    } catch {
+      setFeedback({ type: 'error', text: 'تعذر الاتصال بالخادم' });
+    } finally {
+      isProcessingRef.current = false;
+      setActionBusy(false);
+    }
+  };
+
+  // Employee login handler
+  const handleEmployeeLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const idNum = Number(selectedEmpId);
+    if (!idNum) {
+      setLoginError('يرجى اختيار اسمك من القائمة');
+      return;
+    }
+    setLoginLoading(true);
+    setLoginError('');
+
+    try {
+      const res = await fetch('/api/attendance/employee-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ employeeId: idNum, pin: empPin.trim() })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        setLoginError(data?.error || 'فشل الدخول — تأكد من البيانات');
+        return;
+      }
+      empTokenRef.current = data.token;
+      userRef.current = data.employee;
+      setEmpToken(data.token);
+      setUser(data.employee);
+      setEmpPin('');
+      justCompletedWorkDateRef.current = null;
+      try {
+        localStorage.setItem(EMP_TOKEN_KEY, data.token);
+        localStorage.setItem(EMP_USER_KEY, JSON.stringify(data.employee));
+      } catch {}
+    } catch {
+      setLoginError('تعذر الاتصال بالخادم');
+    } finally {
+      setLoginLoading(false);
+    }
+  };
+
+  const handleEmployeeLogout = () => {
+    try {
+      localStorage.removeItem(EMP_TOKEN_KEY);
+      localStorage.removeItem(EMP_USER_KEY);
+    } catch {}
+    empTokenRef.current = '';
+    userRef.current = null;
+    activeLogRef.current = null;
+    justCompletedWorkDateRef.current = null;
+    setEmpToken('');
+    setUser(null);
+    setActiveCheckinLog(null);
+    setCompletedLog(null);
+    setMonthlyLogs([]);
+    setFeedback(null);
+  };
+
+  // ------------------------------------------------------------------
+  // Live Work & Break Timer Calculations
+  // ------------------------------------------------------------------
+  let liveWorkSeconds = 0;
+  let liveBreakSeconds = 0;
+  let liveLunchRemainingSec = 0;
+  let liveLunchOvertimeSec = 0;
+  let isOvernightShift = false;
+
+  if (attendanceState === 'completed' && completedLog) {
+    liveWorkSeconds = Number(completedLog.net_work_seconds || 0);
+    liveBreakSeconds = Number(completedLog.deductible_break_seconds || 0);
+  } else if (activeCheckinLog && (attendanceState === 'active' || attendanceState === 'on_break')) {
+    const checkInMs = new Date(activeCheckinLog.check_in_at).getTime();
+    const totalElapsedSec = Math.max(0, Math.floor((nowMs - checkInMs) / 1000));
+    const closedDeductible = Number(activeCheckinLog.closed_deductible_seconds ?? activeCheckinLog.deductible_break_seconds ?? 0);
+
+    if (ammanDate && activeCheckinLog.work_date && activeCheckinLog.work_date !== ammanDate) {
+      isOvernightShift = true;
+    }
+
+    if (attendanceState === 'active' || !activeCheckinLog.open_break) {
+      liveWorkSeconds = Math.max(0, totalElapsedSec - closedDeductible);
+      liveBreakSeconds = closedDeductible;
+    } else {
+      const openBreak = activeCheckinLog.open_break;
+      const breakStartMs = new Date(openBreak.departed_at).getTime();
+      const openBreakElapsedSec = Math.max(0, Math.floor((nowMs - breakStartMs) / 1000));
+      liveBreakSeconds = openBreakElapsedSec;
+
+      if (openBreak.break_type === 'regular') {
+        // Regular break: work timer stops immediately at departure time!
+        const elapsedUntilDepart = Math.max(0, Math.floor((breakStartMs - checkInMs) / 1000));
+        liveWorkSeconds = Math.max(0, elapsedUntilDepart - closedDeductible);
+      } else {
+        // Lunch break: work timer keeps running during free allowance; only excess is deducted!
+        const remainingFree = Number(
+          activeCheckinLog.remaining_free_lunch_seconds ?? (user?.lunch_free_minutes ?? 30) * 60
+        );
+        liveLunchRemainingSec = Math.max(0, remainingFree - openBreakElapsedSec);
+        liveLunchOvertimeSec = Math.max(0, openBreakElapsedSec - remainingFree);
+        liveWorkSeconds = Math.max(0, totalElapsedSec - closedDeductible - liveLunchOvertimeSec);
+      }
+    }
+  }
+
+  const selectedOptionObj = employeesList.find((e) => String(e.id) === selectedEmpId);
+
+  const scannerActionMeta: Record<ScannerAction, { title: string; subtitle: string; accent: string }> = {
+    check_in: {
+      title: 'مسح QR لتسجيل الدخول',
+      subtitle: 'وجّه الكاميرا نحو رمز QR المتجدد على شاشة المحل لبدء دوامك',
+      accent: '#059669'
+    },
+    return: {
+      title: 'مسح QR للعودة من المغادرة',
+      subtitle: 'امسح الرمز من شاشة المحل لإثبات التواجد وإغلاق فترة المغادرة',
+      accent: '#2563eb'
+    },
+    check_out: {
+      title: 'مسح QR لإنهاء الدوام (خروج)',
+      subtitle: 'امسح الرمز من شاشة المحل لإغلاق الشفت واحتساب صافي ساعات العمل',
+      accent: '#dc2626'
+    }
+  };
+
+  return (
+    <div
+      dir="rtl"
+      style={{
+        minHeight: '100vh',
+        background: 'linear-gradient(180deg, #eef3f9 0%, #f8fafc 45%, #f1f5f9 100%)',
+        color: '#0f172a',
+        paddingBottom: '2.5rem'
+      }}
+    >
+      {/* Top Bar */}
+      <header
+        style={{
+          background: 'linear-gradient(135deg, #152b47 0%, #1e3a5f 100%)',
+          color: '#ffffff',
+          padding: '0.9rem 1.25rem',
+          boxShadow: '0 4px 16px rgba(15, 23, 42, 0.16)',
+          position: 'sticky',
+          top: 0,
+          zIndex: 40
+        }}
+      >
+        <div
+          style={{
+            maxWidth: 1080,
+            margin: '0 auto',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '0.75rem'
+          }}
+        >
+          <div>
+            <div style={{ fontSize: '1.1rem', fontWeight: 800 }}>⏱️ بوابة دوام الموظفين (QR)</div>
+            <div style={{ fontSize: '0.78rem', color: '#cbd5e1' }}>
+              توقيت الأردن (عمّان): <b style={{ color: '#38bdf8' }}>{formatAmmanTime12Ar(new Date(nowMs))}</b> —{' '}
+              {formatAmmanFullDateAr(new Date(nowMs))}
+            </div>
+          </div>
+
+          {user && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+              <div
+                style={{
+                  background: 'rgba(255,255,255,0.12)',
+                  padding: '0.35rem 0.75rem',
+                  borderRadius: 999,
+                  fontSize: '0.82rem',
+                  fontWeight: 700
+                }}
+              >
+                👤 {user.name} ({user.employee_id})
+              </div>
+              <button
+                type="button"
+                onClick={handleEmployeeLogout}
+                style={{
+                  background: 'rgba(239, 68, 68, 0.2)',
+                  border: '1px solid rgba(252, 165, 165, 0.45)',
+                  color: '#fecaca',
+                  borderRadius: 8,
+                  padding: '0.35rem 0.7rem',
+                  fontSize: '0.78rem',
+                  fontWeight: 700,
+                  cursor: 'pointer'
+                }}
+              >
+                تبديل الموظف
+              </button>
+            </div>
+          )}
+        </div>
+      </header>
+
+      <main style={{ maxWidth: 1080, margin: '1.25rem auto 0', padding: '0 1rem' }}>
+        {!user ? (
+          /* Employee Login Card */
+          <div
+            style={{
+              maxWidth: 460,
+              margin: '2rem auto',
+              background: '#ffffff',
+              borderRadius: 18,
+              padding: '1.75rem',
+              border: '1px solid #d5dde7',
+              boxShadow: '0 12px 30px rgba(15, 23, 42, 0.08)'
+            }}
+          >
+            <div style={{ textAlign: 'center', marginBottom: '1.25rem' }}>
+              <div
+                style={{
+                  width: 58,
+                  height: 58,
+                  borderRadius: 16,
+                  background: '#eef3f9',
+                  color: '#1e3a5f',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  fontSize: '1.75rem',
+                  margin: '0 auto 0.75rem'
+                }}
+              >
+                🪪
+              </div>
+              <h1 style={{ fontSize: '1.25rem', fontWeight: 800, color: '#152b47', marginBottom: 4 }}>
+                تسجيل دخول الموظف
+              </h1>
+              <p style={{ fontSize: '0.85rem', color: '#64748b' }}>
+                اختر اسمك لمتابعة دوامك وتسجيل الحضور والمغادرات والانصراف عبر QR
+              </p>
+            </div>
+
+            {loadingEmployees ? (
+              <div style={{ textAlign: 'center', padding: '1.5rem', color: '#64748b' }}>جاري تحميل قائمة الموظفين...</div>
+            ) : employeesList.length === 0 ? (
+              <div
+                style={{
+                  background: '#fffbeb',
+                  border: '1px solid #fde68a',
+                  color: '#92400e',
+                  padding: '1rem',
+                  borderRadius: 12,
+                  textAlign: 'center',
+                  fontSize: '0.88rem'
+                }}
+              >
+                لا يوجد موظفون مسجلون في النظام بعد. يرجى إضافة الموظفين أولاً من قسم الموظفين.
+              </div>
+            ) : (
+              <form onSubmit={handleEmployeeLogin} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.84rem', fontWeight: 700, color: '#334155', marginBottom: 6 }}>
+                    اختر الموظف:
+                  </label>
+                  <select
+                    value={selectedEmpId}
+                    onChange={(e) => {
+                      setSelectedEmpId(e.target.value);
+                      setLoginError('');
+                    }}
+                    required
+                    style={{
+                      width: '100%',
+                      padding: '0.75rem 0.9rem',
+                      borderRadius: 10,
+                      border: '1.5px solid #cbd5e1',
+                      fontSize: '0.95rem',
+                      fontWeight: 700,
+                      background: '#f8fafc',
+                      color: '#0f172a'
+                    }}
+                  >
+                    <option value="">-- اختر اسمك --</option>
+                    {employeesList.map((emp) => (
+                      <option key={emp.id} value={emp.id}>
+                        {emp.name} ({emp.employee_id}) — {emp.job_title}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {selectedOptionObj?.has_pin && (
+                  <div>
+                    <label style={{ display: 'block', fontSize: '0.84rem', fontWeight: 700, color: '#334155', marginBottom: 6 }}>
+                      رمز الدخول الخاص بك (PIN):
+                    </label>
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      value={empPin}
+                      onChange={(e) => setEmpPin(e.target.value)}
+                      placeholder="أدخل رمز PIN الخاص بك"
+                      required
+                      style={{
+                        width: '100%',
+                        padding: '0.75rem',
+                        borderRadius: 10,
+                        border: '1.5px solid #cbd5e1',
+                        fontSize: '1.1rem',
+                        textAlign: 'center',
+                        letterSpacing: '0.25rem',
+                        fontWeight: 700
+                      }}
+                    />
+                  </div>
+                )}
+
+                {loginError && (
+                  <div
+                    style={{
+                      background: '#fef2f2',
+                      border: '1px solid #fecaca',
+                      color: '#b91c1c',
+                      padding: '0.7rem',
+                      borderRadius: 10,
+                      fontSize: '0.84rem',
+                      fontWeight: 700,
+                      textAlign: 'center'
+                    }}
+                  >
+                    ⚠️ {loginError}
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={loginLoading}
+                  style={{
+                    width: '100%',
+                    padding: '0.85rem',
+                    borderRadius: 12,
+                    border: 'none',
+                    background: 'linear-gradient(135deg, #1e3a5f, #2563eb)',
+                    color: '#ffffff',
+                    fontSize: '1rem',
+                    fontWeight: 800,
+                    cursor: loginLoading ? 'wait' : 'pointer'
+                  }}
+                >
+                  {loginLoading ? 'جاري الدخول...' : 'متابعة إلى صفحة الدوام ⬅️'}
+                </button>
+              </form>
+            )}
+          </div>
+        ) : (
+          /* Authenticated Employee Attendance Dashboard */
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
+            {/* Feedback Alert */}
+            {feedback && (
+              <div
+                style={{
+                  padding: '0.85rem 1.1rem',
+                  borderRadius: 12,
+                  fontWeight: 700,
+                  fontSize: '0.9rem',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '0.75rem',
+                  background:
+                    feedback.type === 'success'
+                      ? '#ecfdf5'
+                      : feedback.type === 'warning'
+                        ? '#fffbeb'
+                        : '#fef2f2',
+                  border:
+                    feedback.type === 'success'
+                      ? '1px solid #6ee7b7'
+                      : feedback.type === 'warning'
+                        ? '1px solid #fcd34d'
+                        : '1px solid #fca5a5',
+                  color:
+                    feedback.type === 'success'
+                      ? '#065f46'
+                      : feedback.type === 'warning'
+                        ? '#92400e'
+                        : '#991b1b'
+                }}
+              >
+                <span>
+                  {feedback.type === 'success' ? '✅ ' : feedback.type === 'warning' ? '⏳ ' : '❌ '}
+                  {feedback.text}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setFeedback(null)}
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    cursor: 'pointer',
+                    fontSize: '1rem',
+                    color: 'inherit',
+                    fontWeight: 900
+                  }}
+                >
+                  ✕
+                </button>
+              </div>
+            )}
+
+            {/* Main Status & Live Timers Grid */}
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))',
+                gap: '1.1rem'
+              }}
+            >
+              {/* Primary Status + Live Counter Card */}
+              <div
+                style={{
+                  background: '#ffffff',
+                  borderRadius: 18,
+                  padding: '1.4rem',
+                  border: '1px solid #d5dde7',
+                  boxShadow: '0 6px 20px rgba(15, 23, 42, 0.05)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '1rem'
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+                  <span style={{ fontSize: '0.88rem', fontWeight: 700, color: '#64748b' }}>حالة الدوام الحالية</span>
+                  <span
+                    style={{
+                      padding: '0.35rem 0.9rem',
+                      borderRadius: 999,
+                      fontSize: '0.84rem',
+                      fontWeight: 800,
+                      background:
+                        attendanceState === 'active'
+                          ? '#dcfce7'
+                          : attendanceState === 'on_break'
+                            ? '#fef3c7'
+                            : attendanceState === 'completed'
+                              ? '#dbeafe'
+                              : earlyCheckinStatus === 'pending'
+                                ? '#fef9c3'
+                                : '#f1f5f9',
+                      color:
+                        attendanceState === 'active'
+                          ? '#166534'
+                          : attendanceState === 'on_break'
+                            ? '#92400e'
+                            : attendanceState === 'completed'
+                              ? '#1e40af'
+                              : earlyCheckinStatus === 'pending'
+                                ? '#854d0e'
+                                : '#475569'
+                    }}
+                  >
+                    {attendanceState === 'active'
+                      ? '🟢 على رأس عمله'
+                      : attendanceState === 'on_break'
+                        ? activeCheckinLog?.open_break?.break_type === 'lunch'
+                          ? '🍽️ في مغادرة غداء'
+                          : '☕ في مغادرة مؤقتة (استراحة)'
+                        : attendanceState === 'completed'
+                          ? '✅ تم إنهاء الدوام'
+                          : earlyCheckinStatus === 'pending'
+                            ? '⏳ بانتظار موافقة الدخول المبكر'
+                            : '⚪ لم يسجل دخول بعد'}
+                  </span>
+                </div>
+
+                {isOvernightShift && (
+                  <div
+                    style={{
+                      background: '#eff6ff',
+                      border: '1px solid #bfdbfe',
+                      color: '#1d4ed8',
+                      padding: '0.5rem 0.75rem',
+                      borderRadius: 10,
+                      fontSize: '0.8rem',
+                      fontWeight: 700
+                    }}
+                  >
+                    🌙 شفت ليلي ممتد بدأ بتاريخ {activeCheckinLog?.work_date} — يمكنك إنهاؤه بشكل طبيعي عبر QR
+                  </div>
+                )}
+
+                {/* Early Check-in Pending Banner */}
+                {attendanceState === 'not_checked_in' && earlyCheckinStatus === 'pending' && (
+                  <div
+                    style={{
+                      background: '#fffbeb',
+                      border: '1.5px solid #f59e0b',
+                      borderRadius: 14,
+                      padding: '1rem',
+                      color: '#92400e'
+                    }}
+                  >
+                    <div style={{ fontWeight: 800, fontSize: '0.95rem', marginBottom: 4 }}>
+                      ⏳ تم إرسال طلب دخول مبكر للمدير
+                    </div>
+                    <div style={{ fontSize: '0.84rem', lineHeight: 1.55 }}>
+                      موعد وصولك المعتمد هو <b>{earlyCheckinRequest?.scheduled_arrival_time || user.scheduled_arrival_time}</b>.
+                      بمجرد موافقة المدير من صفحة الإعدادات، سيبدأ دوامك تلقائياً على هذه الشاشة خلال ثوانٍ!
+                    </div>
+                  </div>
+                )}
+
+                {attendanceState === 'not_checked_in' && earlyCheckinStatus === 'rejected' && (
+                  <div
+                    style={{
+                      background: '#fef2f2',
+                      border: '1px solid #fca5a5',
+                      borderRadius: 12,
+                      padding: '0.85rem',
+                      color: '#991b1b',
+                      fontSize: '0.84rem',
+                      fontWeight: 700
+                    }}
+                  >
+                    ❌ تم رفض طلب الدخول المبكر من قبل الإدارة — يرجى تسجيل الدخول عند حلول موعدك ({user.scheduled_arrival_time}).
+                  </div>
+                )}
+
+                {/* Live Timers Box */}
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.75rem' }}>
+                  <div
+                    style={{
+                      background:
+                        attendanceState === 'completed'
+                          ? '#eff6ff'
+                          : attendanceState === 'active'
+                            ? '#ecfdf5'
+                            : '#f8fafc',
+                      border:
+                        attendanceState === 'completed'
+                          ? '1px solid #93c5fd'
+                          : attendanceState === 'active'
+                            ? '1px solid #6ee7b7'
+                            : '1px solid #e2e8f0',
+                      borderRadius: 14,
+                      padding: '0.95rem',
+                      textAlign: 'center'
+                    }}
+                  >
+                    <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#475569', marginBottom: 4 }}>
+                      {attendanceState === 'completed' ? 'صافي ساعات الدوام' : 'عداد ساعات الدوام الحي'}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: '1.65rem',
+                        fontWeight: 900,
+                        color:
+                          attendanceState === 'completed'
+                            ? '#1d4ed8'
+                            : attendanceState === 'active'
+                              ? '#047857'
+                              : '#334155',
+                        direction: 'ltr',
+                        fontVariantNumeric: 'tabular-nums'
+                      }}
+                    >
+                      {formatSecondsHMS(liveWorkSeconds)}
+                    </div>
+                    {attendanceState === 'on_break' && activeCheckinLog?.open_break?.break_type === 'regular' && (
+                      <div style={{ fontSize: '0.72rem', color: '#dc2626', fontWeight: 700, marginTop: 2 }}>
+                        ⏸️ متوقف أثناء الاستراحة
+                      </div>
+                    )}
+                    {attendanceState === 'on_break' && activeCheckinLog?.open_break?.break_type === 'lunch' && (
+                      <div
+                        style={{
+                          fontSize: '0.72rem',
+                          color: liveLunchRemainingSec > 0 ? '#059669' : '#dc2626',
+                          fontWeight: 700,
+                          marginTop: 2
+                        }}
+                      >
+                        {liveLunchRemainingSec > 0
+                          ? `✅ شغال (غداء مجاني: متبقي ${formatSecondsHMS(liveLunchRemainingSec)})`
+                          : `⚠️ تجاوز الغداء المجاني (خصم: ${formatSecondsHMS(liveLunchOvertimeSec)})`}
+                      </div>
+                    )}
+                  </div>
+
+                  <div
+                    style={{
+                      background: attendanceState === 'on_break' ? '#fffbeb' : '#f8fafc',
+                      border: attendanceState === 'on_break' ? '1px solid #fcd34d' : '1px solid #e2e8f0',
+                      borderRadius: 14,
+                      padding: '0.95rem',
+                      textAlign: 'center'
+                    }}
+                  >
+                    <div style={{ fontSize: '0.78rem', fontWeight: 700, color: '#475569', marginBottom: 4 }}>
+                      {attendanceState === 'on_break' ? 'عداد المغادرة الحالية' : 'إجمالي المغادرات المخصومة'}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: '1.65rem',
+                        fontWeight: 900,
+                        color: attendanceState === 'on_break' ? '#b45309' : '#475569',
+                        direction: 'ltr',
+                        fontVariantNumeric: 'tabular-nums'
+                      }}
+                    >
+                      {formatSecondsHMS(liveBreakSeconds)}
+                    </div>
+                    {attendanceState === 'completed' && completedLog && (
+                      <div style={{ fontSize: '0.72rem', color: '#64748b', marginTop: 2 }}>
+                        إجمالي الشفت: {formatSecondsHoursMinutesAr(completedLog.total_shift_seconds)}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Check-in / Check-out timestamps summary */}
+                {(activeCheckinLog || completedLog) && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-around',
+                      background: '#f8fafc',
+                      borderRadius: 10,
+                      padding: '0.6rem',
+                      fontSize: '0.82rem',
+                      border: '1px solid #e2e8f0'
+                    }}
+                  >
+                    <div>
+                      <span style={{ color: '#64748b' }}>وقت الدخول: </span>
+                      <b style={{ color: '#0f172a' }}>
+                        {formatAmmanShortTime12Ar((activeCheckinLog || completedLog)?.check_in_at)}
+                      </b>
+                    </div>
+                    <div>
+                      <span style={{ color: '#64748b' }}>وقت الخروج: </span>
+                      <b style={{ color: '#0f172a' }}>
+                        {completedLog?.check_out_at ? formatAmmanShortTime12Ar(completedLog.check_out_at) : 'جاري العمل...'}
+                      </b>
+                    </div>
+                  </div>
+                )}
+
+                {/* Action Buttons */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem', marginTop: '0.2rem' }}>
+                  {attendanceState === 'not_checked_in' && (
+                    <button
+                      type="button"
+                      disabled={actionBusy}
+                      onClick={() => openScannerFor('check_in')}
+                      style={{
+                        width: '100%',
+                        padding: '0.95rem 1.2rem',
+                        borderRadius: 14,
+                        border: 'none',
+                        background: 'linear-gradient(135deg, #059669, #10b981)',
+                        color: '#ffffff',
+                        fontSize: '1.05rem',
+                        fontWeight: 800,
+                        cursor: actionBusy ? 'wait' : 'pointer',
+                        boxShadow: '0 8px 20px rgba(5, 150, 105, 0.25)'
+                      }}
+                    >
+                      📷 مسح QR لتسجيل الدخول (بدء الدوام)
+                    </button>
+                  )}
+
+                  {attendanceState === 'active' && (
+                    <>
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.65rem' }}>
+                        <button
+                          type="button"
+                          disabled={actionBusy}
+                          onClick={() => handleDepart('regular')}
+                          style={{
+                            padding: '0.85rem 0.75rem',
+                            borderRadius: 12,
+                            border: '1.5px solid #f59e0b',
+                            background: '#fffbeb',
+                            color: '#92400e',
+                            fontSize: '0.88rem',
+                            fontWeight: 800,
+                            cursor: actionBusy ? 'wait' : 'pointer'
+                          }}
+                        >
+                          ☕ مغادرة استراحة عادية
+                          <div style={{ fontSize: '0.7rem', fontWeight: 600, opacity: 0.85 }}>بدون QR • تُخصم من الدوام</div>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={actionBusy}
+                          onClick={() => handleDepart('lunch')}
+                          style={{
+                            padding: '0.85rem 0.75rem',
+                            borderRadius: 12,
+                            border: '1.5px solid #0284c7',
+                            background: '#f0f9ff',
+                            color: '#075985',
+                            fontSize: '0.88rem',
+                            fontWeight: 800,
+                            cursor: actionBusy ? 'wait' : 'pointer'
+                          }}
+                        >
+                          🍽️ مغادرة غداء
+                          <div style={{ fontSize: '0.7rem', fontWeight: 600, opacity: 0.85 }}>
+                            بدون QR • {user.lunch_free_minutes} د مجانية
+                          </div>
+                        </button>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => openScannerFor('check_out')}
+                        style={{
+                          width: '100%',
+                          padding: '0.9rem 1.2rem',
+                          borderRadius: 14,
+                          border: 'none',
+                          background: 'linear-gradient(135deg, #dc2626, #b91c1c)',
+                          color: '#ffffff',
+                          fontSize: '0.98rem',
+                          fontWeight: 800,
+                          cursor: actionBusy ? 'wait' : 'pointer',
+                          boxShadow: '0 8px 18px rgba(220, 38, 38, 0.22)'
+                        }}
+                      >
+                        📷 مسح QR لتسجيل الخروج وإنهاء الدوام
+                      </button>
+                    </>
+                  )}
+
+                  {attendanceState === 'on_break' && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => openScannerFor('return')}
+                        style={{
+                          width: '100%',
+                          padding: '0.95rem 1.2rem',
+                          borderRadius: 14,
+                          border: 'none',
+                          background: 'linear-gradient(135deg, #2563eb, #1d4ed8)',
+                          color: '#ffffff',
+                          fontSize: '1.02rem',
+                          fontWeight: 800,
+                          cursor: actionBusy ? 'wait' : 'pointer',
+                          boxShadow: '0 8px 20px rgba(37, 99, 235, 0.25)'
+                        }}
+                      >
+                        📷 مسح QR للعودة من المغادرة
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => openScannerFor('check_out')}
+                        style={{
+                          width: '100%',
+                          padding: '0.82rem 1rem',
+                          borderRadius: 12,
+                          border: '1.5px solid #dc2626',
+                          background: '#fef2f2',
+                          color: '#b91c1c',
+                          fontSize: '0.9rem',
+                          fontWeight: 800,
+                          cursor: actionBusy ? 'wait' : 'pointer'
+                        }}
+                      >
+                        🚪 مسح QR لإنهاء الدوام مباشرة (إغلاق المغادرة والخروج)
+                      </button>
+                    </>
+                  )}
+
+                  {attendanceState === 'completed' && completedLog && (
+                    <div
+                      style={{
+                        background: '#ecfdf5',
+                        border: '1.5px solid #10b981',
+                        borderRadius: 14,
+                        padding: '1rem',
+                        textAlign: 'center',
+                        color: '#065f46'
+                      }}
+                    >
+                      <div style={{ fontSize: '1rem', fontWeight: 800, marginBottom: 4 }}>
+                        🎉 تم إنهاء دوام اليوم بنجاح — يعطيك العافية!
+                      </div>
+                      <div style={{ fontSize: '0.88rem' }}>
+                        صافي ساعات العمل المسجلة: <b>{formatSecondsHoursMinutesAr(completedLog.net_work_seconds)}</b> (
+                        {formatSecondsHMS(completedLog.net_work_seconds)})
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Employee Schedule & Settings Card */}
+              <div
+                style={{
+                  background: '#ffffff',
+                  borderRadius: 18,
+                  padding: '1.4rem',
+                  border: '1px solid #d5dde7',
+                  boxShadow: '0 6px 20px rgba(15, 23, 42, 0.05)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  justifyContent: 'space-between',
+                  gap: '1rem'
+                }}
+              >
+                <div>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.9rem' }}>
+                    <h2 style={{ fontSize: '1rem', fontWeight: 800, color: '#152b47' }}>📋 إعدادات وجدول الموظف</h2>
+                    <button
+                      type="button"
+                      onClick={() => fetchStatus(selectedMonth, false)}
+                      disabled={statusLoading}
+                      style={{
+                        background: '#eef3f9',
+                        color: '#1e3a5f',
+                        border: '1px solid #cbd5e1',
+                        borderRadius: 8,
+                        padding: '0.3rem 0.65rem',
+                        fontSize: '0.78rem',
+                        fontWeight: 700,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      {statusLoading ? 'جاري التحديث...' : '🔄 تحديث'}
+                    </button>
+                  </div>
+
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.7rem' }}>
+                    <div style={{ background: '#f8fafc', borderRadius: 12, padding: '0.8rem', border: '1px solid #e2e8f0' }}>
+                      <div style={{ fontSize: '0.75rem', color: '#64748b', fontWeight: 700 }}>موعد الوصول المعتمد</div>
+                      <div style={{ fontSize: '1.2rem', fontWeight: 900, color: '#1e3a5f', marginTop: 2 }}>
+                        {user.scheduled_arrival_time}
+                      </div>
+                    </div>
+
+                    <div style={{ background: '#f8fafc', borderRadius: 12, padding: '0.8rem', border: '1px solid #e2e8f0' }}>
+                      <div style={{ fontSize: '0.75rem', color: '#64748b', fontWeight: 700 }}>الساعات اليومية</div>
+                      <div style={{ fontSize: '1.2rem', fontWeight: 900, color: '#047857', marginTop: 2 }}>
+                        {user.daily_working_hours} ساعات
+                      </div>
+                    </div>
+
+                    <div style={{ background: '#f8fafc', borderRadius: 12, padding: '0.8rem', border: '1px solid #e2e8f0' }}>
+                      <div style={{ fontSize: '0.75rem', color: '#64748b', fontWeight: 700 }}>يوم العطلة الأسبوعية</div>
+                      <div style={{ fontSize: '1.1rem', fontWeight: 800, color: '#b45309', marginTop: 2 }}>
+                        {user.weekly_off_day || 'الجمعة'}
+                      </div>
+                    </div>
+
+                    <div style={{ background: '#f8fafc', borderRadius: 12, padding: '0.8rem', border: '1px solid #e2e8f0' }}>
+                      <div style={{ fontSize: '0.75rem', color: '#64748b', fontWeight: 700 }}>مدة الغداء المجانية</div>
+                      <div style={{ fontSize: '1.1rem', fontWeight: 800, color: '#0284c7', marginTop: 2 }}>
+                        {user.lunch_free_minutes} دقيقة
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Today's breaks list if any */}
+                {((activeCheckinLog || completedLog)?.breaks?.length || 0) > 0 && (
+                  <div style={{ borderTop: '1px solid #e2e8f0', paddingTop: '0.85rem' }}>
+                    <div style={{ fontSize: '0.82rem', fontWeight: 800, color: '#334155', marginBottom: 6 }}>
+                      مغادرات الشفت الحالي:
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
+                      {(activeCheckinLog || completedLog)!.breaks.map((b, idx) => (
+                        <div
+                          key={b.id || idx}
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            fontSize: '0.78rem',
+                            background: b.returned_at ? '#f8fafc' : '#fffbeb',
+                            padding: '0.45rem 0.7rem',
+                            borderRadius: 8,
+                            border: '1px solid #e2e8f0'
+                          }}
+                        >
+                          <span style={{ fontWeight: 700 }}>
+                            {b.break_type === 'lunch' ? '🍽️ غداء' : '☕ استراحة'} ({formatAmmanShortTime12Ar(b.departed_at)}
+                            {b.returned_at ? ` - ${formatAmmanShortTime12Ar(b.returned_at)}` : ' - الآن'})
+                          </span>
+                          <span style={{ fontWeight: 700, color: b.deductible_seconds > 0 ? '#dc2626' : '#059669' }}>
+                            {!b.returned_at
+                              ? 'مفتوحة'
+                              : b.deductible_seconds > 0
+                                ? `خصم ${formatSecondsHoursMinutesAr(b.deductible_seconds)}`
+                                : 'مجانية بالكامل'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Monthly Attendance Movements Table */}
+            <div
+              style={{
+                background: '#ffffff',
+                borderRadius: 18,
+                border: '1px solid #d5dde7',
+                boxShadow: '0 6px 20px rgba(15, 23, 42, 0.05)',
+                overflow: 'hidden'
+              }}
+            >
+              <div
+                style={{
+                  padding: '1rem 1.25rem',
+                  borderBottom: '1px solid #e2e8f0',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  flexWrap: 'wrap',
+                  gap: '0.75rem',
+                  background: '#f8fafc'
+                }}
+              >
+                <div>
+                  <h2 style={{ fontSize: '1.02rem', fontWeight: 800, color: '#152b47' }}>
+                    📅 جدول حركات الدوام للشهر الحالي
+                  </h2>
+                  {monthlySummary && (
+                    <div style={{ fontSize: '0.8rem', color: '#475569', marginTop: 2 }}>
+                      أيام الدوام: <b>{monthlySummary.total_days}</b> • إجمالي صافي الساعات:{' '}
+                      <b style={{ color: '#047857' }}>{formatSecondsHoursMinutesAr(monthlySummary.total_net_seconds)}</b> •
+                      المغادرات المخصومة:{' '}
+                      <b style={{ color: '#b91c1c' }}>
+                        {formatSecondsHoursMinutesAr(monthlySummary.total_deductible_break_seconds)}
+                      </b>
+                    </div>
+                  )}
+                </div>
+
+                <input
+                  type="month"
+                  value={selectedMonth}
+                  onChange={(e) => setSelectedMonth(e.target.value || getAmmanMonthString())}
+                  style={{
+                    padding: '0.45rem 0.75rem',
+                    borderRadius: 8,
+                    border: '1px solid #cbd5e1',
+                    fontSize: '0.86rem',
+                    fontWeight: 700,
+                    background: '#ffffff'
+                  }}
+                />
+              </div>
+
+              <div style={{ overflowX: 'auto' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 640, fontSize: '0.86rem' }}>
+                  <thead>
+                    <tr style={{ background: '#f1f5f9', borderBottom: '2px solid #cbd5e1' }}>
+                      <th style={{ padding: '0.75rem', textAlign: 'center' }}>التاريخ</th>
+                      <th style={{ padding: '0.75rem', textAlign: 'center' }}>وقت الدخول</th>
+                      <th style={{ padding: '0.75rem', textAlign: 'center' }}>وقت الخروج</th>
+                      <th style={{ padding: '0.75rem', textAlign: 'center' }}>إجمالي الشفت</th>
+                      <th style={{ padding: '0.75rem', textAlign: 'center' }}>مغادرات مخصومة</th>
+                      <th style={{ padding: '0.75rem', textAlign: 'center' }}>صافي الدوام</th>
+                      <th style={{ padding: '0.75rem', textAlign: 'center' }}>الحالة</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {monthlyLogs.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                          لا توجد حركات دوام مسجلة لهذا الشهر حتى الآن.
+                        </td>
+                      </tr>
+                    ) : (
+                      monthlyLogs.map((log) => (
+                        <tr key={log.id} style={{ borderBottom: '1px solid #e2e8f0' }}>
+                          <td style={{ padding: '0.7rem', textAlign: 'center', fontWeight: 700 }}>{log.work_date}</td>
+                          <td style={{ padding: '0.7rem', textAlign: 'center' }}>{formatAmmanShortTime12Ar(log.check_in_at)}</td>
+                          <td style={{ padding: '0.7rem', textAlign: 'center' }}>
+                            {log.check_out_at ? formatAmmanShortTime12Ar(log.check_out_at) : '—'}
+                          </td>
+                          <td style={{ padding: '0.7rem', textAlign: 'center' }}>
+                            {log.status === 'completed' ? formatSecondsHoursMinutesAr(log.total_shift_seconds) : 'جاري'}
+                          </td>
+                          <td
+                            style={{
+                              padding: '0.7rem',
+                              textAlign: 'center',
+                              color: log.deductible_break_seconds > 0 ? '#b91c1c' : '#64748b',
+                              fontWeight: log.deductible_break_seconds > 0 ? 700 : 400
+                            }}
+                          >
+                            {log.deductible_break_seconds > 0
+                              ? formatSecondsHoursMinutesAr(log.deductible_break_seconds)
+                              : '0 د'}
+                          </td>
+                          <td style={{ padding: '0.7rem', textAlign: 'center', fontWeight: 800, color: '#047857' }}>
+                            {log.status === 'completed' ? formatSecondsHoursMinutesAr(log.net_work_seconds) : 'جاري'}
+                          </td>
+                          <td style={{ padding: '0.7rem', textAlign: 'center' }}>
+                            <span
+                              style={{
+                                display: 'inline-block',
+                                padding: '0.2rem 0.65rem',
+                                borderRadius: 999,
+                                fontSize: '0.76rem',
+                                fontWeight: 700,
+                                background:
+                                  log.status === 'completed'
+                                    ? '#dcfce7'
+                                    : log.status === 'on_break'
+                                      ? '#fef3c7'
+                                      : '#dbeafe',
+                                color:
+                                  log.status === 'completed'
+                                    ? '#166534'
+                                    : log.status === 'on_break'
+                                      ? '#92400e'
+                                      : '#1e40af'
+                              }}
+                            >
+                              {log.status === 'completed'
+                                ? 'مكتمل'
+                                : log.status === 'on_break'
+                                  ? 'في مغادرة'
+                                  : 'نشط'}
+                            </span>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* QR Scanner Modal */}
+      {scannerOpen && scannerAction && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 1000,
+            background: 'rgba(2, 6, 23, 0.82)',
+            backdropFilter: 'blur(6px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '1rem'
+          }}
+        >
+          <div
+            style={{
+              width: '100%',
+              maxWidth: 460,
+              background: '#ffffff',
+              borderRadius: 20,
+              overflow: 'hidden',
+              boxShadow: '0 25px 60px rgba(0, 0, 0, 0.45)'
+            }}
+          >
+            {/* Modal Header */}
+            <div
+              style={{
+                background: scannerActionMeta[scannerAction].accent,
+                color: '#ffffff',
+                padding: '1rem 1.25rem',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between'
+              }}
+            >
+              <div>
+                <div style={{ fontSize: '1.05rem', fontWeight: 800 }}>
+                  📷 {scannerActionMeta[scannerAction].title}
+                </div>
+                <div style={{ fontSize: '0.78rem', opacity: 0.92 }}>
+                  {scannerActionMeta[scannerAction].subtitle}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={closeScanner}
+                style={{
+                  background: 'rgba(255,255,255,0.2)',
+                  color: '#fff',
+                  border: 'none',
+                  width: 34,
+                  height: 34,
+                  borderRadius: '50%',
+                  fontSize: '1.05rem',
+                  fontWeight: 800,
+                  cursor: 'pointer'
+                }}
+              >
+                ✕
+              </button>
+            </div>
+
+            <div style={{ padding: '1.15rem', display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+              {!manualMode ? (
+                <>
+                  <div
+                    style={{
+                      position: 'relative',
+                      width: '100%',
+                      minHeight: 280,
+                      borderRadius: 14,
+                      overflow: 'hidden',
+                      background: '#0f172a',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center'
+                    }}
+                  >
+                    <div id="nadeem-qr-reader-region" style={{ width: '100%' }} />
+                    {!cameraReady && !cameraError && (
+                      <div
+                        style={{
+                          position: 'absolute',
+                          inset: 0,
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          color: '#cbd5e1',
+                          fontSize: '0.9rem',
+                          fontWeight: 700
+                        }}
+                      >
+                        جاري تشغيل الكاميرا الخلفية...
+                      </div>
+                    )}
+                  </div>
+
+                  {cameraError && (
+                    <div
+                      style={{
+                        background: '#fef2f2',
+                        border: '1px solid #fecaca',
+                        color: '#b91c1c',
+                        padding: '0.75rem',
+                        borderRadius: 10,
+                        fontSize: '0.82rem',
+                        fontWeight: 700
+                      }}
+                    >
+                      ⚠️ {cameraError}
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setManualMode(true)}
+                    style={{
+                      width: '100%',
+                      padding: '0.7rem',
+                      borderRadius: 10,
+                      border: '1px solid #cbd5e1',
+                      background: '#f8fafc',
+                      color: '#334155',
+                      fontSize: '0.84rem',
+                      fontWeight: 700,
+                      cursor: 'pointer'
+                    }}
+                  >
+                    ⌨️ تعذّر تشغيل الكاميرا؟ إدخال رمز QR يدوياً
+                  </button>
+                </>
+              ) : (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (manualQrInput.trim()) {
+                      processQrToken(manualQrInput.trim());
+                    }
+                  }}
+                  style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}
+                >
+                  <label style={{ fontSize: '0.84rem', fontWeight: 700, color: '#334155' }}>
+                    الصق أو أدخل رمز QR الموقع (يبدأ بـ SHOP2_):
+                  </label>
+                  <input
+                    type="text"
+                    value={manualQrInput}
+                    onChange={(e) => setManualQrInput(e.target.value)}
+                    placeholder="SHOP2_..."
+                    dir="ltr"
+                    required
+                    style={{
+                      width: '100%',
+                      padding: '0.75rem',
+                      borderRadius: 10,
+                      border: '1.5px solid #94a3b8',
+                      fontSize: '0.9rem',
+                      fontFamily: 'monospace'
+                    }}
+                  />
+                  <div style={{ display: 'flex', gap: '0.5rem' }}>
+                    <button
+                      type="submit"
+                      disabled={actionBusy}
+                      style={{
+                        flex: 1,
+                        padding: '0.78rem',
+                        borderRadius: 10,
+                        border: 'none',
+                        background: scannerActionMeta[scannerAction].accent,
+                        color: '#fff',
+                        fontWeight: 800,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      تأكيد الرمز
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setManualMode(false)}
+                      style={{
+                        padding: '0.78rem 1rem',
+                        borderRadius: 10,
+                        border: '1px solid #cbd5e1',
+                        background: '#f8fafc',
+                        color: '#334155',
+                        fontWeight: 700,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      العودة للكاميرا
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

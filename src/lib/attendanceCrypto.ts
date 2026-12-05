@@ -1,0 +1,243 @@
+import crypto from 'node:crypto';
+
+function getHmacSecret(): string {
+  if (process.env.ATTENDANCE_HMAC_SECRET && process.env.ATTENDANCE_HMAC_SECRET.trim().length >= 16) {
+    return process.env.ATTENDANCE_HMAC_SECRET.trim();
+  }
+  if (process.env.QR_HMAC_SECRET && process.env.QR_HMAC_SECRET.trim().length >= 16) {
+    return process.env.QR_HMAC_SECRET.trim();
+  }
+  const seed = process.env.DATABASE_URL || process.env.SUPABASE_URL || 'nadeem-erp-default-attendance-secret';
+  return crypto.createHash('sha256').update(`nadeem-qr-hmac-v2::${seed}`).digest('hex');
+}
+
+function toBase64Url(input: string | Buffer): string {
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(input, 'utf8');
+  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function fromBase64Url(input: string): string {
+  let str = input.replace(/-/g, '+').replace(/_/g, '/');
+  while (str.length % 4 !== 0) str += '=';
+  return Buffer.from(str, 'base64').toString('utf8');
+}
+
+function hmacSign(data: string): string {
+  return toBase64Url(crypto.createHmac('sha256', getHmacSecret()).update(data).digest());
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+// ------------------------------------------------------------------
+// 1. Dynamic QR Token: SHOP2_<base64url(payload)>.<signature>
+// ------------------------------------------------------------------
+export interface QrPayload {
+  ts: number;     // timestamp in milliseconds
+  nonce: string;  // cryptographically random nonce
+  did: string;    // authorized terminal deviceId
+}
+
+export function signQrToken(deviceId: string, nowMs: number = Date.now()): { token: string; ts: number; nonce: string } {
+  const nonce = crypto.randomBytes(10).toString('hex');
+  const payload: QrPayload = {
+    ts: nowMs,
+    nonce,
+    did: deviceId
+  };
+  const payloadB64 = toBase64Url(JSON.stringify(payload));
+  const signature = hmacSign(`SHOP2:${payloadB64}`);
+  return {
+    token: `SHOP2_${payloadB64}.${signature}`,
+    ts: nowMs,
+    nonce
+  };
+}
+
+export interface VerifyQrResult {
+  valid: boolean;
+  expired?: boolean;
+  ts?: number;
+  nonce?: string;
+  deviceId?: string;
+  ageMs?: number;
+  error?: string;
+}
+
+export function verifyQrToken(rawToken: string, ttlSeconds: number = 22): VerifyQrResult {
+  const token = String(rawToken || '').trim();
+  if (!token.startsWith('SHOP2_')) {
+    return { valid: false, error: 'صيغة رمز QR غير صالحة — يجب مسح الرمز المباشر من شاشة المحل' };
+  }
+
+  const body = token.slice('SHOP2_'.length);
+  const dotIdx = body.indexOf('.');
+  if (dotIdx <= 0 || dotIdx === body.length - 1) {
+    return { valid: false, error: 'رمز QR تالف أو غير مكتمل' };
+  }
+
+  const payloadB64 = body.slice(0, dotIdx);
+  const signature = body.slice(dotIdx + 1);
+  const expectedSig = hmacSign(`SHOP2:${payloadB64}`);
+
+  if (!safeEqual(signature, expectedSig)) {
+    return { valid: false, error: 'فشل التحقق التشفيري من رمز QR (توقيع غير صالح)' };
+  }
+
+  let payload: QrPayload;
+  try {
+    payload = JSON.parse(fromBase64Url(payloadB64));
+  } catch {
+    return { valid: false, error: 'تعذر قراءة بيانات رمز QR' };
+  }
+
+  if (typeof payload.ts !== 'number' || !payload.nonce || typeof payload.nonce !== 'string') {
+    return { valid: false, error: 'بيانات رمز QR ناقصة أو غير صالحة' };
+  }
+
+  const clampedTtl = Math.min(25, Math.max(15, Number(ttlSeconds) || 22));
+  const ageMs = Date.now() - payload.ts;
+
+  if (ageMs < -5000) {
+    return { valid: false, error: 'توقيت رمز QR غير متطابق مع الخادم' };
+  }
+
+  if (ageMs > clampedTtl * 1000) {
+    return {
+      valid: false,
+      expired: true,
+      ageMs,
+      error: `انتهت صلاحية رمز QR (${Math.round(ageMs / 1000)} ثانية) — يرجى مسح الرمز المتجدد مباشرة من شاشة المحل`
+    };
+  }
+
+  return {
+    valid: true,
+    ts: payload.ts,
+    nonce: payload.nonce,
+    deviceId: payload.did || '',
+    ageMs
+  };
+}
+
+// ------------------------------------------------------------------
+// 2. Device Session Token (HMAC-SHA256)
+// ------------------------------------------------------------------
+export function signDeviceSessionToken(deviceId: string): string {
+  const payload = {
+    deviceId,
+    iat: Date.now()
+  };
+  const payloadB64 = toBase64Url(JSON.stringify(payload));
+  const sig = hmacSign(`DEV1:${payloadB64}`);
+  return `DEV1_${payloadB64}.${sig}`;
+}
+
+export function verifyDeviceSessionToken(rawToken: string): { valid: boolean; deviceId?: string; iat?: number; error?: string } {
+  const token = String(rawToken || '').trim();
+  if (!token.startsWith('DEV1_')) {
+    return { valid: false, error: 'جلسة الجهاز غير صالحة' };
+  }
+  const body = token.slice('DEV1_'.length);
+  const dotIdx = body.indexOf('.');
+  if (dotIdx <= 0 || dotIdx === body.length - 1) {
+    return { valid: false, error: 'رمز جلسة الجهاز غير مكتمل' };
+  }
+  const payloadB64 = body.slice(0, dotIdx);
+  const sig = body.slice(dotIdx + 1);
+  const expected = hmacSign(`DEV1:${payloadB64}`);
+  if (!safeEqual(sig, expected)) {
+    return { valid: false, error: 'توقيع جلسة الجهاز غير صالح' };
+  }
+  try {
+    const parsed = JSON.parse(fromBase64Url(payloadB64));
+    if (!parsed?.deviceId) return { valid: false, error: 'معرّف الجهاز مفقود' };
+    return { valid: true, deviceId: String(parsed.deviceId), iat: Number(parsed.iat || 0) };
+  } catch {
+    return { valid: false, error: 'بيانات جلسة الجهاز غير صالحة' };
+  }
+}
+
+// ------------------------------------------------------------------
+// 3. Employee Session Token (HMAC-SHA256)
+// ------------------------------------------------------------------
+export function signEmployeeSessionToken(employeeId: number): string {
+  const payload = { employeeId: Number(employeeId), iat: Date.now() };
+  const payloadB64 = toBase64Url(JSON.stringify(payload));
+  const sig = hmacSign(`EMP1:${payloadB64}`);
+  return `EMP1_${payloadB64}.${sig}`;
+}
+
+export function verifyEmployeeSessionToken(rawToken: string): { valid: boolean; employeeId?: number; error?: string } {
+  const token = String(rawToken || '').trim();
+  if (!token.startsWith('EMP1_')) return { valid: false, error: 'جلسة الموظف غير صالحة' };
+  const body = token.slice('EMP1_'.length);
+  const dotIdx = body.indexOf('.');
+  if (dotIdx <= 0 || dotIdx === body.length - 1) return { valid: false, error: 'رمز جلسة الموظف تالف' };
+  const payloadB64 = body.slice(0, dotIdx);
+  const sig = body.slice(dotIdx + 1);
+  const expected = hmacSign(`EMP1:${payloadB64}`);
+  if (!safeEqual(sig, expected)) return { valid: false, error: 'توقيع جلسة الموظف غير صالح' };
+  try {
+    const parsed = JSON.parse(fromBase64Url(payloadB64));
+    const empId = Number(parsed?.employeeId);
+    if (!empId || Number.isNaN(empId)) return { valid: false, error: 'معرّف الموظف مفقود' };
+    return { valid: true, employeeId: empId };
+  } catch {
+    return { valid: false, error: 'بيانات جلسة الموظف غير صالحة' };
+  }
+}
+
+// ------------------------------------------------------------------
+// 4. PIN Verification & User-Agent Parsing
+// ------------------------------------------------------------------
+export function safeVerifyPin(inputPin: string, expectedPin: string): boolean {
+  const a = String(inputPin || '').trim();
+  const b = String(expectedPin || '').trim();
+  if (!a || !b) return false;
+  return safeEqual(a, b);
+}
+
+export function generateDeviceId(): string {
+  return `TRM-${crypto.randomUUID().slice(0, 8).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+}
+
+export function parseUserAgentDetails(ua: string): {
+  browser: string;
+  os: string;
+  deviceType: string;
+  summary: string;
+} {
+  const s = String(ua || '');
+  let browser = 'متصفح غير معروف';
+  if (/Edg\/(\d+)/i.test(s)) browser = `Microsoft Edge ${s.match(/Edg\/(\d+)/i)?.[1] || ''}`.trim();
+  else if (/OPR\/(\d+)/i.test(s)) browser = `Opera ${s.match(/OPR\/(\d+)/i)?.[1] || ''}`.trim();
+  else if (/Chrome\/(\d+)/i.test(s) && !/Chromium/i.test(s)) browser = `Google Chrome ${s.match(/Chrome\/(\d+)/i)?.[1] || ''}`.trim();
+  else if (/Firefox\/(\d+)/i.test(s)) browser = `Mozilla Firefox ${s.match(/Firefox\/(\d+)/i)?.[1] || ''}`.trim();
+  else if (/Safari\/(\d+)/i.test(s) && /Version\/(\d+)/i.test(s)) browser = `Safari ${s.match(/Version\/(\d+)/i)?.[1] || ''}`.trim();
+
+  let os = 'نظام غير معروف';
+  if (/Windows NT 10/i.test(s)) os = 'Windows 10/11';
+  else if (/Windows/i.test(s)) os = 'Windows';
+  else if (/iPad/i.test(s)) os = 'iPadOS';
+  else if (/iPhone/i.test(s)) os = 'iOS (iPhone)';
+  else if (/Android (\d+(?:\.\d+)?)/i.test(s)) os = `Android ${s.match(/Android (\d+(?:\.\d+)?)/i)?.[1] || ''}`.trim();
+  else if (/Android/i.test(s)) os = 'Android';
+  else if (/Mac OS X/i.test(s)) os = 'macOS';
+  else if (/Linux/i.test(s)) os = 'Linux';
+
+  let deviceType = 'كمبيوتر';
+  if (/iPad|Tablet/i.test(s)) deviceType = 'جهاز لوحي (Tablet)';
+  else if (/Mobile|iPhone|Android/i.test(s)) deviceType = 'هاتف ذكي';
+
+  return {
+    browser,
+    os,
+    deviceType,
+    summary: `${deviceType} • ${browser} على ${os}`
+  };
+}

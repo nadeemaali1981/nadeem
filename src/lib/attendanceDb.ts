@@ -1,0 +1,1405 @@
+import { pool, initSchema } from './db';
+import {
+  getAmmanDateString,
+  getAmmanMonthString,
+  getAmmanShortTime,
+  getAmmanMinutesFromMidnight,
+  parseTimeToMinutes
+} from './ammanTime';
+import {
+  generateDeviceId,
+  parseUserAgentDetails,
+  safeVerifyPin,
+  signDeviceSessionToken,
+  signEmployeeSessionToken,
+  signQrToken,
+  verifyDeviceSessionToken,
+  verifyQrToken
+} from './attendanceCrypto';
+
+export interface AttendanceSettings {
+  terminal_pin: string;
+  qr_refresh_seconds: number;
+  qr_token_ttl_seconds: number;
+  lunch_free_minutes: number;
+  early_checkin_grace_minutes: number;
+  auto_sync_to_erp_attendance: boolean;
+  shop_name: string;
+}
+
+export const DEFAULT_ATTENDANCE_SETTINGS: AttendanceSettings = {
+  terminal_pin: '1234',
+  qr_refresh_seconds: 8,
+  qr_token_ttl_seconds: 22,
+  lunch_free_minutes: 30,
+  early_checkin_grace_minutes: 0,
+  auto_sync_to_erp_attendance: true,
+  shop_name: 'نديم للحسابات'
+};
+
+let attendanceSchemaPromise: Promise<void> | null = null;
+
+export async function ensureAttendanceSchema(): Promise<void> {
+  if (attendanceSchemaPromise) return attendanceSchemaPromise;
+  attendanceSchemaPromise = (async () => {
+    await initSchema();
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS app_settings (
+        setting_key TEXT PRIMARY KEY,
+        setting_value TEXT NOT NULL,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+
+      ALTER TABLE employees ADD COLUMN IF NOT EXISTS scheduled_arrival_time TEXT DEFAULT '09:00';
+      ALTER TABLE employees ADD COLUMN IF NOT EXISTS weekly_off_day TEXT DEFAULT 'الجمعة';
+      ALTER TABLE employees ADD COLUMN IF NOT EXISTS attendance_pin TEXT DEFAULT '';
+      ALTER TABLE employees ADD COLUMN IF NOT EXISTS lunch_free_minutes INTEGER DEFAULT NULL;
+
+      UPDATE employees SET scheduled_arrival_time = '09:00'
+      WHERE scheduled_arrival_time IS NULL OR scheduled_arrival_time = '';
+      UPDATE employees SET weekly_off_day = 'الجمعة'
+      WHERE weekly_off_day IS NULL OR weekly_off_day = '';
+
+      CREATE TABLE IF NOT EXISTS terminal_devices (
+        id SERIAL PRIMARY KEY,
+        device_id TEXT UNIQUE NOT NULL,
+        device_name TEXT NOT NULL DEFAULT '',
+        browser_info TEXT NOT NULL DEFAULT '',
+        os_info TEXT NOT NULL DEFAULT '',
+        user_agent TEXT NOT NULL DEFAULT '',
+        ip_address TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'active',
+        authorized_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        last_activity_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        revoked_at TIMESTAMPTZ NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_terminal_devices_status ON terminal_devices(status);
+
+      CREATE TABLE IF NOT EXISTS attendance_logs (
+        id SERIAL PRIMARY KEY,
+        employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+        work_date TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        check_in_at TIMESTAMPTZ NOT NULL,
+        check_out_at TIMESTAMPTZ NULL,
+        total_shift_seconds INTEGER NOT NULL DEFAULT 0,
+        deductible_break_seconds INTEGER NOT NULL DEFAULT 0,
+        free_lunch_seconds INTEGER NOT NULL DEFAULT 0,
+        net_work_seconds INTEGER NOT NULL DEFAULT 0,
+        is_early_checkin BOOLEAN NOT NULL DEFAULT FALSE,
+        early_approval_id INTEGER NULL,
+        check_in_device_id TEXT DEFAULT '',
+        check_out_device_id TEXT DEFAULT '',
+        notes TEXT DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        UNIQUE(employee_id, work_date)
+      );
+      CREATE INDEX IF NOT EXISTS idx_attendance_logs_emp_date ON attendance_logs(employee_id, work_date DESC);
+      CREATE INDEX IF NOT EXISTS idx_attendance_logs_status ON attendance_logs(employee_id, status);
+
+      CREATE TABLE IF NOT EXISTS attendance_breaks (
+        id SERIAL PRIMARY KEY,
+        attendance_log_id INTEGER NOT NULL REFERENCES attendance_logs(id) ON DELETE CASCADE,
+        employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+        break_type TEXT NOT NULL DEFAULT 'regular',
+        departed_at TIMESTAMPTZ NOT NULL,
+        returned_at TIMESTAMPTZ NULL,
+        total_seconds INTEGER NOT NULL DEFAULT 0,
+        free_seconds INTEGER NOT NULL DEFAULT 0,
+        deductible_seconds INTEGER NOT NULL DEFAULT 0,
+        return_device_id TEXT DEFAULT '',
+        notes TEXT DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_attendance_breaks_log ON attendance_breaks(attendance_log_id);
+
+      CREATE TABLE IF NOT EXISTS early_checkin_requests (
+        id SERIAL PRIMARY KEY,
+        employee_id INTEGER NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+        work_date TEXT NOT NULL,
+        requested_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        scheduled_arrival_time TEXT NOT NULL DEFAULT '09:00',
+        early_minutes INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'pending',
+        reviewed_at TIMESTAMPTZ NULL,
+        qr_device_id TEXT DEFAULT '',
+        notes TEXT DEFAULT '',
+        UNIQUE(employee_id, work_date)
+      );
+      CREATE INDEX IF NOT EXISTS idx_early_checkin_status ON early_checkin_requests(status, work_date);
+    `);
+  })().catch((err) => {
+    attendanceSchemaPromise = null;
+    throw err;
+  });
+  return attendanceSchemaPromise;
+}
+
+// ------------------------------------------------------------------
+// Global Attendance & Terminal Settings (Owner Controlled)
+// ------------------------------------------------------------------
+export async function getAttendanceSettings(): Promise<AttendanceSettings> {
+  await ensureAttendanceSchema();
+  const res = await pool.query(
+    `SELECT setting_value FROM app_settings WHERE setting_key = $1`,
+    ['attendance_qr_settings']
+  );
+  if (!res.rows[0]?.setting_value) {
+    return { ...DEFAULT_ATTENDANCE_SETTINGS };
+  }
+  try {
+    const parsed = JSON.parse(res.rows[0].setting_value);
+    return {
+      terminal_pin: String(parsed.terminal_pin || DEFAULT_ATTENDANCE_SETTINGS.terminal_pin).trim() || '1234',
+      qr_refresh_seconds: Math.min(30, Math.max(4, Number(parsed.qr_refresh_seconds) || 8)),
+      qr_token_ttl_seconds: Math.min(25, Math.max(20, Number(parsed.qr_token_ttl_seconds) || 22)),
+      lunch_free_minutes: Math.min(180, Math.max(0, Number(parsed.lunch_free_minutes ?? 30))),
+      early_checkin_grace_minutes: Math.min(60, Math.max(0, Number(parsed.early_checkin_grace_minutes ?? 0))),
+      auto_sync_to_erp_attendance: parsed.auto_sync_to_erp_attendance !== false,
+      shop_name: String(parsed.shop_name || DEFAULT_ATTENDANCE_SETTINGS.shop_name).trim() || 'نديم للحسابات'
+    };
+  } catch {
+    return { ...DEFAULT_ATTENDANCE_SETTINGS };
+  }
+}
+
+export async function saveAttendanceSettings(input: Partial<AttendanceSettings>): Promise<AttendanceSettings> {
+  await ensureAttendanceSchema();
+  const current = await getAttendanceSettings();
+  const next: AttendanceSettings = {
+    terminal_pin:
+      input.terminal_pin !== undefined && String(input.terminal_pin).trim().length >= 4
+        ? String(input.terminal_pin).trim()
+        : current.terminal_pin,
+    qr_refresh_seconds:
+      input.qr_refresh_seconds !== undefined
+        ? Math.min(30, Math.max(4, Math.round(Number(input.qr_refresh_seconds) || 8)))
+        : current.qr_refresh_seconds,
+    qr_token_ttl_seconds:
+      input.qr_token_ttl_seconds !== undefined
+        ? Math.min(25, Math.max(20, Math.round(Number(input.qr_token_ttl_seconds) || 22)))
+        : current.qr_token_ttl_seconds,
+    lunch_free_minutes:
+      input.lunch_free_minutes !== undefined
+        ? Math.min(180, Math.max(0, Math.round(Number(input.lunch_free_minutes))))
+        : current.lunch_free_minutes,
+    early_checkin_grace_minutes:
+      input.early_checkin_grace_minutes !== undefined
+        ? Math.min(60, Math.max(0, Math.round(Number(input.early_checkin_grace_minutes))))
+        : current.early_checkin_grace_minutes,
+    auto_sync_to_erp_attendance:
+      input.auto_sync_to_erp_attendance !== undefined
+        ? Boolean(input.auto_sync_to_erp_attendance)
+        : current.auto_sync_to_erp_attendance,
+    shop_name:
+      input.shop_name !== undefined && String(input.shop_name).trim()
+        ? String(input.shop_name).trim()
+        : current.shop_name
+  };
+
+  await pool.query(
+    `INSERT INTO app_settings (setting_key, setting_value, updated_at)
+     VALUES ($1, $2, CURRENT_TIMESTAMP)
+     ON CONFLICT (setting_key) DO UPDATE SET
+       setting_value = EXCLUDED.setting_value,
+       updated_at = CURRENT_TIMESTAMP`,
+    ['attendance_qr_settings', JSON.stringify(next)]
+  );
+  return next;
+}
+
+// ------------------------------------------------------------------
+// Terminal Device Authorization & Dynamic QR Token
+// ------------------------------------------------------------------
+export async function authorizeTerminalDevice(params: {
+  pin: string;
+  deviceId?: string;
+  deviceName?: string;
+  userAgent: string;
+  ipAddress: string;
+}) {
+  await ensureAttendanceSchema();
+  const settings = await getAttendanceSettings();
+
+  if (!safeVerifyPin(params.pin, settings.terminal_pin)) {
+    return { success: false, status: 401, error: 'رمز الأمان (PIN) غير صحيح' };
+  }
+
+  const parsedUa = parseUserAgentDetails(params.userAgent);
+  const deviceId =
+    params.deviceId && /^TRM-[A-Z0-9-]+$/i.test(params.deviceId.trim())
+      ? params.deviceId.trim()
+      : generateDeviceId();
+  const deviceName = String(params.deviceName || '').trim() || parsedUa.summary;
+
+  const res = await pool.query(
+    `INSERT INTO terminal_devices (
+      device_id, device_name, browser_info, os_info, user_agent, ip_address,
+      status, authorized_at, last_activity_at, revoked_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, 'active', NOW(), NOW(), NULL)
+    ON CONFLICT (device_id) DO UPDATE SET
+      device_name = EXCLUDED.device_name,
+      browser_info = EXCLUDED.browser_info,
+      os_info = EXCLUDED.os_info,
+      user_agent = EXCLUDED.user_agent,
+      ip_address = EXCLUDED.ip_address,
+      status = 'active',
+      authorized_at = NOW(),
+      last_activity_at = NOW(),
+      revoked_at = NULL
+    RETURNING *`,
+    [deviceId, deviceName, parsedUa.browser, parsedUa.os, params.userAgent.slice(0, 400), params.ipAddress]
+  );
+
+  const device = res.rows[0];
+  const deviceSessionToken = signDeviceSessionToken(device.device_id);
+
+  return {
+    success: true,
+    status: 200,
+    deviceSessionToken,
+    device,
+    settings: {
+      qr_refresh_seconds: settings.qr_refresh_seconds,
+      qr_token_ttl_seconds: settings.qr_token_ttl_seconds,
+      shop_name: settings.shop_name
+    }
+  };
+}
+
+export async function issueTerminalQrToken(params: {
+  deviceSessionToken: string;
+  ipAddress: string;
+}) {
+  await ensureAttendanceSchema();
+  const verified = verifyDeviceSessionToken(params.deviceSessionToken);
+  if (!verified.valid || !verified.deviceId) {
+    return {
+      success: false,
+      status: 401,
+      revoked: true,
+      error: verified.error || 'جلسة الجهاز غير صالحة — يرجى إعادة تفويض الجهاز'
+    };
+  }
+
+  const devRes = await pool.query(
+    `SELECT * FROM terminal_devices WHERE device_id = $1`,
+    [verified.deviceId]
+  );
+  const device = devRes.rows[0];
+  if (!device || device.status !== 'active') {
+    return {
+      success: false,
+      status: 401,
+      revoked: true,
+      error: 'تم إلغاء تفويض هذا الجهاز من قبل الإدارة'
+    };
+  }
+
+  await pool.query(
+    `UPDATE terminal_devices SET last_activity_at = NOW(), ip_address = COALESCE(NULLIF($2, ''), ip_address) WHERE id = $1`,
+    [device.id, params.ipAddress]
+  );
+
+  const settings = await getAttendanceSettings();
+  const signed = signQrToken(device.device_id);
+
+  return {
+    success: true,
+    status: 200,
+    token: signed.token,
+    ts: signed.ts,
+    refreshSeconds: settings.qr_refresh_seconds,
+    expiresInSeconds: settings.qr_token_ttl_seconds,
+    serverTime: Date.now(),
+    device: {
+      id: device.id,
+      device_id: device.device_id,
+      device_name: device.device_name,
+      status: device.status
+    },
+    shopName: settings.shop_name
+  };
+}
+
+export async function getTerminalDevices() {
+  await ensureAttendanceSchema();
+  const res = await pool.query(
+    `SELECT id, device_id, device_name, browser_info, os_info, user_agent, ip_address,
+            status, authorized_at, last_activity_at, revoked_at
+     FROM terminal_devices
+     ORDER BY authorized_at DESC`
+  );
+  return res.rows;
+}
+
+export async function updateTerminalDeviceStatus(id: number, data: { status?: string; device_name?: string }) {
+  await ensureAttendanceSchema();
+  const existingRes = await pool.query(`SELECT * FROM terminal_devices WHERE id = $1`, [id]);
+  const existing = existingRes.rows[0];
+  if (!existing) throw new Error('الجهاز غير موجود');
+
+  const nextStatus = data.status === 'revoked' ? 'revoked' : data.status === 'active' ? 'active' : existing.status;
+  const nextName = data.device_name !== undefined && String(data.device_name).trim()
+    ? String(data.device_name).trim()
+    : existing.device_name;
+
+  const res = await pool.query(
+    `UPDATE terminal_devices
+     SET status = $1,
+         device_name = $2,
+         revoked_at = CASE WHEN $1 = 'revoked' THEN NOW() ELSE NULL END
+     WHERE id = $3
+     RETURNING *`,
+    [nextStatus, nextName, id]
+  );
+  return res.rows[0];
+}
+
+export async function deleteTerminalDevice(id: number) {
+  await ensureAttendanceSchema();
+  const res = await pool.query(`DELETE FROM terminal_devices WHERE id = $1 RETURNING device_id`, [id]);
+  return { success: true, deleted_device_id: res.rows[0]?.device_id || null };
+}
+
+// ------------------------------------------------------------------
+// QR Verification against Cryptographic Signature + Active Device
+// ------------------------------------------------------------------
+async function verifyAndValidateQr(qrToken: string) {
+  const settings = await getAttendanceSettings();
+  const check = verifyQrToken(qrToken, settings.qr_token_ttl_seconds);
+  if (!check.valid) {
+    return { valid: false as const, error: check.error || 'رمز QR غير صالح', expired: Boolean(check.expired) };
+  }
+
+  if (check.deviceId) {
+    const devRes = await pool.query(
+      `SELECT status FROM terminal_devices WHERE device_id = $1`,
+      [check.deviceId]
+    );
+    const dev = devRes.rows[0];
+    if (!dev || dev.status !== 'active') {
+      return { valid: false as const, error: 'شاشة المحل التي أصدرت هذا الرمز ملغاة أو غير مفوضة', expired: false };
+    }
+  }
+
+  return { valid: true as const, deviceId: check.deviceId || '', ts: check.ts!, nonce: check.nonce!, settings };
+}
+
+// ------------------------------------------------------------------
+// Helper: Sync shift to ERP's existing employee_attendance table
+// ------------------------------------------------------------------
+async function syncLogToErpAttendance(logId: number) {
+  const settings = await getAttendanceSettings();
+  if (!settings.auto_sync_to_erp_attendance) return;
+
+  const logRes = await pool.query(`SELECT * FROM attendance_logs WHERE id = $1`, [logId]);
+  const log = logRes.rows[0];
+  if (!log) return;
+
+  const breaksRes = await pool.query(
+    `SELECT * FROM attendance_breaks WHERE attendance_log_id = $1 ORDER BY departed_at ASC`,
+    [logId]
+  );
+  const firstBreak = breaksRes.rows[0] || null;
+
+  const checkInStr = log.check_in_at ? getAmmanShortTime(new Date(log.check_in_at)) : '';
+  const breakOutStr = firstBreak?.departed_at ? getAmmanShortTime(new Date(firstBreak.departed_at)) : '';
+  const breakInStr = firstBreak?.returned_at ? getAmmanShortTime(new Date(firstBreak.returned_at)) : '';
+  const checkOutStr = log.check_out_at ? getAmmanShortTime(new Date(log.check_out_at)) : '';
+
+  const workHours = Math.round(((Number(log.total_shift_seconds) || 0) / 3600) * 10000) / 10000;
+  const deductibleHours = Math.round(((Number(log.deductible_break_seconds) || 0) / 3600) * 10000) / 10000;
+  const finalWorkHours = Math.round(((Number(log.net_work_seconds) || 0) / 3600) * 10000) / 10000;
+
+  const existingRes = await pool.query(
+    `SELECT id FROM employee_attendance WHERE employee_id = $1 AND work_date = $2 ORDER BY id ASC LIMIT 1`,
+    [log.employee_id, log.work_date]
+  );
+
+  if (existingRes.rows[0]?.id) {
+    await pool.query(
+      `UPDATE employee_attendance SET
+        check_in = $1,
+        break_out = $2,
+        break_in = $3,
+        check_out = $4,
+        work_hours = $5,
+        first_leave_hours = $6,
+        final_work_hours = $7,
+        notes = CASE WHEN COALESCE(notes, '') = '' THEN 'مسجل عبر نظام QR' ELSE notes END
+       WHERE id = $8`,
+      [checkInStr, breakOutStr, breakInStr, checkOutStr, workHours, deductibleHours, finalWorkHours, existingRes.rows[0].id]
+    );
+  } else {
+    await pool.query(
+      `INSERT INTO employee_attendance (
+        employee_id, work_date, check_in, break_out, break_in, check_out,
+        work_hours, first_leave_hours, final_work_hours, notes
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'مسجل عبر نظام QR')`,
+      [log.employee_id, log.work_date, checkInStr, breakOutStr, breakInStr, checkOutStr, workHours, deductibleHours, finalWorkHours]
+    );
+  }
+}
+
+// ------------------------------------------------------------------
+// Employee Helpers
+// ------------------------------------------------------------------
+export async function getAttendanceEmployeesPublic() {
+  await ensureAttendanceSchema();
+  const settings = await getAttendanceSettings();
+  const res = await pool.query(
+    `SELECT id, employee_id, name, job_title, daily_working_hours,
+            COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
+            COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
+            COALESCE(employment_status, 'على رأس عمله') AS employment_status,
+            lunch_free_minutes,
+            CASE WHEN COALESCE(TRIM(attendance_pin), '') != '' THEN TRUE ELSE FALSE END AS has_pin
+     FROM employees
+     ORDER BY id ASC`
+  );
+  return res.rows.map((e) => ({
+    ...e,
+    daily_working_hours: Number(e.daily_working_hours || 8),
+    effective_lunch_free_minutes:
+      e.lunch_free_minutes !== null && e.lunch_free_minutes !== undefined
+        ? Number(e.lunch_free_minutes)
+        : settings.lunch_free_minutes
+  }));
+}
+
+export async function loginAttendanceEmployee(employeeId: number, pin?: string) {
+  await ensureAttendanceSchema();
+  const res = await pool.query(
+    `SELECT id, employee_id, name, job_title, daily_working_hours,
+            COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
+            COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
+            attendance_pin, lunch_free_minutes
+     FROM employees WHERE id = $1`,
+    [employeeId]
+  );
+  const emp = res.rows[0];
+  if (!emp) {
+    return { success: false, status: 404, error: 'الموظف غير موجود' };
+  }
+  const requiredPin = String(emp.attendance_pin || '').trim();
+  if (requiredPin && !safeVerifyPin(String(pin || ''), requiredPin)) {
+    return { success: false, status: 401, error: 'رمز الدخول (PIN) الخاص بالموظف غير صحيح' };
+  }
+
+  const settings = await getAttendanceSettings();
+  const token = signEmployeeSessionToken(emp.id);
+  return {
+    success: true,
+    status: 200,
+    token,
+    employee: {
+      id: emp.id,
+      employee_id: emp.employee_id,
+      name: emp.name,
+      job_title: emp.job_title,
+      daily_working_hours: Number(emp.daily_working_hours || 8),
+      scheduled_arrival_time: emp.scheduled_arrival_time,
+      weekly_off_day: emp.weekly_off_day,
+      lunch_free_minutes:
+        emp.lunch_free_minutes !== null && emp.lunch_free_minutes !== undefined
+          ? Number(emp.lunch_free_minutes)
+          : settings.lunch_free_minutes
+    }
+  };
+}
+
+export async function updateEmployeeAttendanceSchedule(
+  employeeId: number,
+  data: {
+    scheduled_arrival_time?: string;
+    daily_working_hours?: number;
+    weekly_off_day?: string;
+    attendance_pin?: string;
+    lunch_free_minutes?: number | null | '';
+  }
+) {
+  await ensureAttendanceSchema();
+  const existingRes = await pool.query(`SELECT * FROM employees WHERE id = $1`, [employeeId]);
+  const emp = existingRes.rows[0];
+  if (!emp) throw new Error('الموظف غير موجود');
+
+  const arrivalTime =
+    data.scheduled_arrival_time && /^\d{2}:\d{2}$/.test(data.scheduled_arrival_time.trim())
+      ? data.scheduled_arrival_time.trim()
+      : emp.scheduled_arrival_time || '09:00';
+  const dailyHours =
+    data.daily_working_hours !== undefined && Number(data.daily_working_hours) > 0
+      ? Math.min(24, Math.max(1, Number(data.daily_working_hours)))
+      : Number(emp.daily_working_hours || 8);
+  const weeklyOff =
+    data.weekly_off_day !== undefined ? String(data.weekly_off_day).trim() : emp.weekly_off_day || 'الجمعة';
+  const pin =
+    data.attendance_pin !== undefined ? String(data.attendance_pin).trim() : emp.attendance_pin || '';
+  const lunchFree =
+    data.lunch_free_minutes === '' || data.lunch_free_minutes === null
+      ? null
+      : data.lunch_free_minutes !== undefined
+        ? Math.min(180, Math.max(0, Math.round(Number(data.lunch_free_minutes))))
+        : emp.lunch_free_minutes;
+
+  const res = await pool.query(
+    `UPDATE employees
+     SET scheduled_arrival_time = $1,
+         daily_working_hours = $2,
+         monthly_working_hours = $2 * 30,
+         weekly_off_day = $3,
+         attendance_pin = $4,
+         lunch_free_minutes = $5
+     WHERE id = $6
+     RETURNING id, employee_id, name, job_title, daily_working_hours,
+               scheduled_arrival_time, weekly_off_day, attendance_pin, lunch_free_minutes`,
+    [arrivalTime, dailyHours, weeklyOff, pin, lunchFree, employeeId]
+  );
+  return res.rows[0];
+}
+
+// ------------------------------------------------------------------
+// Enrich Attendance Log with Breaks & Remaining Free Lunch
+// ------------------------------------------------------------------
+async function enrichLog(log: any, lunchAllowanceMinutes: number) {
+  if (!log) return null;
+  const breaksRes = await pool.query(
+    `SELECT * FROM attendance_breaks WHERE attendance_log_id = $1 ORDER BY departed_at ASC`,
+    [log.id]
+  );
+  const breaks = breaksRes.rows || [];
+  const openBreak = breaks.find((b) => !b.returned_at) || null;
+  const closedDeductibleSec = breaks
+    .filter((b) => Boolean(b.returned_at))
+    .reduce((sum, b) => sum + Number(b.deductible_seconds || 0), 0);
+  const usedFreeLunchSec = breaks
+    .filter((b) => Boolean(b.returned_at) && b.break_type === 'lunch')
+    .reduce((sum, b) => sum + Number(b.free_seconds || 0), 0);
+  const lunchAllowanceSec = Math.max(0, Math.round(lunchAllowanceMinutes * 60));
+  const remainingFreeLunchSec = Math.max(0, lunchAllowanceSec - usedFreeLunchSec);
+
+  return {
+    ...log,
+    total_shift_seconds: Number(log.total_shift_seconds || 0),
+    deductible_break_seconds: Number(log.deductible_break_seconds || closedDeductibleSec || 0),
+    free_lunch_seconds: Number(log.free_lunch_seconds || usedFreeLunchSec || 0),
+    net_work_seconds: Number(log.net_work_seconds || 0),
+    closed_deductible_seconds: closedDeductibleSec,
+    lunch_allowance_seconds: lunchAllowanceSec,
+    remaining_free_lunch_seconds: remainingFreeLunchSec,
+    breaks,
+    open_break: openBreak
+  };
+}
+
+// ------------------------------------------------------------------
+// Get Complete Employee Attendance Status (Safe for Polling!)
+// ------------------------------------------------------------------
+export async function getEmployeeAttendanceStatus(employeeId: number, monthParam?: string) {
+  await ensureAttendanceSchema();
+  const settings = await getAttendanceSettings();
+  const empRes = await pool.query(
+    `SELECT id, employee_id, name, job_title, daily_working_hours,
+            COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
+            COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
+            lunch_free_minutes
+     FROM employees WHERE id = $1`,
+    [employeeId]
+  );
+  const emp = empRes.rows[0];
+  if (!emp) throw new Error('الموظف غير موجود');
+
+  const lunchMinutes =
+    emp.lunch_free_minutes !== null && emp.lunch_free_minutes !== undefined
+      ? Number(emp.lunch_free_minutes)
+      : settings.lunch_free_minutes;
+
+  const todayAmman = getAmmanDateString();
+  const targetMonth =
+    monthParam && /^\d{4}-\d{2}$/.test(monthParam) ? monthParam : getAmmanMonthString();
+
+  // 1. Check for ANY open shift (supports overnight shifts crossing midnight!)
+  const openRes = await pool.query(
+    `SELECT * FROM attendance_logs
+     WHERE employee_id = $1 AND status IN ('active', 'on_break')
+     ORDER BY check_in_at DESC
+     LIMIT 1`,
+    [employeeId]
+  );
+  const openLogRow = openRes.rows[0] || null;
+
+  // 2. Check for today's completed shift (never reactivated!)
+  const todayCompletedRes = await pool.query(
+    `SELECT * FROM attendance_logs
+     WHERE employee_id = $1 AND work_date = $2 AND status = 'completed'
+     LIMIT 1`,
+    [employeeId, todayAmman]
+  );
+  const todayCompletedRow = todayCompletedRes.rows[0] || null;
+
+  let state: 'not_checked_in' | 'active' | 'on_break' | 'completed' = 'not_checked_in';
+  let active_checkin_log: any = null;
+  let completed_log: any = null;
+  let early_checkin_status: 'none' | 'pending' | 'approved' | 'rejected' = 'none';
+  let early_checkin_request: any = null;
+
+  if (openLogRow) {
+    active_checkin_log = await enrichLog(openLogRow, lunchMinutes);
+    state = openLogRow.status === 'on_break' ? 'on_break' : 'active';
+    early_checkin_status = 'none';
+  } else if (todayCompletedRow) {
+    // Completed shift: ALWAYS keep state = completed and early_checkin_status = 'none'
+    completed_log = await enrichLog(todayCompletedRow, lunchMinutes);
+    state = 'completed';
+    active_checkin_log = null;
+    early_checkin_status = 'none';
+  } else {
+    // Check early check-in request for today only when no shift exists today
+    const earlyRes = await pool.query(
+      `SELECT * FROM early_checkin_requests
+       WHERE employee_id = $1 AND work_date = $2
+       LIMIT 1`,
+      [employeeId, todayAmman]
+    );
+    const req = earlyRes.rows[0] || null;
+    if (req && (req.status === 'pending' || req.status === 'rejected')) {
+      early_checkin_status = req.status;
+      early_checkin_request = req;
+    } else {
+      early_checkin_status = 'none';
+    }
+  }
+
+  // 3. Monthly attendance movements
+  const monthLogsRes = await pool.query(
+    `SELECT l.*,
+            COALESCE(
+              (SELECT json_agg(
+                json_build_object(
+                  'id', b.id,
+                  'break_type', b.break_type,
+                  'departed_at', b.departed_at,
+                  'returned_at', b.returned_at,
+                  'total_seconds', b.total_seconds,
+                  'free_seconds', b.free_seconds,
+                  'deductible_seconds', b.deductible_seconds
+                ) ORDER BY b.departed_at ASC
+              ) FROM attendance_breaks b WHERE b.attendance_log_id = l.id),
+              '[]'::json
+            ) AS breaks
+     FROM attendance_logs l
+     WHERE l.employee_id = $1 AND l.work_date LIKE $2
+     ORDER BY l.work_date DESC, l.check_in_at DESC`,
+    [employeeId, `${targetMonth}-%`]
+  );
+
+  const monthly_logs = monthLogsRes.rows.map((r) => ({
+    ...r,
+    total_shift_seconds: Number(r.total_shift_seconds || 0),
+    deductible_break_seconds: Number(r.deductible_break_seconds || 0),
+    free_lunch_seconds: Number(r.free_lunch_seconds || 0),
+    net_work_seconds: Number(r.net_work_seconds || 0)
+  }));
+
+  const monthly_summary = {
+    month: targetMonth,
+    total_days: monthly_logs.length,
+    completed_days: monthly_logs.filter((l) => l.status === 'completed').length,
+    total_net_seconds: monthly_logs.reduce((s, l) => s + Number(l.net_work_seconds || 0), 0),
+    total_deductible_break_seconds: monthly_logs.reduce((s, l) => s + Number(l.deductible_break_seconds || 0), 0)
+  };
+
+  return {
+    success: true,
+    serverTime: Date.now(),
+    ammanDate: todayAmman,
+    employee: {
+      id: emp.id,
+      employee_id: emp.employee_id,
+      name: emp.name,
+      job_title: emp.job_title,
+      daily_working_hours: Number(emp.daily_working_hours || 8),
+      scheduled_arrival_time: emp.scheduled_arrival_time,
+      weekly_off_day: emp.weekly_off_day,
+      lunch_free_minutes: lunchMinutes
+    },
+    state,
+    active_checkin_log,
+    completed_log,
+    early_checkin_status,
+    early_checkin_request,
+    monthly_logs,
+    monthly_summary
+  };
+}
+
+// ------------------------------------------------------------------
+// Check-In Action (POST /api/attendance/check-in)
+// ------------------------------------------------------------------
+export async function performAttendanceCheckIn(params: {
+  employeeId: number;
+  qrToken: string;
+}) {
+  await ensureAttendanceSchema();
+  const qr = await verifyAndValidateQr(params.qrToken);
+  if (!qr.valid) {
+    return { success: false, status: 400, error: qr.error, expired: qr.expired };
+  }
+
+  const empRes = await pool.query(
+    `SELECT id, employee_id, name, daily_working_hours,
+            COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time
+     FROM employees WHERE id = $1`,
+    [params.employeeId]
+  );
+  const emp = empRes.rows[0];
+  if (!emp) {
+    return { success: false, status: 404, error: 'الموظف غير موجود' };
+  }
+
+  const todayAmman = getAmmanDateString();
+
+  // Check if there is already an open shift (today or overnight)
+  const openRes = await pool.query(
+    `SELECT id, work_date, status FROM attendance_logs
+     WHERE employee_id = $1 AND status IN ('active', 'on_break')
+     LIMIT 1`,
+    [params.employeeId]
+  );
+  if (openRes.rows[0]) {
+    return { success: false, status: 409, error: 'لديك دوام نشط حالياً بالفعل — لا يمكن تسجيل دخول مكرر' };
+  }
+
+  // Check if today's shift is already completed (never overwrite completed!)
+  const completedRes = await pool.query(
+    `SELECT id FROM attendance_logs
+     WHERE employee_id = $1 AND work_date = $2 AND status = 'completed'
+     LIMIT 1`,
+    [params.employeeId, todayAmman]
+  );
+  if (completedRes.rows[0]) {
+    return { success: false, status: 409, error: 'تم تسجيل وإنهاء دوامك لهذا اليوم بالفعل' };
+  }
+
+  // Check early arrival against employee's scheduled_arrival_time in Asia/Amman
+  const nowMinutes = getAmmanMinutesFromMidnight();
+  const scheduledMinutes = parseTimeToMinutes(emp.scheduled_arrival_time);
+  const grace = Number(qr.settings.early_checkin_grace_minutes || 0);
+
+  let isEarly = false;
+  let earlyMinutes = 0;
+  if (scheduledMinutes !== null && nowMinutes < scheduledMinutes - grace) {
+    isEarly = true;
+    earlyMinutes = scheduledMinutes - nowMinutes;
+  }
+
+  if (isEarly) {
+    const reqRes = await pool.query(
+      `SELECT * FROM early_checkin_requests
+       WHERE employee_id = $1 AND work_date = $2
+       LIMIT 1`,
+      [params.employeeId, todayAmman]
+    );
+    const existingReq = reqRes.rows[0];
+
+    if (!existingReq || existingReq.status !== 'approved') {
+      const upsertedReq = await pool.query(
+        `INSERT INTO early_checkin_requests (
+          employee_id, work_date, requested_at, scheduled_arrival_time,
+          early_minutes, status, reviewed_at, qr_device_id
+        ) VALUES ($1, $2, NOW(), $3, $4, 'pending', NULL, $5)
+        ON CONFLICT (employee_id, work_date) DO UPDATE SET
+          requested_at = CASE
+            WHEN early_checkin_requests.status = 'pending' THEN early_checkin_requests.requested_at
+            ELSE NOW()
+          END,
+          scheduled_arrival_time = EXCLUDED.scheduled_arrival_time,
+          early_minutes = EXCLUDED.early_minutes,
+          status = 'pending',
+          reviewed_at = NULL,
+          qr_device_id = EXCLUDED.qr_device_id
+        RETURNING *`,
+        [params.employeeId, todayAmman, emp.scheduled_arrival_time, earlyMinutes, qr.deviceId]
+      );
+
+      const fullStatus = await getEmployeeAttendanceStatus(params.employeeId);
+      return {
+        success: false,
+        status: 200,
+        early_checkin_required: true,
+        early_checkin_status: 'pending',
+        early_checkin_request: upsertedReq.rows[0],
+        message: `حضرت مبكراً قبل موعدك المعتمد (${emp.scheduled_arrival_time}) بـ ${earlyMinutes} دقيقة. تم إرسال طلب دخول مبكر للمدير تلقائياً، وسيبدأ دوامك فور الموافقة.`,
+        attendance: fullStatus
+      };
+    }
+  }
+
+  // Safe Upsert preventing duplicate records for the same employee + work_date
+  const client = await pool.connect();
+  let createdLogId: number;
+  try {
+    await client.query('BEGIN');
+
+    const earlyReqRes = await client.query(
+      `SELECT id FROM early_checkin_requests
+       WHERE employee_id = $1 AND work_date = $2 AND status = 'approved'
+       LIMIT 1`,
+      [params.employeeId, todayAmman]
+    );
+    const earlyApprovalId = earlyReqRes.rows[0]?.id || null;
+
+    const upsertRes = await client.query(
+      `INSERT INTO attendance_logs (
+        employee_id, work_date, status, check_in_at,
+        total_shift_seconds, deductible_break_seconds, free_lunch_seconds, net_work_seconds,
+        is_early_checkin, early_approval_id, check_in_device_id, updated_at
+      ) VALUES ($1, $2, 'active', NOW(), 0, 0, 0, 0, $3, $4, $5, NOW())
+      ON CONFLICT (employee_id, work_date) DO UPDATE SET
+        status = CASE WHEN attendance_logs.status = 'completed' THEN 'completed' ELSE 'active' END,
+        check_in_at = CASE WHEN attendance_logs.status = 'completed' THEN attendance_logs.check_in_at ELSE NOW() END,
+        check_in_device_id = EXCLUDED.check_in_device_id,
+        updated_at = NOW()
+      RETURNING *`,
+      [params.employeeId, todayAmman, Boolean(earlyApprovalId), earlyApprovalId, qr.deviceId]
+    );
+
+    const logRow = upsertRes.rows[0];
+    if (logRow.status === 'completed') {
+      await client.query('ROLLBACK');
+      return { success: false, status: 409, error: 'تم إنهاء دوامك لهذا اليوم بالفعل' };
+    }
+
+    createdLogId = logRow.id;
+
+    if (earlyApprovalId) {
+      await client.query(
+        `UPDATE early_checkin_requests SET status = 'consumed' WHERE id = $1`,
+        [earlyApprovalId]
+      );
+    }
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  await syncLogToErpAttendance(createdLogId).catch((e) =>
+    console.warn('ERP attendance sync note:', e?.message)
+  );
+
+  const fullStatus = await getEmployeeAttendanceStatus(params.employeeId);
+  return {
+    success: true,
+    status: 200,
+    message: 'تم تسجيل الدخول بنجاح — نتمنى لك يوماً موفقاً!',
+    attendance: fullStatus
+  };
+}
+
+// ------------------------------------------------------------------
+// Attendance Actions: depart | return | check_out (POST /api/attendance/action)
+// ------------------------------------------------------------------
+export async function performAttendanceAction(params: {
+  employeeId: number;
+  action: 'depart' | 'return' | 'check_out';
+  breakType?: 'regular' | 'lunch';
+  qrToken?: string;
+  notes?: string;
+}) {
+  await ensureAttendanceSchema();
+
+  const { employeeId, action } = params;
+  if (!['depart', 'return', 'check_out'].includes(action)) {
+    return { success: false, status: 400, error: 'الإجراء المطلوب غير صالح' };
+  }
+
+  let verifiedDeviceId = '';
+  if (action === 'return' || action === 'check_out') {
+    const qr = await verifyAndValidateQr(params.qrToken || '');
+    if (!qr.valid) {
+      return { success: false, status: 400, error: qr.error, expired: qr.expired };
+    }
+    verifiedDeviceId = qr.deviceId;
+  }
+
+  const settings = await getAttendanceSettings();
+  const empRes = await pool.query(
+    `SELECT id, name, lunch_free_minutes FROM employees WHERE id = $1`,
+    [employeeId]
+  );
+  const emp = empRes.rows[0];
+  if (!emp) return { success: false, status: 404, error: 'الموظف غير موجود' };
+
+  const lunchFreeMinutes =
+    emp.lunch_free_minutes !== null && emp.lunch_free_minutes !== undefined
+      ? Number(emp.lunch_free_minutes)
+      : settings.lunch_free_minutes;
+  const lunchAllowanceSec = Math.max(0, Math.round(lunchFreeMinutes * 60));
+
+  const client = await pool.connect();
+  let updatedLogId: number | null = null;
+  let message = '';
+
+  try {
+    await client.query('BEGIN');
+
+    // Lock open shift row (supports overnight shifts across midnight!)
+    const logRes = await client.query(
+      `SELECT * FROM attendance_logs
+       WHERE employee_id = $1 AND status IN ('active', 'on_break')
+       ORDER BY check_in_at DESC
+       LIMIT 1
+       FOR UPDATE`,
+      [employeeId]
+    );
+    const activeLog = logRes.rows[0];
+    if (!activeLog) {
+      await client.query('ROLLBACK');
+      return { success: false, status: 409, error: 'لا يوجد دوام نشط حالياً لتنفيذ هذا الإجراء' };
+    }
+    updatedLogId = activeLog.id;
+
+    const breaksRes = await client.query(
+      `SELECT * FROM attendance_breaks WHERE attendance_log_id = $1 ORDER BY departed_at ASC`,
+      [activeLog.id]
+    );
+    const allBreaks = breaksRes.rows || [];
+    const openBreak = allBreaks.find((b) => !b.returned_at) || null;
+
+    if (action === 'depart') {
+      if (activeLog.status === 'on_break' || openBreak) {
+        await client.query('ROLLBACK');
+        return { success: false, status: 409, error: 'أنت في مغادرة مؤقتة بالفعل' };
+      }
+
+      const breakType = params.breakType === 'lunch' ? 'lunch' : 'regular';
+      await client.query(
+        `INSERT INTO attendance_breaks (
+          attendance_log_id, employee_id, break_type, departed_at, notes
+        ) VALUES ($1, $2, $3, NOW(), $4)`,
+        [activeLog.id, employeeId, breakType, String(params.notes || '').trim()]
+      );
+
+      await client.query(
+        `UPDATE attendance_logs SET status = 'on_break', updated_at = NOW() WHERE id = $1`,
+        [activeLog.id]
+      );
+
+      message =
+        breakType === 'lunch'
+          ? `تم تسجيل مغادرة غداء (مدة مجانية حتى ${lunchFreeMinutes} دقيقة)`
+          : 'تم تسجيل مغادرة استراحة عادية وتم إيقاف عداد الدوام';
+    } else if (action === 'return') {
+      if (!openBreak) {
+        await client.query('ROLLBACK');
+        return { success: false, status: 409, error: 'لا توجد مغادرة مفتوحة للعودة منها' };
+      }
+
+      const nowMs = Date.now();
+      const departedMs = new Date(openBreak.departed_at).getTime();
+      const totalSec = Math.max(0, Math.floor((nowMs - departedMs) / 1000));
+
+      const usedFreeLunchSec = allBreaks
+        .filter((b) => Boolean(b.returned_at) && b.break_type === 'lunch')
+        .reduce((sum, b) => sum + Number(b.free_seconds || 0), 0);
+
+      let freeSec = 0;
+      if (openBreak.break_type === 'lunch') {
+        const remainingFree = Math.max(0, lunchAllowanceSec - usedFreeLunchSec);
+        freeSec = Math.min(totalSec, remainingFree);
+      }
+      const deductibleSec = Math.max(0, totalSec - freeSec);
+
+      await client.query(
+        `UPDATE attendance_breaks
+         SET returned_at = NOW(),
+             total_seconds = $1,
+             free_seconds = $2,
+             deductible_seconds = $3,
+             return_device_id = $4
+         WHERE id = $5`,
+        [totalSec, freeSec, deductibleSec, verifiedDeviceId, openBreak.id]
+      );
+
+      const totalsRes = await client.query(
+        `SELECT COALESCE(SUM(deductible_seconds), 0) AS total_deductible,
+                COALESCE(SUM(free_seconds), 0) AS total_free
+         FROM attendance_breaks
+         WHERE attendance_log_id = $1`,
+        [activeLog.id]
+      );
+      const totalDeductible = Number(totalsRes.rows[0]?.total_deductible || 0);
+      const totalFree = Number(totalsRes.rows[0]?.total_free || 0);
+
+      await client.query(
+        `UPDATE attendance_logs
+         SET status = 'active',
+             deductible_break_seconds = $1,
+             free_lunch_seconds = $2,
+             updated_at = NOW()
+         WHERE id = $3`,
+        [totalDeductible, totalFree, activeLog.id]
+      );
+
+      message =
+        deductibleSec > 0
+          ? `تم تسجيل العودة من المغادرة بنجاح (الوقت المخصوم: ${Math.ceil(deductibleSec / 60)} دقيقة)`
+          : 'تم تسجيل العودة من استراحة الغداء ضمن المدة المجانية (دون أي خصم)';
+    } else if (action === 'check_out') {
+      const nowDate = new Date();
+      const nowMs = nowDate.getTime();
+
+      // Auto-close any open break at check-out time
+      if (openBreak) {
+        const departedMs = new Date(openBreak.departed_at).getTime();
+        const totalSec = Math.max(0, Math.floor((nowMs - departedMs) / 1000));
+        const usedFreeLunchSec = allBreaks
+          .filter((b) => Boolean(b.returned_at) && b.break_type === 'lunch')
+          .reduce((sum, b) => sum + Number(b.free_seconds || 0), 0);
+
+        let freeSec = 0;
+        if (openBreak.break_type === 'lunch') {
+          const remainingFree = Math.max(0, lunchAllowanceSec - usedFreeLunchSec);
+          freeSec = Math.min(totalSec, remainingFree);
+        }
+        const deductibleSec = Math.max(0, totalSec - freeSec);
+
+        await client.query(
+          `UPDATE attendance_breaks
+           SET returned_at = $1,
+               total_seconds = $2,
+               free_seconds = $3,
+               deductible_seconds = $4,
+               return_device_id = $5
+           WHERE id = $6`,
+          [nowDate.toISOString(), totalSec, freeSec, deductibleSec, verifiedDeviceId, openBreak.id]
+        );
+      }
+
+      const totalsRes = await client.query(
+        `SELECT COALESCE(SUM(deductible_seconds), 0) AS total_deductible,
+                COALESCE(SUM(free_seconds), 0) AS total_free
+         FROM attendance_breaks
+         WHERE attendance_log_id = $1`,
+        [activeLog.id]
+      );
+      const totalDeductible = Number(totalsRes.rows[0]?.total_deductible || 0);
+      const totalFree = Number(totalsRes.rows[0]?.total_free || 0);
+
+      const checkInMs = new Date(activeLog.check_in_at).getTime();
+      const totalShiftSeconds = Math.max(0, Math.floor((nowMs - checkInMs) / 1000));
+      const netWorkSeconds = Math.max(0, totalShiftSeconds - totalDeductible);
+
+      await client.query(
+        `UPDATE attendance_logs
+         SET status = 'completed',
+             check_out_at = $1,
+             total_shift_seconds = $2,
+             deductible_break_seconds = $3,
+             free_lunch_seconds = $4,
+             net_work_seconds = $5,
+             check_out_device_id = $6,
+             updated_at = NOW()
+         WHERE id = $7`,
+        [
+          nowDate.toISOString(),
+          totalShiftSeconds,
+          totalDeductible,
+          totalFree,
+          netWorkSeconds,
+          verifiedDeviceId,
+          activeLog.id
+        ]
+      );
+
+      // Reset early check-in state cleanly so polling can never reactivate a completed shift
+      await client.query(
+        `UPDATE early_checkin_requests
+         SET status = 'consumed'
+         WHERE employee_id = $1 AND work_date IN ($2, $3)`,
+        [employeeId, activeLog.work_date, getAmmanDateString(nowDate)]
+      );
+
+      message = 'تم تسجيل الخروج وإنهاء الدوام بنجاح — يعطيك العافية!';
+    }
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  if (updatedLogId) {
+    await syncLogToErpAttendance(updatedLogId).catch((e) =>
+      console.warn('ERP attendance sync note:', e?.message)
+    );
+  }
+
+  // Build updated status; if overnight check_out just finished, explicitly include completed_log
+  const fullStatus = await getEmployeeAttendanceStatus(employeeId);
+  if (action === 'check_out' && updatedLogId) {
+    const justCompletedRes = await pool.query(`SELECT * FROM attendance_logs WHERE id = $1`, [updatedLogId]);
+    const justCompleted = justCompletedRes.rows[0] ? await enrichLog(justCompletedRes.rows[0], lunchFreeMinutes) : null;
+    fullStatus.state = 'completed';
+    fullStatus.active_checkin_log = null;
+    fullStatus.early_checkin_status = 'none';
+    fullStatus.early_checkin_request = null;
+    if (justCompleted) {
+      fullStatus.completed_log = justCompleted;
+    }
+  }
+
+  return {
+    success: true,
+    status: 200,
+    message,
+    attendance: fullStatus
+  };
+}
+
+// ------------------------------------------------------------------
+// Owner Admin Panel: Overview, Early Check-In Decisions, Force Checkout
+// ------------------------------------------------------------------
+export async function getAttendanceAdminOverview() {
+  await ensureAttendanceSchema();
+  const todayAmman = getAmmanDateString();
+
+  const [settings, devices, earlyRes, empRes, todayLogsRes] = await Promise.all([
+    getAttendanceSettings(),
+    getTerminalDevices(),
+    pool.query(
+      `SELECT r.*, e.name AS employee_name, e.employee_id AS employee_code, e.job_title
+       FROM early_checkin_requests r
+       JOIN employees e ON e.id = r.employee_id
+       WHERE r.status = 'pending' OR r.work_date = $1
+       ORDER BY CASE WHEN r.status = 'pending' THEN 0 ELSE 1 END, r.requested_at DESC
+       LIMIT 50`,
+      [todayAmman]
+    ),
+    pool.query(
+      `SELECT id, employee_id, name, job_title, daily_working_hours,
+              COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
+              COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
+              COALESCE(attendance_pin, '') AS attendance_pin,
+              lunch_free_minutes,
+              COALESCE(employment_status, 'على رأس عمله') AS employment_status
+       FROM employees
+       ORDER BY id ASC`
+    ),
+    pool.query(
+      `SELECT l.*, e.name AS employee_name, e.employee_id AS employee_code, e.job_title,
+              (SELECT b.break_type FROM attendance_breaks b
+               WHERE b.attendance_log_id = l.id AND b.returned_at IS NULL
+               LIMIT 1) AS active_break_type
+       FROM attendance_logs l
+       JOIN employees e ON e.id = l.employee_id
+       WHERE l.work_date = $1 OR l.status IN ('active', 'on_break')
+       ORDER BY CASE WHEN l.status IN ('active', 'on_break') THEN 0 ELSE 1 END, l.check_in_at DESC`,
+      [todayAmman]
+    )
+  ]);
+
+  return {
+    success: true,
+    ammanDate: todayAmman,
+    serverTime: Date.now(),
+    settings,
+    devices,
+    early_requests: earlyRes.rows,
+    employees: empRes.rows.map((e) => ({
+      ...e,
+      daily_working_hours: Number(e.daily_working_hours || 8)
+    })),
+    today_logs: todayLogsRes.rows.map((l) => ({
+      ...l,
+      total_shift_seconds: Number(l.total_shift_seconds || 0),
+      deductible_break_seconds: Number(l.deductible_break_seconds || 0),
+      net_work_seconds: Number(l.net_work_seconds || 0)
+    }))
+  };
+}
+
+export async function decideEarlyCheckInRequest(requestId: number, decision: 'approve' | 'reject') {
+  await ensureAttendanceSchema();
+  const client = await pool.connect();
+  let startedLogId: number | null = null;
+
+  try {
+    await client.query('BEGIN');
+
+    const reqRes = await client.query(
+      `SELECT * FROM early_checkin_requests WHERE id = $1 FOR UPDATE`,
+      [requestId]
+    );
+    const req = reqRes.rows[0];
+    if (!req) {
+      await client.query('ROLLBACK');
+      return { success: false, status: 404, error: 'طلب الدخول المبكر غير موجود' };
+    }
+
+    if (decision === 'reject') {
+      await client.query(
+        `UPDATE early_checkin_requests SET status = 'rejected', reviewed_at = NOW() WHERE id = $1`,
+        [requestId]
+      );
+      await client.query('COMMIT');
+      return { success: true, status: 200, message: 'تم رفض طلب الدخول المبكر' };
+    }
+
+    // Approve & immediately start the employee's shift automatically!
+    const existingLogRes = await client.query(
+      `SELECT id, status FROM attendance_logs WHERE employee_id = $1 AND work_date = $2`,
+      [req.employee_id, req.work_date]
+    );
+    const existingLog = existingLogRes.rows[0];
+    if (existingLog?.status === 'completed') {
+      await client.query(
+        `UPDATE early_checkin_requests SET status = 'consumed', reviewed_at = NOW() WHERE id = $1`,
+        [requestId]
+      );
+      await client.query('COMMIT');
+      return { success: false, status: 409, error: 'دوام الموظف لهذا اليوم مكتمل بالفعل ولا يمكن إعادة تفعيله' };
+    }
+
+    const upsertRes = await client.query(
+      `INSERT INTO attendance_logs (
+        employee_id, work_date, status, check_in_at,
+        total_shift_seconds, deductible_break_seconds, free_lunch_seconds, net_work_seconds,
+        is_early_checkin, early_approval_id, check_in_device_id, updated_at
+      ) VALUES ($1, $2, 'active', NOW(), 0, 0, 0, 0, TRUE, $3, $4, NOW())
+      ON CONFLICT (employee_id, work_date) DO UPDATE SET
+        status = CASE WHEN attendance_logs.status = 'completed' THEN 'completed' ELSE 'active' END,
+        is_early_checkin = TRUE,
+        early_approval_id = EXCLUDED.early_approval_id,
+        updated_at = NOW()
+      RETURNING id`,
+      [req.employee_id, req.work_date, requestId, req.qr_device_id || '']
+    );
+    startedLogId = upsertRes.rows[0]?.id || null;
+
+    await client.query(
+      `UPDATE early_checkin_requests SET status = 'approved', reviewed_at = NOW() WHERE id = $1`,
+      [requestId]
+    );
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  if (startedLogId) {
+    await syncLogToErpAttendance(startedLogId).catch((e) =>
+      console.warn('ERP attendance sync note:', e?.message)
+    );
+  }
+
+  return {
+    success: true,
+    status: 200,
+    message: 'تمت الموافقة على الدخول المبكر وبدأ دوام الموظف تلقائياً'
+  };
+}
+
+export async function adminForceCheckoutLog(logId: number) {
+  await ensureAttendanceSchema();
+  const settings = await getAttendanceSettings();
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+    const logRes = await client.query(
+      `SELECT l.*, e.lunch_free_minutes FROM attendance_logs l
+       JOIN employees e ON e.id = l.employee_id
+       WHERE l.id = $1 FOR UPDATE`,
+      [logId]
+    );
+    const log = logRes.rows[0];
+    if (!log) {
+      await client.query('ROLLBACK');
+      return { success: false, status: 404, error: 'السجل غير موجود' };
+    }
+    if (log.status === 'completed') {
+      await client.query('ROLLBACK');
+      return { success: false, status: 409, error: 'هذا الدوام مكتمل بالفعل' };
+    }
+
+    const lunchMinutes =
+      log.lunch_free_minutes !== null && log.lunch_free_minutes !== undefined
+        ? Number(log.lunch_free_minutes)
+        : settings.lunch_free_minutes;
+    const lunchAllowanceSec = Math.max(0, Math.round(lunchMinutes * 60));
+
+    const nowDate = new Date();
+    const nowMs = nowDate.getTime();
+
+    const breaksRes = await client.query(
+      `SELECT * FROM attendance_breaks WHERE attendance_log_id = $1 ORDER BY departed_at ASC`,
+      [logId]
+    );
+    const allBreaks = breaksRes.rows || [];
+    const openBreak = allBreaks.find((b) => !b.returned_at) || null;
+    if (openBreak) {
+      const totalSec = Math.max(0, Math.floor((nowMs - new Date(openBreak.departed_at).getTime()) / 1000));
+      const usedFree = allBreaks
+        .filter((b) => Boolean(b.returned_at) && b.break_type === 'lunch')
+        .reduce((s, b) => s + Number(b.free_seconds || 0), 0);
+      const freeSec = openBreak.break_type === 'lunch' ? Math.min(totalSec, Math.max(0, lunchAllowanceSec - usedFree)) : 0;
+      const deductibleSec = Math.max(0, totalSec - freeSec);
+      await client.query(
+        `UPDATE attendance_breaks SET returned_at = $1, total_seconds = $2, free_seconds = $3, deductible_seconds = $4 WHERE id = $5`,
+        [nowDate.toISOString(), totalSec, freeSec, deductibleSec, openBreak.id]
+      );
+    }
+
+    const totalsRes = await client.query(
+      `SELECT COALESCE(SUM(deductible_seconds), 0) AS total_deductible,
+              COALESCE(SUM(free_seconds), 0) AS total_free
+       FROM attendance_breaks WHERE attendance_log_id = $1`,
+      [logId]
+    );
+    const totalDeductible = Number(totalsRes.rows[0]?.total_deductible || 0);
+    const totalFree = Number(totalsRes.rows[0]?.total_free || 0);
+    const totalShiftSeconds = Math.max(0, Math.floor((nowMs - new Date(log.check_in_at).getTime()) / 1000));
+    const netWorkSeconds = Math.max(0, totalShiftSeconds - totalDeductible);
+
+    await client.query(
+      `UPDATE attendance_logs
+       SET status = 'completed',
+           check_out_at = $1,
+           total_shift_seconds = $2,
+           deductible_break_seconds = $3,
+           free_lunch_seconds = $4,
+           net_work_seconds = $5,
+           notes = TRIM(BOTH ' ' FROM CONCAT(COALESCE(notes, ''), ' [إنهاء إداري]')),
+           updated_at = NOW()
+       WHERE id = $6`,
+      [nowDate.toISOString(), totalShiftSeconds, totalDeductible, totalFree, netWorkSeconds, logId]
+    );
+
+    await client.query(
+      `UPDATE early_checkin_requests SET status = 'consumed' WHERE employee_id = $1 AND work_date IN ($2, $3)`,
+      [log.employee_id, log.work_date, getAmmanDateString(nowDate)]
+    );
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  await syncLogToErpAttendance(logId).catch(() => {});
+  return { success: true, status: 200, message: 'تم إنهاء الشفت إدارياً بنجاح' };
+}

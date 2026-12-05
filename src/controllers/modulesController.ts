@@ -5697,6 +5697,9 @@ window.showSettingsSection = function(secId, btnEl) {
   if (secId === 'sec_expenses' && typeof window.renderExpenseSettingsTables === 'function') {
     window.renderExpenseSettingsTables();
   }
+  if (secId === 'sec_attendance_qr') {
+    window.dispatchEvent(new CustomEvent('attendance-settings-opened'));
+  }
   if (secId === 'sec_daily_sales') {
     const activeBranch = document.querySelector('.daily-settings-branch-panel.active') || document.getElementById('branch_daily_sales_fields');
     if (activeBranch && typeof (window as any).showDailySettingsBranch === 'function') {

@@ -1,0 +1,139 @@
+export const AMMAN_TIMEZONE = 'Asia/Amman';
+
+function getAmmanParts(date: Date = new Date()) {
+  const formatter = new Intl.DateTimeFormat('en-GB', {
+    timeZone: AMMAN_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23'
+  });
+  const parts = formatter.formatToParts(date);
+  const map: Record<string, string> = {};
+  for (const p of parts) {
+    if (p.type !== 'literal') map[p.type] = p.value;
+  }
+  return {
+    year: map.year || '2026',
+    month: map.month || '01',
+    day: map.day || '01',
+    hour: map.hour === '24' ? '00' : (map.hour || '00'),
+    minute: map.minute || '00',
+    second: map.second || '00'
+  };
+}
+
+export function getAmmanDateString(date: Date = new Date()): string {
+  const p = getAmmanParts(date);
+  return `${p.year}-${p.month}-${p.day}`;
+}
+
+export function getAmmanMonthString(date: Date = new Date()): string {
+  const p = getAmmanParts(date);
+  return `${p.year}-${p.month}`;
+}
+
+export function getAmmanTimeString(date: Date = new Date()): string {
+  const p = getAmmanParts(date);
+  return `${p.hour}:${p.minute}:${p.second}`;
+}
+
+export function getAmmanShortTime(date: Date = new Date()): string {
+  const p = getAmmanParts(date);
+  return `${p.hour}:${p.minute}`;
+}
+
+export function getAmmanMinutesFromMidnight(date: Date = new Date()): number {
+  const p = getAmmanParts(date);
+  return parseInt(p.hour, 10) * 60 + parseInt(p.minute, 10);
+}
+
+export function parseTimeToMinutes(hhmm: string | null | undefined): number | null {
+  if (!hhmm) return null;
+  const match = String(hhmm).trim().match(/^(\d{1,2}):(\d{2})/);
+  if (!match) return null;
+  const h = parseInt(match[1], 10);
+  const m = parseInt(match[2], 10);
+  if (Number.isNaN(h) || Number.isNaN(m) || h < 0 || h > 23 || m < 0 || m > 59) return null;
+  return h * 60 + m;
+}
+
+export function getAmmanDayNameAr(date: Date = new Date()): string {
+  return new Intl.DateTimeFormat('ar-JO', {
+    timeZone: AMMAN_TIMEZONE,
+    weekday: 'long'
+  }).format(date);
+}
+
+export function formatAmmanFullDateAr(date: Date = new Date()): string {
+  return new Intl.DateTimeFormat('ar-JO', {
+    timeZone: AMMAN_TIMEZONE,
+    weekday: 'long',
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric'
+  }).format(date);
+}
+
+export function formatAmmanTime12Ar(input: string | Date | null | undefined): string {
+  if (!input) return '—';
+  const d = input instanceof Date ? input : new Date(input);
+  if (Number.isNaN(d.getTime())) return '—';
+  return new Intl.DateTimeFormat('ar-JO', {
+    timeZone: AMMAN_TIMEZONE,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: true
+  }).format(d);
+}
+
+export function formatAmmanShortTime12Ar(input: string | Date | null | undefined): string {
+  if (!input) return '—';
+  const d = input instanceof Date ? input : new Date(input);
+  if (Number.isNaN(d.getTime())) return '—';
+  return new Intl.DateTimeFormat('ar-JO', {
+    timeZone: AMMAN_TIMEZONE,
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true
+  }).format(d);
+}
+
+export function formatAmmanDateTimeAr(input: string | Date | null | undefined): string {
+  if (!input) return '—';
+  const d = input instanceof Date ? input : new Date(input);
+  if (Number.isNaN(d.getTime())) return '—';
+  return new Intl.DateTimeFormat('ar-JO', {
+    timeZone: AMMAN_TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true
+  }).format(d);
+}
+
+export function formatSecondsHMS(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const hours = Math.floor(safe / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  const seconds = safe % 60;
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+export function formatSecondsHoursMinutesAr(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const hours = Math.floor(safe / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  if (hours === 0 && minutes === 0) {
+    return `${safe} ث`;
+  }
+  if (hours === 0) return `${minutes} د`;
+  if (minutes === 0) return `${hours} س`;
+  return `${hours} س ${minutes} د`;
+}

@@ -5617,4 +5617,5 @@ const db = {
   deleteSoldItemsMovement
 };
 
+export { pool, initSchema, withTransaction };
 export default db;

@@ -1,0 +1,1104 @@
+'use client';
+
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  formatAmmanDateTimeAr,
+  formatAmmanShortTime12Ar,
+  formatSecondsHoursMinutesAr
+} from '@/lib/ammanTime';
+import { broadcastTerminalRevocation } from '@/lib/terminalSync';
+
+interface AttendanceSettings {
+  terminal_pin: string;
+  qr_refresh_seconds: number;
+  qr_token_ttl_seconds: number;
+  lunch_free_minutes: number;
+  early_checkin_grace_minutes: number;
+  auto_sync_to_erp_attendance: boolean;
+  shop_name: string;
+}
+
+interface TerminalDevice {
+  id: number;
+  device_id: string;
+  device_name: string;
+  browser_info: string;
+  os_info: string;
+  ip_address: string;
+  status: 'active' | 'revoked';
+  authorized_at: string;
+  last_activity_at: string;
+  revoked_at: string | null;
+}
+
+interface EarlyRequest {
+  id: number;
+  employee_id: number;
+  employee_name: string;
+  employee_code: string;
+  job_title: string;
+  work_date: string;
+  requested_at: string;
+  scheduled_arrival_time: string;
+  early_minutes: number;
+  status: 'pending' | 'approved' | 'rejected' | 'consumed';
+}
+
+interface EmployeeScheduleRow {
+  id: number;
+  employee_id: string;
+  name: string;
+  job_title: string;
+  daily_working_hours: number;
+  scheduled_arrival_time: string;
+  weekly_off_day: string;
+  attendance_pin: string;
+  lunch_free_minutes: number | null;
+}
+
+interface TodayLogRow {
+  id: number;
+  employee_id: number;
+  employee_name: string;
+  employee_code: string;
+  work_date: string;
+  status: 'active' | 'on_break' | 'completed';
+  active_break_type?: 'regular' | 'lunch' | null;
+  check_in_at: string;
+  check_out_at: string | null;
+  total_shift_seconds: number;
+  deductible_break_seconds: number;
+  net_work_seconds: number;
+  is_early_checkin?: boolean;
+}
+
+const WEEKDAYS_AR = ['الجمعة', 'السبت', 'الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'بدون'];
+
+function notifyToast(msg: string) {
+  if (typeof window !== 'undefined' && typeof (window as any).showToast === 'function') {
+    (window as any).showToast(msg);
+  }
+}
+
+export default function AttendanceSettingsPanel() {
+  const [subTab, setSubTab] = useState<'general' | 'devices' | 'early' | 'schedules' | 'live'>('general');
+  const [loading, setLoading] = useState(true);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [savingEmpId, setSavingEmpId] = useState<number | null>(null);
+  const [busyKey, setBusyKey] = useState<string>('');
+  const [showPin, setShowPin] = useState(false);
+  const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const [settings, setSettings] = useState<AttendanceSettings>({
+    terminal_pin: '1234',
+    qr_refresh_seconds: 8,
+    qr_token_ttl_seconds: 22,
+    lunch_free_minutes: 30,
+    early_checkin_grace_minutes: 0,
+    auto_sync_to_erp_attendance: true,
+    shop_name: 'نديم للحسابات'
+  });
+
+  const [devices, setDevices] = useState<TerminalDevice[]>([]);
+  const [earlyRequests, setEarlyRequests] = useState<EarlyRequest[]>([]);
+  const [employees, setEmployees] = useState<EmployeeScheduleRow[]>([]);
+  const [todayLogs, setTodayLogs] = useState<TodayLogRow[]>([]);
+  const [originUrl, setOriginUrl] = useState('');
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      setOriginUrl(window.location.origin);
+    }
+  }, []);
+
+  const loadOverview = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
+    try {
+      const res = await fetch('/api/attendance/admin/overview', { cache: 'no-store' });
+      const data = await res.json();
+      if (res.ok && data?.success) {
+        if (data.settings) setSettings(data.settings);
+        setDevices(Array.isArray(data.devices) ? data.devices : []);
+        setEarlyRequests(Array.isArray(data.early_requests) ? data.early_requests : []);
+        setEmployees(Array.isArray(data.employees) ? data.employees : []);
+        setTodayLogs(Array.isArray(data.today_logs) ? data.today_logs : []);
+      }
+    } catch {
+    } finally {
+      if (!silent) setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadOverview(false);
+    const onOpened = () => loadOverview(true);
+    window.addEventListener('attendance-settings-opened', onOpened);
+
+    // Light polling for live early check-in requests & device activity
+    const poll = window.setInterval(() => {
+      const panel = document.getElementById('sec_attendance_qr');
+      if (panel?.classList.contains('active') && document.visibilityState === 'visible') {
+        loadOverview(true);
+      }
+    }, 6000);
+
+    return () => {
+      window.removeEventListener('attendance-settings-opened', onOpened);
+      window.clearInterval(poll);
+    };
+  }, [loadOverview]);
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (settings.terminal_pin.trim().length < 4) {
+      setBanner({ type: 'error', text: 'يجب أن يكون رمز الأمان (PIN) 4 أرقام أو أحرف على الأقل' });
+      return;
+    }
+    setSavingSettings(true);
+    setBanner(null);
+    try {
+      const res = await fetch('/api/attendance/admin/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(settings)
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        setBanner({ type: 'error', text: data?.error || 'تعذر حفظ الإعدادات' });
+        return;
+      }
+      setSettings(data.settings);
+      setBanner({ type: 'success', text: 'تم حفظ إعدادات نظام الحضور والانصراف (QR) بنجاح' });
+      notifyToast('تم حفظ إعدادات نظام الحضور والانصراف (QR)');
+    } catch {
+      setBanner({ type: 'error', text: 'حدث خطأ في الاتصال بالخادم' });
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleToggleDevice = async (dev: TerminalDevice) => {
+    const nextStatus = dev.status === 'active' ? 'revoked' : 'active';
+    setBusyKey(`dev-${dev.id}`);
+    setBanner(null);
+    try {
+      const res = await fetch(`/api/terminal/devices/${dev.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: nextStatus })
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        setBanner({ type: 'error', text: data?.error || 'تعذر تحديث حالة الجهاز' });
+        return;
+      }
+
+      if (nextStatus === 'revoked') {
+        // Instant sync to lock /terminal via BroadcastChannel + storage event!
+        broadcastTerminalRevocation({
+          type: 'REVOKED',
+          deviceId: dev.device_id,
+          reason: 'تم إلغاء تفويض هذا الجهاز فوراً من صفحة إعدادات المالك'
+        });
+        notifyToast(`تم إلغاء تفويض الجهاز ${dev.device_id} وقفل شاشته فوراً`);
+      } else {
+        notifyToast(`تم إعادة تفعيل الجهاز ${dev.device_id}`);
+      }
+      await loadOverview(true);
+    } catch {
+      setBanner({ type: 'error', text: 'تعذر تحديث حالة الجهاز' });
+    } finally {
+      setBusyKey('');
+    }
+  };
+
+  const handleDeleteDevice = async (dev: TerminalDevice) => {
+    if (!window.confirm(`هل أنت متأكد من حذف الجهاز "${dev.device_name}" (${dev.device_id}) نهائياً؟`)) return;
+    setBusyKey(`del-${dev.id}`);
+    setBanner(null);
+    try {
+      const res = await fetch(`/api/terminal/devices/${dev.id}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (res.ok && data?.success) {
+        broadcastTerminalRevocation({
+          type: 'DELETED',
+          deviceId: dev.device_id,
+          reason: 'تم حذف هذا الجهاز من قائمة الأجهزة المفوضة — تم قفل الشاشة فوراً'
+        });
+        notifyToast('تم حذف الجهاز وإغلاق جلسته فوراً');
+        await loadOverview(true);
+      }
+    } finally {
+      setBusyKey('');
+    }
+  };
+
+  const handleEarlyDecision = async (req: EarlyRequest, decision: 'approve' | 'reject') => {
+    setBusyKey(`early-${req.id}`);
+    setBanner(null);
+    try {
+      const res = await fetch(`/api/attendance/admin/early-requests/${req.id}/decision`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision })
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        setBanner({ type: 'error', text: data?.error || 'تعذر تنفيذ القرار' });
+        return;
+      }
+      setBanner({ type: 'success', text: data.message });
+      notifyToast(data.message);
+      await loadOverview(true);
+    } catch {
+      setBanner({ type: 'error', text: 'تعذر الاتصال بالخادم' });
+    } finally {
+      setBusyKey('');
+    }
+  };
+
+  const handleEmpFieldChange = (id: number, field: keyof EmployeeScheduleRow, value: any) => {
+    setEmployees((prev) =>
+      prev.map((row) => (row.id === id ? { ...row, [field]: value } : row))
+    );
+  };
+
+  const handleSaveEmployeeSchedule = async (emp: EmployeeScheduleRow) => {
+    setSavingEmpId(emp.id);
+    setBanner(null);
+    try {
+      const res = await fetch(`/api/attendance/admin/employees/${emp.id}/schedule`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          scheduled_arrival_time: emp.scheduled_arrival_time,
+          daily_working_hours: Number(emp.daily_working_hours || 8),
+          weekly_off_day: emp.weekly_off_day,
+          attendance_pin: emp.attendance_pin,
+          lunch_free_minutes:
+            emp.lunch_free_minutes === null || (emp.lunch_free_minutes as any) === ''
+              ? null
+              : Number(emp.lunch_free_minutes)
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        setBanner({ type: 'error', text: data?.error || 'تعذر حفظ إعدادات الموظف' });
+        return;
+      }
+      notifyToast(`تم حفظ جدول دوام الموظف ${emp.name}`);
+      setBanner({ type: 'success', text: `تم حفظ إعدادات دوام الموظف "${emp.name}" بنجاح` });
+    } catch {
+      setBanner({ type: 'error', text: 'تعذر حفظ إعدادات الموظف' });
+    } finally {
+      setSavingEmpId(null);
+    }
+  };
+
+  const handleForceCheckout = async (log: TodayLogRow) => {
+    if (!window.confirm(`هل تريد إنهاء شفت الموظف "${log.employee_name}" إدارياً الآن؟`)) return;
+    setBusyKey(`force-${log.id}`);
+    try {
+      const res = await fetch(`/api/attendance/admin/logs/${log.id}/force-checkout`, { method: 'POST' });
+      const data = await res.json();
+      if (res.ok && data?.success) {
+        notifyToast(data.message);
+        await loadOverview(true);
+      } else {
+        setBanner({ type: 'error', text: data?.error || 'تعذر إنهاء الشفت' });
+      }
+    } finally {
+      setBusyKey('');
+    }
+  };
+
+  const copyUrl = (path: string, label: string) => {
+    const full = `${originUrl || window.location.origin}${path}`;
+    navigator.clipboard?.writeText(full);
+    notifyToast(`تم نسخ رابط ${label}`);
+  };
+
+  const pendingEarlyCount = earlyRequests.filter((r) => r.status === 'pending').length;
+  const activeDevicesCount = devices.filter((d) => d.status === 'active').length;
+  const activeShiftsCount = todayLogs.filter((l) => l.status === 'active' || l.status === 'on_break').length;
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+      {/* Top Header Banner with Quick Links to /terminal & /employee/attendance */}
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          flexWrap: 'wrap',
+          gap: '0.75rem',
+          background: 'linear-gradient(135deg, #eef6ff 0%, #f0fdf4 100%)',
+          padding: '0.9rem 1.1rem',
+          borderRadius: 10,
+          border: '1px solid #bfdbfe'
+        }}
+      >
+        <div>
+          <h3 style={{ fontSize: '1rem', fontWeight: 800, color: '#1e3a5f', marginBottom: 3 }}>
+            🛡️ لوحة تحكم المالك — نظام الحضور والانصراف الذكي عبر QR
+          </h3>
+          <p style={{ fontSize: '0.82rem', color: '#475569', margin: 0 }}>
+            التحكم الكامل بشاشة المحل، الأجهزة المفوضة، رمز PIN، استراحة الغداء، موافقات الدخول المبكر، وجداول الموظفين.
+          </p>
+        </div>
+
+        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+          <a
+            href="/terminal"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn btn-primary btn-sm"
+            style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+          >
+            🖥️ فتح شاشة المحل (/terminal)
+          </a>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => copyUrl('/terminal', 'شاشة المحل')}
+          >
+            📋 نسخ رابط الشاشة
+          </button>
+          <a
+            href="/employee/attendance"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn btn-primary btn-sm"
+            style={{
+              textDecoration: 'none',
+              background: '#059669',
+              borderColor: '#047857',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5
+            }}
+          >
+            📱 صفحة دوام الموظفين
+          </a>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => copyUrl('/employee/attendance', 'دوام الموظفين')}
+          >
+            📋 نسخ رابط الموظفين
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => loadOverview(false)}
+          >
+            🔄 تحديث
+          </button>
+        </div>
+      </div>
+
+      {/* Urgent Pending Early Check-In Alert Strip (always visible if pending > 0) */}
+      {pendingEarlyCount > 0 && subTab !== 'early' && (
+        <div
+          style={{
+            background: '#fffbeb',
+            border: '1.5px solid #f59e0b',
+            borderRadius: 10,
+            padding: '0.75rem 1rem',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '0.5rem'
+          }}
+        >
+          <div style={{ fontWeight: 800, color: '#92400e', fontSize: '0.88rem' }}>
+            🔔 يوجد ({pendingEarlyCount}) طلب دخول مبكر بانتظار موافقتك الآن!
+          </div>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            style={{ background: '#d97706', borderColor: '#b45309' }}
+            onClick={() => setSubTab('early')}
+          >
+            مراجعة الطلبات والموافقة الآن ⬅️
+          </button>
+        </div>
+      )}
+
+      {/* Sub-navigation Pills inside Attendance Settings */}
+      <div
+        style={{
+          display: 'flex',
+          gap: '0.5rem',
+          flexWrap: 'wrap',
+          borderBottom: '2px solid #e2e8f0',
+          paddingBottom: '0.75rem'
+        }}
+      >
+        {[
+          { id: 'general', label: '⚙️ الإعدادات العامة ورمز PIN', color: '#1e3a5f' },
+          { id: 'devices', label: `🖥️ الأجهزة المفوضة (${activeDevicesCount}/${devices.length})`, color: '#2563eb' },
+          {
+            id: 'early',
+            label: `⏳ طلبات الدخول المبكر${pendingEarlyCount > 0 ? ` (${pendingEarlyCount} معلق)` : ''}`,
+            color: pendingEarlyCount > 0 ? '#d97706' : '#0f766e'
+          },
+          { id: 'schedules', label: `👥 جداول ومواعيد الموظفين (${employees.length})`, color: '#059669' },
+          { id: 'live', label: `📡 مراقبة دوام اليوم (${activeShiftsCount} نشط)`, color: '#7c3aed' }
+        ].map((tab) => {
+          const isActive = subTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setSubTab(tab.id as any)}
+              style={{
+                padding: '0.5rem 1rem',
+                borderRadius: 7,
+                fontWeight: 700,
+                fontSize: '0.85rem',
+                cursor: 'pointer',
+                border: `1.5px solid ${tab.color}`,
+                background: isActive ? tab.color : '#ffffff',
+                color: isActive ? '#ffffff' : tab.color,
+                transition: 'all 0.15s'
+              }}
+            >
+              {tab.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {banner && (
+        <div
+          style={{
+            padding: '0.7rem 1rem',
+            borderRadius: 8,
+            fontWeight: 700,
+            fontSize: '0.85rem',
+            background: banner.type === 'success' ? '#ecfdf5' : '#fef2f2',
+            border: `1px solid ${banner.type === 'success' ? '#6ee7b7' : '#fca5a5'}`,
+            color: banner.type === 'success' ? '#065f46' : '#991b1b'
+          }}
+        >
+          {banner.type === 'success' ? '✅ ' : '❌ '}
+          {banner.text}
+        </div>
+      )}
+
+      {loading ? (
+        <div style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+          جاري تحميل بيانات نظام الحضور والانصراف...
+        </div>
+      ) : (
+        <>
+          {/* 1. General Settings & PIN */}
+          {subTab === 'general' && (
+            <form onSubmit={handleSaveSettings} className="card" style={{ marginBottom: 0 }}>
+              <div className="card-header mod-header-light">
+                <span className="card-title">⚙️ إعدادات شاشة الـ QR وسياسة الدوام والمغادرات</span>
+              </div>
+              <div style={{ padding: '1.15rem', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
+                    gap: '1rem'
+                  }}
+                >
+                  <div>
+                    <label style={{ display: 'block', fontWeight: 700, fontSize: '0.82rem', color: '#334155', marginBottom: 4 }}>
+                      رمز الأمان (PIN) لتفويض شاشة المحل (/terminal):
+                    </label>
+                    <div style={{ display: 'flex', gap: '0.35rem' }}>
+                      <input
+                        type={showPin ? 'text' : 'password'}
+                        className="form-input"
+                        value={settings.terminal_pin}
+                        onChange={(e) => setSettings({ ...settings, terminal_pin: e.target.value })}
+                        required
+                        minLength={4}
+                        style={{ fontWeight: 800, textAlign: 'center', letterSpacing: showPin ? '0.1rem' : '0.25rem' }}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => setShowPin((v) => !v)}
+                      >
+                        {showPin ? 'إخفاء' : 'إظهار'}
+                      </button>
+                    </div>
+                    <span style={{ fontSize: '0.72rem', color: '#64748b' }}>
+                      يُدخله المالك مرة واحدة على كل شاشة محل لتفويضها (الافتراضي: 1234).
+                    </span>
+                  </div>
+
+                  <div>
+                    <label style={{ display: 'block', fontWeight: 700, fontSize: '0.82rem', color: '#334155', marginBottom: 4 }}>
+                      مدة تجديد رمز QR على الشاشة (بالثواني):
+                    </label>
+                    <input
+                      type="number"
+                      min={4}
+                      max={30}
+                      className="form-input"
+                      value={settings.qr_refresh_seconds}
+                      onChange={(e) => setSettings({ ...settings, qr_refresh_seconds: Number(e.target.value) })}
+                      style={{ textAlign: 'center', fontWeight: 700 }}
+                    />
+                    <span style={{ fontSize: '0.72rem', color: '#64748b' }}>الموصى به: 8 ثوانٍ</span>
+                  </div>
+
+                  <div>
+                    <label style={{ display: 'block', fontWeight: 700, fontSize: '0.82rem', color: '#334155', marginBottom: 4 }}>
+                      صلاحية التحقق الأمنية لرمز QR (20 - 25 ثانية):
+                    </label>
+                    <input
+                      type="number"
+                      min={20}
+                      max={25}
+                      className="form-input"
+                      value={settings.qr_token_ttl_seconds}
+                      onChange={(e) => setSettings({ ...settings, qr_token_ttl_seconds: Number(e.target.value) })}
+                      style={{ textAlign: 'center', fontWeight: 700 }}
+                    />
+                    <span style={{ fontSize: '0.72rem', color: '#64748b' }}>لمنع تصوير الرمز وإرساله عبر واتساب</span>
+                  </div>
+
+                  <div>
+                    <label style={{ display: 'block', fontWeight: 700, fontSize: '0.82rem', color: '#0369a1', marginBottom: 4 }}>
+                      مدة استراحة الغداء المجانية (بالدقائق):
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={180}
+                      className="form-input"
+                      value={settings.lunch_free_minutes}
+                      onChange={(e) => setSettings({ ...settings, lunch_free_minutes: Number(e.target.value) })}
+                      style={{ textAlign: 'center', fontWeight: 800, borderColor: '#7dd3fc' }}
+                    />
+                    <span style={{ fontSize: '0.72rem', color: '#0369a1' }}>
+                      يبقى الدوام شغالاً دون خصم خلالها، وما يتجاوزها يُخصم فقط.
+                    </span>
+                  </div>
+
+                  <div>
+                    <label style={{ display: 'block', fontWeight: 700, fontSize: '0.82rem', color: '#334155', marginBottom: 4 }}>
+                      فترة السماح قبل موعد الوصول (بالدقائق):
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={60}
+                      className="form-input"
+                      value={settings.early_checkin_grace_minutes}
+                      onChange={(e) =>
+                        setSettings({ ...settings, early_checkin_grace_minutes: Number(e.target.value) })
+                      }
+                      style={{ textAlign: 'center', fontWeight: 700 }}
+                    />
+                    <span style={{ fontSize: '0.72rem', color: '#64748b' }}>
+                      0 = أي حضور قبل الموعد يتطلب موافقة المدير للدخول المبكر.
+                    </span>
+                  </div>
+
+                  <div>
+                    <label style={{ display: 'block', fontWeight: 700, fontSize: '0.82rem', color: '#334155', marginBottom: 4 }}>
+                      اسم المنشأة الظاهر على شاشة المحل:
+                    </label>
+                    <input
+                      type="text"
+                      className="form-input"
+                      value={settings.shop_name}
+                      onChange={(e) => setSettings({ ...settings, shop_name: e.target.value })}
+                      style={{ fontWeight: 700 }}
+                    />
+                  </div>
+                </div>
+
+                <label
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '0.6rem',
+                    fontSize: '0.86rem',
+                    fontWeight: 700,
+                    color: '#1e293b',
+                    background: '#f8fafc',
+                    padding: '0.7rem 0.9rem',
+                    borderRadius: 8,
+                    border: '1px solid #e2e8f0',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={settings.auto_sync_to_erp_attendance}
+                    onChange={(e) =>
+                      setSettings({ ...settings, auto_sync_to_erp_attendance: e.target.checked })
+                    }
+                    style={{ width: 18, height: 18 }}
+                  />
+                  مزامنة حركات الدوام تلقائياً مع جدول دوام الموظفين ورواتبهم داخل النظام المحاسبي
+                </label>
+
+                <div>
+                  <button type="submit" disabled={savingSettings} className="btn btn-primary">
+                    {savingSettings ? 'جاري الحفظ...' : '💾 حفظ جميع إعدادات نظام الحضور (QR)'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
+
+          {/* 2. Authorized Terminal Devices Management (/api/terminal/devices) */}
+          {subTab === 'devices' && (
+            <div className="card" style={{ marginBottom: 0 }}>
+              <div className="card-header">
+                <span className="card-title">🖥️ إدارة الأجهزة المفوضة لشاشة المحل (مزامنة قفل لحظية)</span>
+                <span className="mod-header-total-pill">
+                  نشط: {activeDevicesCount} | الإجمالي: {devices.length}
+                </span>
+              </div>
+              <div className="table-responsive">
+                <table className="custom-table" style={{ marginBottom: 0, minWidth: 780 }}>
+                  <thead>
+                    <tr style={{ background: '#f1f5f9' }}>
+                      <th style={{ textAlign: 'center' }}>معرّف الجهاز</th>
+                      <th>اسم الجهاز والمتصفح</th>
+                      <th style={{ textAlign: 'center' }}>عنوان IP</th>
+                      <th style={{ textAlign: 'center' }}>وقت التفويض</th>
+                      <th style={{ textAlign: 'center' }}>آخر نشاط</th>
+                      <th style={{ textAlign: 'center' }}>الحالة</th>
+                      <th style={{ textAlign: 'center', width: 200 }}>إجراءات المالك</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {devices.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                          لا توجد أجهزة مفوضة بعد — افتح صفحة <b>/terminal</b> وأدخل رمز PIN لتفويض أول شاشة محل.
+                        </td>
+                      </tr>
+                    ) : (
+                      devices.map((dev) => (
+                        <tr key={dev.id}>
+                          <td style={{ textAlign: 'center', fontWeight: 800, direction: 'ltr', color: '#1e40af' }}>
+                            {dev.device_id}
+                          </td>
+                          <td>
+                            <div style={{ fontWeight: 700, color: '#0f172a' }}>{dev.device_name}</div>
+                            <div style={{ fontSize: '0.74rem', color: '#64748b' }}>
+                              {dev.browser_info} • {dev.os_info}
+                            </div>
+                          </td>
+                          <td style={{ textAlign: 'center', direction: 'ltr', fontFamily: 'monospace' }}>
+                            {dev.ip_address || '—'}
+                          </td>
+                          <td style={{ textAlign: 'center', fontSize: '0.8rem' }}>
+                            {formatAmmanDateTimeAr(dev.authorized_at)}
+                          </td>
+                          <td style={{ textAlign: 'center', fontSize: '0.8rem' }}>
+                            {formatAmmanDateTimeAr(dev.last_activity_at)}
+                          </td>
+                          <td style={{ textAlign: 'center' }}>
+                            <span
+                              style={{
+                                display: 'inline-block',
+                                padding: '0.22rem 0.7rem',
+                                borderRadius: 999,
+                                fontSize: '0.76rem',
+                                fontWeight: 800,
+                                background: dev.status === 'active' ? '#dcfce7' : '#fee2e2',
+                                color: dev.status === 'active' ? '#166534' : '#991b1b'
+                              }}
+                            >
+                              {dev.status === 'active' ? '🟢 نشط (active)' : '🔴 ملغى (revoked)'}
+                            </span>
+                          </td>
+                          <td style={{ textAlign: 'center' }}>
+                            <div style={{ display: 'flex', gap: '0.35rem', justifyContent: 'center' }}>
+                              <button
+                                type="button"
+                                disabled={busyKey === `dev-${dev.id}`}
+                                onClick={() => handleToggleDevice(dev)}
+                                className="btn btn-sm"
+                                style={{
+                                  background: dev.status === 'active' ? '#fef2f2' : '#ecfdf5',
+                                  color: dev.status === 'active' ? '#b91c1c' : '#047857',
+                                  border: `1px solid ${dev.status === 'active' ? '#fca5a5' : '#6ee7b7'}`,
+                                  fontWeight: 700
+                                }}
+                              >
+                                {dev.status === 'active' ? '🔒 إلغاء التفويض' : '✅ تفعيل'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busyKey === `del-${dev.id}`}
+                                onClick={() => handleDeleteDevice(dev)}
+                                className="btn btn-sm"
+                                style={{
+                                  background: '#f8fafc',
+                                  color: '#64748b',
+                                  border: '1px solid #cbd5e1',
+                                  fontWeight: 700
+                                }}
+                              >
+                                🗑️ حذف
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* 3. Early Check-In Requests Approval Queue */}
+          {subTab === 'early' && (
+            <div className="card" style={{ marginBottom: 0 }}>
+              <div className="card-header">
+                <span className="card-title">⏳ طلبات الدخول المبكر (فوراً عند الموافقة يبدأ دوام الموظف تلقائياً)</span>
+                <span className="mod-header-total-pill">معلق: {pendingEarlyCount}</span>
+              </div>
+              <div className="table-responsive">
+                <table className="custom-table" style={{ marginBottom: 0, minWidth: 720 }}>
+                  <thead>
+                    <tr style={{ background: '#f1f5f9' }}>
+                      <th>الموظف</th>
+                      <th style={{ textAlign: 'center' }}>التاريخ</th>
+                      <th style={{ textAlign: 'center' }}>موعد الوصول المعتمد</th>
+                      <th style={{ textAlign: 'center' }}>وقت الطلب</th>
+                      <th style={{ textAlign: 'center' }}>مدة التبكير</th>
+                      <th style={{ textAlign: 'center' }}>الحالة</th>
+                      <th style={{ textAlign: 'center', width: 220 }}>قرار المدير</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {earlyRequests.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                          لا توجد طلبات دخول مبكر معلقة أو مسجلة اليوم.
+                        </td>
+                      </tr>
+                    ) : (
+                      earlyRequests.map((req) => (
+                        <tr key={req.id} style={{ background: req.status === 'pending' ? '#fffbeb' : undefined }}>
+                          <td>
+                            <div style={{ fontWeight: 800, color: '#0f172a' }}>{req.employee_name}</div>
+                            <div style={{ fontSize: '0.74rem', color: '#64748b' }}>
+                              {req.employee_code} • {req.job_title}
+                            </div>
+                          </td>
+                          <td style={{ textAlign: 'center', fontWeight: 700 }}>{req.work_date}</td>
+                          <td style={{ textAlign: 'center', fontWeight: 800, color: '#1e3a5f' }}>
+                            {req.scheduled_arrival_time}
+                          </td>
+                          <td style={{ textAlign: 'center' }}>{formatAmmanShortTime12Ar(req.requested_at)}</td>
+                          <td style={{ textAlign: 'center', fontWeight: 800, color: '#b45309' }}>
+                            {req.early_minutes} دقيقة
+                          </td>
+                          <td style={{ textAlign: 'center' }}>
+                            <span
+                              style={{
+                                display: 'inline-block',
+                                padding: '0.2rem 0.65rem',
+                                borderRadius: 999,
+                                fontSize: '0.76rem',
+                                fontWeight: 800,
+                                background:
+                                  req.status === 'pending'
+                                    ? '#fef3c7'
+                                    : req.status === 'approved' || req.status === 'consumed'
+                                      ? '#dcfce7'
+                                      : '#fee2e2',
+                                color:
+                                  req.status === 'pending'
+                                    ? '#92400e'
+                                    : req.status === 'approved' || req.status === 'consumed'
+                                      ? '#166534'
+                                      : '#991b1b'
+                              }}
+                            >
+                              {req.status === 'pending'
+                                ? '⏳ بانتظار القرار'
+                                : req.status === 'approved'
+                                  ? '✅ تمت الموافقة وبدأ الدوام'
+                                  : req.status === 'consumed'
+                                    ? '✅ مكتمل'
+                                    : '❌ مرفوض'}
+                            </span>
+                          </td>
+                          <td style={{ textAlign: 'center' }}>
+                            {req.status === 'pending' ? (
+                              <div style={{ display: 'flex', gap: '0.4rem', justifyContent: 'center' }}>
+                                <button
+                                  type="button"
+                                  disabled={busyKey === `early-${req.id}`}
+                                  onClick={() => handleEarlyDecision(req, 'approve')}
+                                  className="btn btn-primary btn-sm"
+                                  style={{ background: '#059669', borderColor: '#047857' }}
+                                >
+                                  ✅ موافقة وبدء الدوام
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={busyKey === `early-${req.id}`}
+                                  onClick={() => handleEarlyDecision(req, 'reject')}
+                                  className="btn btn-sm"
+                                  style={{
+                                    background: '#fef2f2',
+                                    color: '#b91c1c',
+                                    border: '1px solid #fca5a5',
+                                    fontWeight: 700
+                                  }}
+                                >
+                                  ❌ رفض
+                                </button>
+                              </div>
+                            ) : (
+                              <span style={{ fontSize: '0.78rem', color: '#64748b' }}>تمت المعالجة</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* 4. Employee Attendance Schedules & PINs */}
+          {subTab === 'schedules' && (
+            <div className="card" style={{ marginBottom: 0 }}>
+              <div className="card-header">
+                <span className="card-title">👥 إعدادات دوام الموظفين (موعد الوصول، الساعات اليومية، العطلة، الغداء، PIN)</span>
+              </div>
+              <div className="table-responsive">
+                <table className="custom-table" style={{ marginBottom: 0, minWidth: 820 }}>
+                  <thead>
+                    <tr style={{ background: '#f1f5f9' }}>
+                      <th>الموظف</th>
+                      <th style={{ textAlign: 'center', width: 130 }}>موعد الوصول</th>
+                      <th style={{ textAlign: 'center', width: 110 }}>الساعات اليومية</th>
+                      <th style={{ textAlign: 'center', width: 135 }}>العطلة الأسبوعية</th>
+                      <th style={{ textAlign: 'center', width: 135 }}>غداء مجاني (د)</th>
+                      <th style={{ textAlign: 'center', width: 130 }}>رمز PIN اختياري</th>
+                      <th style={{ textAlign: 'center', width: 95 }}>حفظ</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {employees.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                          لا يوجد موظفون مضافون في النظام بعد.
+                        </td>
+                      </tr>
+                    ) : (
+                      employees.map((emp) => (
+                        <tr key={emp.id}>
+                          <td>
+                            <div style={{ fontWeight: 800, color: '#0f172a' }}>{emp.name}</div>
+                            <div style={{ fontSize: '0.74rem', color: '#64748b' }}>
+                              {emp.employee_id} • {emp.job_title}
+                            </div>
+                          </td>
+                          <td>
+                            <input
+                              type="time"
+                              className="form-input"
+                              value={emp.scheduled_arrival_time || '09:00'}
+                              onChange={(e) => handleEmpFieldChange(emp.id, 'scheduled_arrival_time', e.target.value)}
+                              style={{ height: 32, textAlign: 'center', fontWeight: 700 }}
+                            />
+                          </td>
+                          <td>
+                            <input
+                              type="number"
+                              min={1}
+                              max={24}
+                              step={0.5}
+                              className="form-input"
+                              value={emp.daily_working_hours}
+                              onChange={(e) => handleEmpFieldChange(emp.id, 'daily_working_hours', e.target.value)}
+                              style={{ height: 32, textAlign: 'center', fontWeight: 700 }}
+                            />
+                          </td>
+                          <td>
+                            <select
+                              className="form-input"
+                              value={emp.weekly_off_day || 'الجمعة'}
+                              onChange={(e) => handleEmpFieldChange(emp.id, 'weekly_off_day', e.target.value)}
+                              style={{ height: 32, fontWeight: 700 }}
+                            >
+                              {WEEKDAYS_AR.map((day) => (
+                                <option key={day} value={day}>
+                                  {day}
+                                </option>
+                              ))}
+                            </select>
+                          </td>
+                          <td>
+                            <input
+                              type="number"
+                              min={0}
+                              max={180}
+                              placeholder={`عام (${settings.lunch_free_minutes})`}
+                              className="form-input"
+                              value={emp.lunch_free_minutes ?? ''}
+                              onChange={(e) =>
+                                handleEmpFieldChange(
+                                  emp.id,
+                                  'lunch_free_minutes',
+                                  e.target.value === '' ? null : Number(e.target.value)
+                                )
+                              }
+                              style={{ height: 32, textAlign: 'center' }}
+                            />
+                          </td>
+                          <td>
+                            <input
+                              type="text"
+                              placeholder="بدون رمز"
+                              className="form-input"
+                              value={emp.attendance_pin || ''}
+                              onChange={(e) => handleEmpFieldChange(emp.id, 'attendance_pin', e.target.value)}
+                              style={{ height: 32, textAlign: 'center', fontFamily: 'monospace' }}
+                            />
+                          </td>
+                          <td style={{ textAlign: 'center' }}>
+                            <button
+                              type="button"
+                              disabled={savingEmpId === emp.id}
+                              onClick={() => handleSaveEmployeeSchedule(emp)}
+                              className="btn btn-primary btn-sm"
+                            >
+                              {savingEmpId === emp.id ? '...' : '💾 حفظ'}
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* 5. Live Today's Attendance Monitor */}
+          {subTab === 'live' && (
+            <div className="card" style={{ marginBottom: 0 }}>
+              <div className="card-header">
+                <span className="card-title">📡 مراقبة حركات الدوام المباشرة اليوم والشفتات المفتوحة</span>
+                <span className="mod-header-total-pill">السجلات: {todayLogs.length}</span>
+              </div>
+              <div className="table-responsive">
+                <table className="custom-table" style={{ marginBottom: 0, minWidth: 740 }}>
+                  <thead>
+                    <tr style={{ background: '#f1f5f9' }}>
+                      <th>الموظف</th>
+                      <th style={{ textAlign: 'center' }}>التاريخ</th>
+                      <th style={{ textAlign: 'center' }}>الدخول</th>
+                      <th style={{ textAlign: 'center' }}>الخروج</th>
+                      <th style={{ textAlign: 'center' }}>مغادرات مخصومة</th>
+                      <th style={{ textAlign: 'center' }}>صافي الساعات</th>
+                      <th style={{ textAlign: 'center' }}>الحالة</th>
+                      <th style={{ textAlign: 'center' }}>تحكم</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {todayLogs.length === 0 ? (
+                      <tr>
+                        <td colSpan={8} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                          لم يسجل أي موظف دخوله اليوم عبر QR بعد.
+                        </td>
+                      </tr>
+                    ) : (
+                      todayLogs.map((log) => (
+                        <tr key={log.id}>
+                          <td>
+                            <div style={{ fontWeight: 800 }}>{log.employee_name}</div>
+                            <div style={{ fontSize: '0.74rem', color: '#64748b' }}>{log.employee_code}</div>
+                          </td>
+                          <td style={{ textAlign: 'center', fontWeight: 700 }}>{log.work_date}</td>
+                          <td style={{ textAlign: 'center' }}>{formatAmmanShortTime12Ar(log.check_in_at)}</td>
+                          <td style={{ textAlign: 'center' }}>
+                            {log.check_out_at ? formatAmmanShortTime12Ar(log.check_out_at) : '—'}
+                          </td>
+                          <td style={{ textAlign: 'center', color: log.deductible_break_seconds > 0 ? '#b91c1c' : '#64748b' }}>
+                            {formatSecondsHoursMinutesAr(log.deductible_break_seconds)}
+                          </td>
+                          <td style={{ textAlign: 'center', fontWeight: 800, color: '#047857' }}>
+                            {log.status === 'completed' ? formatSecondsHoursMinutesAr(log.net_work_seconds) : 'جاري الحساب'}
+                          </td>
+                          <td style={{ textAlign: 'center' }}>
+                            <span
+                              style={{
+                                display: 'inline-block',
+                                padding: '0.2rem 0.65rem',
+                                borderRadius: 999,
+                                fontSize: '0.75rem',
+                                fontWeight: 800,
+                                background:
+                                  log.status === 'active'
+                                    ? '#dcfce7'
+                                    : log.status === 'on_break'
+                                      ? '#fef3c7'
+                                      : '#dbeafe',
+                                color:
+                                  log.status === 'active'
+                                    ? '#166534'
+                                    : log.status === 'on_break'
+                                      ? '#92400e'
+                                      : '#1e40af'
+                              }}
+                            >
+                              {log.status === 'active'
+                                ? '🟢 على رأس عمله'
+                                : log.status === 'on_break'
+                                  ? log.active_break_type === 'lunch'
+                                    ? '🍽️ في استراحة غداء'
+                                    : '☕ في مغادرة'
+                                  : '✅ مكتمل'}
+                            </span>
+                          </td>
+                          <td style={{ textAlign: 'center' }}>
+                            {log.status !== 'completed' ? (
+                              <button
+                                type="button"
+                                disabled={busyKey === `force-${log.id}`}
+                                onClick={() => handleForceCheckout(log)}
+                                className="btn btn-sm"
+                                style={{
+                                  background: '#fef2f2',
+                                  color: '#b91c1c',
+                                  border: '1px solid #fca5a5',
+                                  fontWeight: 700
+                                }}
+                              >
+                                إنهاء إداري
+                              </button>
+                            ) : (
+                              <span style={{ fontSize: '0.76rem', color: '#64748b' }}>—</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}

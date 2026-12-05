@@ -2,13 +2,15 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import db from './db';
+import * as attendanceDb from './attendanceDb';
+import { verifyEmployeeSessionToken } from './attendanceCrypto';
 
 export const app = new Hono();
 
 app.use('/api/*', cors({
   origin: '*',
   allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowHeaders: ['Content-Type', 'Authorization']
+  allowHeaders: ['Content-Type', 'Authorization', 'X-Device-Token', 'X-Employee-Token']
 }));
 
 app.onError((err, c) => {
@@ -509,5 +511,218 @@ app.get('/api/reports/balance-sheet', async (c) => c.json(await db.getBalanceShe
 // 4. App Settings (إعدادات المصاريف التشغيلية والثابتة)
 app.get('/api/settings/expense-definitions', async (c) => c.json(await db.getExpenseDefinitions()));
 app.post('/api/settings/expense-definitions', async (c) => c.json(await db.saveExpenseDefinitions(await c.req.json())));
+
+// 5. Dynamic QR Terminal & Attendance System (نظام الحضور والانصراف عبر QR)
+function extractClientIp(c: any): string {
+  const fwd = c.req.header('x-forwarded-for') || c.req.header('cf-connecting-ip') || c.req.header('x-real-ip') || '';
+  return String(fwd).split(',')[0].trim() || '127.0.0.1';
+}
+
+function extractBearerToken(c: any, customHeader?: string): string {
+  if (customHeader) {
+    const val = c.req.header(customHeader);
+    if (val) return val.trim();
+  }
+  const auth = c.req.header('authorization') || '';
+  if (auth.toLowerCase().startsWith('bearer ')) {
+    return auth.slice(7).trim();
+  }
+  return '';
+}
+
+function resolveEmployeeIdFromRequest(c: any, bodyEmployeeId?: any): number {
+  const empToken = extractBearerToken(c, 'x-employee-token');
+  if (empToken) {
+    const verified = verifyEmployeeSessionToken(empToken);
+    if (verified.valid && verified.employeeId) return verified.employeeId;
+  }
+  const fromBody = Number(bodyEmployeeId || 0);
+  if (fromBody > 0) return fromBody;
+  const fromQuery = Number(c.req.query('employeeId') || 0);
+  return fromQuery > 0 ? fromQuery : 0;
+}
+
+// 5.1 Terminal Authorization & Dynamic QR Token
+app.post('/api/terminal/authorize', async (c) => {
+  try {
+    const body = await c.req.json();
+    const res = await attendanceDb.authorizeTerminalDevice({
+      pin: String(body?.pin || ''),
+      deviceId: body?.deviceId ? String(body.deviceId) : undefined,
+      deviceName: body?.deviceName ? String(body.deviceName) : undefined,
+      userAgent: c.req.header('user-agent') || '',
+      ipAddress: extractClientIp(c)
+    });
+    return c.json(res, res.status as any);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر تفويض الجهاز' }, 500);
+  }
+});
+
+app.get('/api/terminal/token', async (c) => {
+  try {
+    const deviceSessionToken = extractBearerToken(c, 'x-device-token') || String(c.req.query('token') || '');
+    const res = await attendanceDb.issueTerminalQrToken({
+      deviceSessionToken,
+      ipAddress: extractClientIp(c)
+    });
+    c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
+    return c.json(res, res.status as any);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر توليد رمز QR' }, 500);
+  }
+});
+
+app.get('/api/terminal/devices', async (c) => {
+  try {
+    const devices = await attendanceDb.getTerminalDevices();
+    return c.json({ success: true, devices });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر جلب الأجهزة المفوضة' }, 500);
+  }
+});
+
+app.patch('/api/terminal/devices/:id', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    const body = await c.req.json();
+    const device = await attendanceDb.updateTerminalDeviceStatus(id, body || {});
+    return c.json({ success: true, device });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر تحديث حالة الجهاز' }, 400);
+  }
+});
+
+app.delete('/api/terminal/devices/:id', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    const res = await attendanceDb.deleteTerminalDevice(id);
+    return c.json(res);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر حذف الجهاز' }, 400);
+  }
+});
+
+// 5.2 Employee Attendance Endpoints
+app.get('/api/attendance/employees', async (c) => {
+  try {
+    const employees = await attendanceDb.getAttendanceEmployeesPublic();
+    return c.json({ success: true, employees });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر جلب قائمة الموظفين' }, 500);
+  }
+});
+
+app.post('/api/attendance/employee-login', async (c) => {
+  try {
+    const body = await c.req.json();
+    const employeeId = Number(body?.employeeId || 0);
+    if (!employeeId) return c.json({ success: false, error: 'يرجى اختيار الموظف' }, 400);
+    const res = await attendanceDb.loginAttendanceEmployee(employeeId, body?.pin);
+    return c.json(res, res.status as any);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر تسجيل دخول الموظف' }, 500);
+  }
+});
+
+app.get('/api/attendance/status', async (c) => {
+  try {
+    const employeeId = resolveEmployeeIdFromRequest(c);
+    if (!employeeId) return c.json({ success: false, error: 'يرجى تحديد الموظف أولاً' }, 400);
+    const month = c.req.query('month') || undefined;
+    const status = await attendanceDb.getEmployeeAttendanceStatus(employeeId, month);
+    c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
+    return c.json(status);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر جلب حالة الدوام' }, 400);
+  }
+});
+
+app.post('/api/attendance/check-in', async (c) => {
+  try {
+    const body = await c.req.json();
+    const employeeId = resolveEmployeeIdFromRequest(c, body?.employeeId);
+    if (!employeeId) return c.json({ success: false, error: 'هوية الموظف مطلوبة' }, 400);
+    const res = await attendanceDb.performAttendanceCheckIn({
+      employeeId,
+      qrToken: String(body?.qrToken || body?.token || '')
+    });
+    return c.json(res, res.status as any);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر تسجيل الدخول' }, 500);
+  }
+});
+
+app.post('/api/attendance/action', async (c) => {
+  try {
+    const body = await c.req.json();
+    const employeeId = resolveEmployeeIdFromRequest(c, body?.employeeId);
+    if (!employeeId) return c.json({ success: false, error: 'هوية الموظف مطلوبة' }, 400);
+    const res = await attendanceDb.performAttendanceAction({
+      employeeId,
+      action: body?.action,
+      breakType: body?.breakType || body?.break_type,
+      qrToken: String(body?.qrToken || body?.token || ''),
+      notes: body?.notes
+    });
+    return c.json(res, res.status as any);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر تنفيذ حركة الدوام' }, 500);
+  }
+});
+
+// 5.3 Owner Admin Attendance Settings & Approvals
+app.get('/api/attendance/admin/overview', async (c) => {
+  try {
+    const data = await attendanceDb.getAttendanceAdminOverview();
+    c.header('Cache-Control', 'no-store');
+    return c.json(data);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر تحميل إعدادات الحضور' }, 500);
+  }
+});
+
+app.put('/api/attendance/admin/settings', async (c) => {
+  try {
+    const body = await c.req.json();
+    const settings = await attendanceDb.saveAttendanceSettings(body || {});
+    return c.json({ success: true, settings });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر حفظ إعدادات الحضور' }, 400);
+  }
+});
+
+app.put('/api/attendance/admin/employees/:id/schedule', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    const body = await c.req.json();
+    const employee = await attendanceDb.updateEmployeeAttendanceSchedule(id, body || {});
+    return c.json({ success: true, employee });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر حفظ جدول الموظف' }, 400);
+  }
+});
+
+app.post('/api/attendance/admin/early-requests/:id/decision', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    const body = await c.req.json();
+    const decision = body?.decision === 'reject' ? 'reject' : 'approve';
+    const res = await attendanceDb.decideEarlyCheckInRequest(id, decision);
+    return c.json(res, res.status as any);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر معالجة طلب الدخول المبكر' }, 500);
+  }
+});
+
+app.post('/api/attendance/admin/logs/:id/force-checkout', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    const res = await attendanceDb.adminForceCheckoutLog(id);
+    return c.json(res, res.status as any);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر إنهاء الشفت إدارياً' }, 500);
+  }
+});
 
 app.all('/api/*', (c) => c.json({ error: 'نقطة الاتصال غير موجودة' }, 404));
