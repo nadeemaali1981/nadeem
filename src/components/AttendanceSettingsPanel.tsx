@@ -6,7 +6,7 @@ import {
   formatAmmanShortTime12Ar,
   formatSecondsHoursMinutesAr
 } from '@/lib/ammanTime';
-import { broadcastTerminalRevocation } from '@/lib/terminalSync';
+import { broadcastAttendanceUpdated, broadcastTerminalRevocation } from '@/lib/terminalSync';
 
 interface AttendanceSettings {
   terminal_pin: string;
@@ -251,6 +251,9 @@ export default function AttendanceSettingsPanel() {
       }
       setBanner({ type: 'success', text: data.message });
       notifyToast(data.message);
+      if (decision === 'approve') {
+        broadcastAttendanceUpdated(req.employee_id, 'early_approved');
+      }
       await loadOverview(true);
     } catch {
       setBanner({ type: 'error', text: 'تعذر الاتصال بالخادم' });
@@ -305,6 +308,7 @@ export default function AttendanceSettingsPanel() {
       const data = await res.json();
       if (res.ok && data?.success) {
         notifyToast(data.message);
+        broadcastAttendanceUpdated(log.employee_id, 'force_checkout');
         await loadOverview(true);
       } else {
         setBanner({ type: 'error', text: data?.error || 'تعذر إنهاء الشفت' });

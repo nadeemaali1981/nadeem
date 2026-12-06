@@ -3207,6 +3207,32 @@ async function createEmployeeAttendance(empId, data = {}) {
   if (!emp) throw new Error('الموظف غير موجود');
 
   const workDate = String(data.work_date || '').trim();
+  if (workDate) {
+    // Upsert/merge if a row for this (employee_id, work_date) already exists (prevents duplicates & QR data loss)
+    const existingRows = await all(
+      `SELECT id FROM employee_attendance
+       WHERE employee_id = ? AND work_date = ?
+       ORDER BY
+         (CASE WHEN COALESCE(TRIM(check_in), '') <> '' THEN 4 ELSE 0 END
+          + CASE WHEN COALESCE(TRIM(check_out), '') <> '' THEN 4 ELSE 0 END
+          + CASE WHEN COALESCE(TRIM(official_holiday), '') <> '' THEN 2 ELSE 0 END
+          + CASE WHEN COALESCE(TRIM(leave_status), '') <> '' THEN 2 ELSE 0 END
+          + CASE WHEN COALESCE(TRIM(scheduled_arrival_time), '') <> '' THEN 1 ELSE 0 END) DESC,
+         id ASC`,
+      [idNum, workDate]
+    );
+    if (existingRows && existingRows.length > 0) {
+      const primaryId = Number(existingRows[0].id);
+      const updated = await updateEmployeeAttendance(primaryId, data);
+      if (existingRows.length > 1) {
+        for (const extra of existingRows.slice(1)) {
+          await run('DELETE FROM employee_attendance WHERE id = ?', [Number(extra.id)]);
+        }
+      }
+      return updated;
+    }
+  }
+
   const scheduledArrivalTime = String(data.scheduled_arrival_time || '').trim();
   const checkIn = String(data.check_in || '').trim();
   const breakOut = String(data.break_out || '').trim();

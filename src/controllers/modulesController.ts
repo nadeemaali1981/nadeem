@@ -2199,6 +2199,9 @@ function toggleEmployeeDetailCard(cardId: string, btnEl?: HTMLElement | null) {
   if (toggleBtn) {
     toggleBtn.textContent = isNowCollapsed ? '+ إظهار الجدول' : '− إخفاء الجدول';
   }
+  if (!isNowCollapsed && cardId === 'empDetailCardAttendance' && activeEmployeeDetailId) {
+    reloadActiveEmployeeAttendancePreservingFilters(true);
+  }
 }
 (window as any).toggleEmployeeDetailCard = toggleEmployeeDetailCard;
 
@@ -4224,6 +4227,17 @@ function parseTimeDurationToHours(rawVal: any): number {
 }
 
 const attendanceDateSaveQueue = new Map<string, Promise<any>>();
+let activeAttendanceSavesCount = 0;
+let attendanceLoadSeq = 0;
+
+function isUserEditingAttendanceTable(): boolean {
+  const tbody = document.getElementById('empAttendanceBody');
+  const activeEl = document.activeElement as HTMLElement | null;
+  if (!tbody || !activeEl) return false;
+  if (!tbody.contains(activeEl)) return false;
+  const tag = activeEl.tagName;
+  return tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
+}
 
 function getSelectedAttendanceYear(): number {
   const yearEl = document.getElementById('empAttendanceYearFilter') as HTMLSelectElement | null;
@@ -4576,7 +4590,7 @@ function renderEmployeeAttendanceTable() {
     return;
   }
 
-  const activeEmpObj = (allEmployeesList || []).find((e: any) => Number(e.id) === Number(activeEmployeeDetailId));
+  const activeEmpObj = (currentEmployeesList || []).find((e: any) => Number(e.id) === Number(activeEmployeeDetailId));
   const defaultEmpArrival = String(activeEmpObj?.scheduled_arrival_time || '09:00').trim() || '09:00';
   const defArrivalInput = document.getElementById('empDefaultScheduledArrivalInput') as HTMLInputElement | null;
   if (defArrivalInput && document.activeElement !== defArrivalInput) {
@@ -4760,21 +4774,17 @@ async function fetchActiveEmployeePersonalLink() {
   }
 };
 
-async function reloadActiveEmployeeAttendancePreservingFilters() {
+async function reloadActiveEmployeeAttendancePreservingFilters(silent: boolean = false) {
   if (!activeEmployeeDetailId) return;
-  const yearEl = document.getElementById('empAttendanceYearFilter') as HTMLSelectElement | null;
-  const monthEl = document.getElementById('empAttendanceMonthFilter') as HTMLSelectElement | null;
-  const prevYear = yearEl ? yearEl.value : '';
-  const prevMonth = monthEl ? monthEl.value : '';
-  await loadEmployeeAttendance(activeEmployeeDetailId);
-  if (yearEl && prevYear) yearEl.value = prevYear;
-  if (monthEl && prevMonth) monthEl.value = prevMonth;
-  renderEmployeeAttendanceTable();
+  if (silent && (activeAttendanceSavesCount > 0 || isUserEditingAttendanceTable())) {
+    return;
+  }
+  await loadEmployeeAttendance(activeEmployeeDetailId, { preserveFilters: true, silent });
 }
 
 (window as any).refreshActiveEmployeeQrAttendance = async function() {
   if (!activeEmployeeDetailId) return;
-  await reloadActiveEmployeeAttendancePreservingFilters();
+  await reloadActiveEmployeeAttendancePreservingFilters(false);
   await loadActiveEmployeeEarlyRequests(activeEmployeeDetailId);
   notifyToastSafe('تم تحديث ومزامنة حركات QR على جدول دوام الموظف');
 };
@@ -4798,7 +4808,7 @@ async function reloadActiveEmployeeAttendancePreservingFilters() {
       notifyToastSafe(data?.error || 'تعذر حفظ موعد الوصول الافتراضي');
       return;
     }
-    const empObj = (allEmployeesList || []).find((e: any) => Number(e.id) === Number(activeEmployeeDetailId));
+    const empObj = (currentEmployeesList || []).find((e: any) => Number(e.id) === Number(activeEmployeeDetailId));
     if (empObj) empObj.scheduled_arrival_time = val;
     renderEmployeeAttendanceTable();
     notifyToastSafe(`تم حفظ موعد الوصول الافتراضي (${val}) بنجاح — أي محاولة دخول قبله ستتطلب موافقة المدير`);
@@ -4865,7 +4875,7 @@ try {
       if (empId && Number(empId) !== Number(activeEmployeeDetailId)) return;
       const card = document.getElementById('empDetailCardAttendance');
       if (card && !card.classList.contains('emp-card-collapsed')) {
-        reloadActiveEmployeeAttendancePreservingFilters();
+        reloadActiveEmployeeAttendancePreservingFilters(true);
       }
     };
     if ('BroadcastChannel' in window) {
@@ -4885,26 +4895,40 @@ try {
       if (!activeEmployeeDetailId) return;
       const card = document.getElementById('empDetailCardAttendance');
       if (card && !card.classList.contains('emp-card-collapsed')) {
-        reloadActiveEmployeeAttendancePreservingFilters();
+        reloadActiveEmployeeAttendancePreservingFilters(true);
       }
     }, 15000);
   }
 } catch {}
 
-async function loadEmployeeAttendance(empId: any) {
+async function loadEmployeeAttendance(empId: any, options?: { preserveFilters?: boolean; silent?: boolean }) {
+  const preserveFilters = Boolean(options?.preserveFilters);
+  const silent = Boolean(options?.silent);
+  const mySeq = ++attendanceLoadSeq;
   try {
-    // ضبط السنة الافتراضية على السنة الحالية عند فتح صفحة الموظف
-    const yearEl = document.getElementById('empAttendanceYearFilter') as HTMLSelectElement | null;
-    const monthEl = document.getElementById('empAttendanceMonthFilter') as HTMLSelectElement | null;
-    const currentYearStr = String(new Date().getFullYear());
-    if (yearEl && Array.from(yearEl.options).some(o => o.value === currentYearStr)) {
-      yearEl.value = currentYearStr;
+    // ضبط السنة الافتراضية على السنة الحالية عند فتح صفحة الموظف فقط (بدون تصفير الفلاتر عند المزامنة الدورية)
+    if (!preserveFilters) {
+      const yearEl = document.getElementById('empAttendanceYearFilter') as HTMLSelectElement | null;
+      const monthEl = document.getElementById('empAttendanceMonthFilter') as HTMLSelectElement | null;
+      const currentYearStr = String(new Date().getFullYear());
+      if (yearEl && Array.from(yearEl.options).some(o => o.value === currentYearStr)) {
+        yearEl.value = currentYearStr;
+      }
+      if (monthEl) monthEl.value = 'all';
     }
-    if (monthEl) monthEl.value = 'all';
 
-    const res = await fetch('/api/modules/employees/' + empId + '/attendance');
+    const res = await fetch('/api/modules/employees/' + empId + '/attendance', { cache: 'no-store' });
     if (!res.ok) throw new Error('تعذر جلب سجل الدوام');
     const rows = await res.json();
+
+    // تجاهل الاستجابات المتأخرة إذا انتقل المستخدم لموظف آخر أو بدأ تعديلاً/حفظاً جديداً
+    if (mySeq !== attendanceLoadSeq || Number(activeEmployeeDetailId) !== Number(empId)) {
+      return;
+    }
+    if (silent && (activeAttendanceSavesCount > 0 || isUserEditingAttendanceTable())) {
+      return;
+    }
+
     currentEmployeeAttendanceList = Array.isArray(rows) ? rows : [];
     loadActiveEmployeeEarlyRequests(empId);
 
@@ -4982,8 +5006,9 @@ async function loadEmployeeAttendance(empId: any) {
     renderEmployeeAttendanceTable();
   } catch (err) {
     console.error('Error loading employee attendance:', err);
-    currentEmployeeAttendanceList = [];
-    renderEmployeeAttendanceTable();
+    if (!silent) {
+      renderEmployeeAttendanceTable();
+    }
   }
 }
 (window as any).loadEmployeeAttendance = loadEmployeeAttendance;
@@ -5134,49 +5159,79 @@ function onEmployeeAttendanceDateChange(workDate: string, field: string, rawValu
     notifyToastSafe(autoHolidayToast);
   }
 
+  // بناء حمولة تحديث جزئية للحقول المعدّلة فقط حتى لا يمسح تعديل خانة واحدة (مثل الملاحظات أو موعد الوصول) بيانات الـ QR
+  const buildPatchPayload = () => {
+    const base: Record<string, any> = { work_date: row.work_date || key };
+    if (field === 'scheduled_arrival_time') {
+      base.scheduled_arrival_time = row.scheduled_arrival_time || '';
+    } else if (field === 'notes') {
+      base.notes = row.notes || '';
+    } else if (field === 'leave_status') {
+      base.leave_status = row.leave_status || '';
+    } else if (field === 'official_holiday') {
+      base.official_holiday = row.official_holiday || '';
+      base.holiday_hours = row.holiday_hours || 0;
+    } else if (field === 'check_in') {
+      base.check_in = row.check_in || '';
+      base.work_hours = row.work_hours || 0;
+      base.final_work_hours = row.final_work_hours || 0;
+      base.official_holiday = row.official_holiday || '';
+      base.holiday_hours = row.holiday_hours || 0;
+    } else if (field === 'check_out') {
+      base.check_out = row.check_out || '';
+      base.work_hours = row.work_hours || 0;
+      base.final_work_hours = row.final_work_hours || 0;
+      base.holiday_hours = row.holiday_hours || 0;
+    } else if (field === 'break_out' || field === 'break_in') {
+      base[field] = row[field] || '';
+      base.first_leave_hours = row.first_leave_hours || 0;
+      base.final_work_hours = row.final_work_hours || 0;
+      base.holiday_hours = row.holiday_hours || 0;
+    } else if (field === 'second_leave_hours') {
+      base.second_leave_hours = row.second_leave_hours || 0;
+      base.final_work_hours = row.final_work_hours || 0;
+      base.holiday_hours = row.holiday_hours || 0;
+    }
+    return base;
+  };
+  const patchPayload = buildPatchPayload();
+
   // طابور حفظ متسلسل لكل تاريخ لمنع التكرار عند الكتابة السريعة في عدة خانات لنفس اليوم
   const empIdSnap = Number(activeEmployeeDetailId);
   const queueKey = `${empIdSnap}:${key}`;
+  activeAttendanceSavesCount++;
   const prevChain = attendanceDateSaveQueue.get(queueKey) || Promise.resolve();
   const nextChain = prevChain.then(async () => {
-    const payload = {
-      work_date: row.work_date || key,
-      scheduled_arrival_time: row.scheduled_arrival_time || '',
-      check_in: row.check_in || '',
-      break_out: row.break_out || '',
-      break_in: row.break_in || '',
-      check_out: row.check_out || '',
-      official_holiday: row.official_holiday || '',
-      leave_status: row.leave_status || '',
-      holiday_hours: row.holiday_hours || 0,
-      work_hours: row.work_hours || 0,
-      first_leave_hours: row.first_leave_hours || 0,
-      second_leave_hours: row.second_leave_hours || 0,
-      final_work_hours: row.final_work_hours || 0,
-      notes: row.notes || ''
-    };
-    if (row.id) {
-      const res = await fetch('/api/modules/employee-attendance/' + row.id, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      if (!res.ok) throw new Error('تعذر حفظ سجل الدوام');
-    } else {
-      const res = await fetch('/api/modules/employees/' + empIdSnap + '/attendance', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      if (!res.ok) throw new Error('تعذر إنشاء سجل الدوام');
-      const created = await res.json();
-      if (created && created.id) {
-        row.id = created.id;
-        const clearTd = document.getElementById(`empAttClear_${key}`);
-        if (clearTd) {
-          clearTd.innerHTML = `<button type="button" class="btn-del-row" title="تفريغ بيانات هذا اليوم" onclick="clearEmployeeAttendanceDate('${key}')">✕</button>`;
+    try {
+      if (row.id) {
+        const res = await fetch('/api/modules/employee-attendance/' + row.id, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patchPayload)
+        });
+        if (!res.ok) throw new Error('تعذر حفظ سجل الدوام');
+        const updated = await res.json().catch(() => null);
+        if (updated && updated.id) {
+          Object.assign(row, updated);
+        }
+      } else {
+        const res = await fetch('/api/modules/employees/' + empIdSnap + '/attendance', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patchPayload)
+        });
+        if (!res.ok) throw new Error('تعذر إنشاء سجل الدوام');
+        const created = await res.json().catch(() => null);
+        if (created && created.id) {
+          Object.assign(row, created);
+          const clearTd = document.getElementById(`empAttClear_${key}`);
+          if (clearTd) {
+            clearTd.innerHTML = `<button type="button" class="btn-del-row" title="تفريغ بيانات هذا اليوم" onclick="clearEmployeeAttendanceDate('${key}')">✕</button>`;
+          }
         }
       }
+    } finally {
+      activeAttendanceSavesCount = Math.max(0, activeAttendanceSavesCount - 1);
     }
   }).catch((err) => {
     console.error('Error saving attendance date:', err);

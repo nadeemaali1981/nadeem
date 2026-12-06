@@ -248,19 +248,10 @@ export default function EmployeeAttendancePage() {
         }
       } catch {}
 
-      try {
-        const res = await fetch('/api/attendance/employees', { cache: 'no-store' });
-        const data = await res.json();
-        if (mounted && data?.success && Array.isArray(data.employees)) {
-          setEmployeesList(data.employees);
-        }
-      } catch {
-      } finally {
-        if (mounted) setLoadingEmployees(false);
-      }
-
-      if (!autoLoggedViaLink) {
-        let restored = false;
+      // 2. Restore recognized employee IMMEDIATELY from localStorage before waiting for /api/attendance/employees
+      // so direct phone-camera QR scans (/q?t=SHOP2_...) check in right away without losing precious TTL seconds!
+      let restored = autoLoggedViaLink;
+      if (!restored) {
         try {
           const savedToken = localStorage.getItem(EMP_TOKEN_KEY) || '';
           const savedUserStr = localStorage.getItem(EMP_USER_KEY) || '';
@@ -278,31 +269,44 @@ export default function EmployeeAttendancePage() {
             }
           }
         } catch {}
+      }
 
-        // Cookie fallback: if localStorage wasn't populated, restore device identity from 1-year cookie!
-        if (!restored) {
-          const cookieToken = readEmployeeCookie();
-          if (cookieToken) {
-            try {
-              const res = await fetch(`/api/attendance/me-from-link?link=${encodeURIComponent(cookieToken)}`, {
-                cache: 'no-store'
-              });
-              const data = await res.json().catch(() => ({}));
-              if (mounted && res.ok && data?.success && data?.employee) {
-                empTokenRef.current = data.token;
-                userRef.current = data.employee;
-                setEmpToken(data.token);
-                setUser(data.employee);
-                setPersonalLinkBound(true);
-                try {
-                  localStorage.setItem(EMP_TOKEN_KEY, data.token);
-                  localStorage.setItem(EMP_USER_KEY, JSON.stringify(data.employee));
-                  localStorage.setItem('nadeem_emp_personal_link_bound', '1');
-                } catch {}
-              }
-            } catch {}
-          }
+      // Cookie fallback: if localStorage wasn't populated, restore device identity from 1-year cookie!
+      if (!restored) {
+        const cookieToken = readEmployeeCookie();
+        if (cookieToken) {
+          try {
+            const res = await fetch(`/api/attendance/me-from-link?link=${encodeURIComponent(cookieToken)}`, {
+              cache: 'no-store'
+            });
+            const data = await res.json().catch(() => ({}));
+            if (mounted && res.ok && data?.success && data?.employee) {
+              empTokenRef.current = data.token;
+              userRef.current = data.employee;
+              setEmpToken(data.token);
+              setUser(data.employee);
+              setPersonalLinkBound(true);
+              restored = true;
+              try {
+                localStorage.setItem(EMP_TOKEN_KEY, data.token);
+                localStorage.setItem(EMP_USER_KEY, JSON.stringify(data.employee));
+                localStorage.setItem('nadeem_emp_personal_link_bound', '1');
+              } catch {}
+            }
+          } catch {}
         }
+      }
+
+      // 3. Load employees list (in background if already restored, or for login dropdown)
+      try {
+        const res = await fetch('/api/attendance/employees', { cache: 'no-store' });
+        const data = await res.json();
+        if (mounted && data?.success && Array.isArray(data.employees)) {
+          setEmployeesList(data.employees);
+        }
+      } catch {
+      } finally {
+        if (mounted) setLoadingEmployees(false);
       }
     })();
     return () => {

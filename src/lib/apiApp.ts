@@ -316,6 +316,7 @@ app.delete('/api/modules/employee-leaves/:leaveId', async (c) => {
 app.get('/api/modules/employees/:id/attendance', async (c) => {
   try {
     const id = parseInt(c.req.param('id'), 10);
+    c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
     return c.json(await db.getEmployeeAttendance(id));
   } catch (err: any) {
     return c.json({ error: err?.message || 'تعذر جلب سجل الدوام' }, 400);

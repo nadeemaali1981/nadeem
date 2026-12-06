@@ -417,21 +417,22 @@ async function getEffectiveScheduledArrival(
   return '09:00';
 }
 
-async function syncLogToErpAttendance(logId: number) {
+async function syncLogToErpAttendance(logId: number, queryClient?: { query: (sql: string, params?: any[]) => Promise<any> }) {
+  const dbClient = queryClient || pool;
   const settings = await getAttendanceSettings();
   if (!settings.auto_sync_to_erp_attendance) return;
 
-  const logRes = await pool.query(`SELECT * FROM attendance_logs WHERE id = $1`, [logId]);
+  const logRes = await dbClient.query(`SELECT * FROM attendance_logs WHERE id = $1`, [logId]);
   const log = logRes.rows[0];
   if (!log) return;
 
-  const empRowRes = await pool.query(
+  const empRowRes = await dbClient.query(
     `SELECT COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time FROM employees WHERE id = $1`,
     [log.employee_id]
   );
   const empDefaultArrival = String(empRowRes.rows[0]?.scheduled_arrival_time || '09:00').trim();
 
-  const breaksRes = await pool.query(
+  const breaksRes = await dbClient.query(
     `SELECT * FROM attendance_breaks WHERE attendance_log_id = $1 ORDER BY departed_at ASC`,
     [logId]
   );
@@ -451,7 +452,7 @@ async function syncLogToErpAttendance(logId: number) {
     ? Math.max(0, Math.round((Number(firstBreak.deductible_seconds) || 0) / 60))
     : 0;
   const secondLeaveMins = extraBreaks.reduce(
-    (sum, b) => sum + (b.returned_at ? Math.max(0, Math.round((Number(b.deductible_seconds) || 0) / 60)) : 0),
+    (sum: number, b: any) => sum + (b.returned_at ? Math.max(0, Math.round((Number(b.deductible_seconds) || 0) / 60)) : 0),
     0
   );
 
@@ -467,7 +468,7 @@ async function syncLogToErpAttendance(logId: number) {
   const noteParts: string[] = ['QR'];
   if (log.status === 'active') noteParts.push('على رأس عمله');
   else if (log.status === 'on_break') {
-    const openB = allBreaks.find((b) => !b.returned_at);
+    const openB = allBreaks.find((b: any) => !b.returned_at);
     noteParts.push(openB?.break_type === 'lunch' ? 'في مغادرة غداء' : 'في مغادرة استراحة');
   } else if (isCompleted) {
     noteParts.push('مكتمل');
@@ -481,17 +482,34 @@ async function syncLogToErpAttendance(logId: number) {
   }
   const qrNote = noteParts.join(' • ');
 
-  const existingRes = await pool.query(
-    `SELECT id, notes, scheduled_arrival_time FROM employee_attendance WHERE employee_id = $1 AND work_date = $2 ORDER BY id ASC LIMIT 1`,
+  // Fetch ALL existing rows for (employee_id, work_date) so duplicates can never hide QR data
+  const existingRes = await dbClient.query(
+    `SELECT id, notes, scheduled_arrival_time, official_holiday, leave_status, holiday_hours
+     FROM employee_attendance
+     WHERE employee_id = $1 AND work_date = $2
+     ORDER BY
+       (CASE WHEN COALESCE(TRIM(check_in), '') <> '' THEN 4 ELSE 0 END
+        + CASE WHEN COALESCE(TRIM(check_out), '') <> '' THEN 4 ELSE 0 END
+        + CASE WHEN COALESCE(TRIM(official_holiday), '') <> '' THEN 2 ELSE 0 END
+        + CASE WHEN COALESCE(TRIM(leave_status), '') <> '' THEN 2 ELSE 0 END
+        + CASE WHEN COALESCE(TRIM(scheduled_arrival_time), '') <> '' THEN 1 ELSE 0 END) DESC,
+       id ASC`,
     [log.employee_id, log.work_date]
   );
 
-  if (existingRes.rows[0]?.id) {
-    const existingNote = String(existingRes.rows[0].notes || '').trim();
-    const existingSched = String(existingRes.rows[0].scheduled_arrival_time || '').trim();
+  const primaryRow = existingRes.rows[0] || null;
+  if (primaryRow?.id) {
+    // Merge any non-empty custom scheduled_arrival_time or notes from duplicate rows before cleaning them up
+    const duplicateIds = existingRes.rows.slice(1).map((r: any) => Number(r.id)).filter((n: number) => n > 0);
+    const mergedSched =
+      existingRes.rows
+        .map((r: any) => String(r.scheduled_arrival_time || '').trim())
+        .find((v: string) => /^\d{1,2}:\d{2}/.test(v)) || empDefaultArrival;
+    const existingNote = String(primaryRow.notes || '').trim();
     const shouldOverwriteNote =
       !existingNote || existingNote.startsWith('QR') || existingNote.includes('عبر نظام QR');
-    await pool.query(
+
+    await dbClient.query(
       `UPDATE employee_attendance SET
         scheduled_arrival_time = $1,
         check_in = $2,
@@ -505,7 +523,7 @@ async function syncLogToErpAttendance(logId: number) {
         notes = $10
        WHERE id = $11`,
       [
-        existingSched || empDefaultArrival,
+        mergedSched,
         checkInStr,
         breakOutStr,
         breakInStr,
@@ -515,11 +533,18 @@ async function syncLogToErpAttendance(logId: number) {
         secondLeaveHours,
         finalWorkHours,
         shouldOverwriteNote ? qrNote : existingNote,
-        existingRes.rows[0].id
+        primaryRow.id
       ]
     );
+
+    if (duplicateIds.length > 0) {
+      await dbClient.query(
+        `DELETE FROM employee_attendance WHERE id = ANY($1::int[])`,
+        [duplicateIds]
+      );
+    }
   } else {
-    await pool.query(
+    await dbClient.query(
       `INSERT INTO employee_attendance (
         employee_id, work_date, scheduled_arrival_time, check_in, break_out, break_in, check_out,
         work_hours, first_leave_hours, second_leave_hours, final_work_hours, notes
@@ -1046,6 +1071,9 @@ export async function performAttendanceCheckIn(params: {
       );
     }
 
+    // Atomically mirror QR check-in into employee_attendance inside the same transaction
+    await syncLogToErpAttendance(createdLogId, client);
+
     await client.query('COMMIT');
   } catch (err) {
     await client.query('ROLLBACK');
@@ -1053,10 +1081,6 @@ export async function performAttendanceCheckIn(params: {
   } finally {
     client.release();
   }
-
-  await syncLogToErpAttendance(createdLogId).catch((e) =>
-    console.warn('ERP attendance sync note:', e?.message)
-  );
 
   const fullStatus = await getEmployeeAttendanceStatus(params.employeeId);
   return {
@@ -1299,18 +1323,17 @@ export async function performAttendanceAction(params: {
       message = 'تم تسجيل الخروج وإنهاء الدوام بنجاح — يعطيك العافية!';
     }
 
+    if (updatedLogId) {
+      // Atomically mirror QR movement (depart/return/check_out) into employee_attendance
+      await syncLogToErpAttendance(updatedLogId, client);
+    }
+
     await client.query('COMMIT');
   } catch (err) {
     await client.query('ROLLBACK');
     throw err;
   } finally {
     client.release();
-  }
-
-  if (updatedLogId) {
-    await syncLogToErpAttendance(updatedLogId).catch((e) =>
-      console.warn('ERP attendance sync note:', e?.message)
-    );
   }
 
   // Build updated status; if overnight check_out just finished, explicitly include completed_log
@@ -1475,18 +1498,16 @@ export async function decideEarlyCheckInRequest(requestId: number, decision: 'ap
       [requestId]
     );
 
+    if (startedLogId) {
+      await syncLogToErpAttendance(startedLogId, client);
+    }
+
     await client.query('COMMIT');
   } catch (err) {
     await client.query('ROLLBACK');
     throw err;
   } finally {
     client.release();
-  }
-
-  if (startedLogId) {
-    await syncLogToErpAttendance(startedLogId).catch((e) =>
-      console.warn('ERP attendance sync note:', e?.message)
-    );
   }
 
   return {
@@ -1577,6 +1598,8 @@ export async function adminForceCheckoutLog(logId: number) {
       [log.employee_id, log.work_date, getAmmanDateString(nowDate)]
     );
 
+    await syncLogToErpAttendance(logId, client);
+
     await client.query('COMMIT');
   } catch (err) {
     await client.query('ROLLBACK');
@@ -1585,6 +1608,5 @@ export async function adminForceCheckoutLog(logId: number) {
     client.release();
   }
 
-  await syncLogToErpAttendance(logId).catch(() => {});
   return { success: true, status: 200, message: 'تم إنهاء الشفت إدارياً بنجاح' };
 }
