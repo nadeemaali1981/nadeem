@@ -1832,7 +1832,36 @@ function renderEmployeesNavTabs(employees: any[]) {
     const btn = document.createElement('button');
     btn.type = 'button';
     const isCurrent = Number(activeEmployeeDetailId) === Number(e.id);
+    const isTerminated = String(e.employment_status || '').trim() === 'منقطع عن العمل';
     btn.className = isCurrent ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm';
+    btn.title = isTerminated ? 'منقطع عن العمل' : 'على رأس عمله';
+    if (isTerminated) {
+      if (isCurrent) {
+        btn.style.backgroundColor = '#dc2626';
+        btn.style.borderColor = '#b91c1c';
+        btn.style.color = '#ffffff';
+        btn.style.fontWeight = '800';
+        btn.style.boxShadow = '0 0 0 2px rgba(220, 38, 38, 0.25)';
+      } else {
+        btn.style.backgroundColor = '#fef2f2';
+        btn.style.borderColor = '#fca5a5';
+        btn.style.color = '#991b1b';
+        btn.style.fontWeight = '700';
+      }
+    } else {
+      if (isCurrent) {
+        btn.style.backgroundColor = '#059669';
+        btn.style.borderColor = '#047857';
+        btn.style.color = '#ffffff';
+        btn.style.fontWeight = '800';
+        btn.style.boxShadow = '0 0 0 2px rgba(5, 150, 105, 0.25)';
+      } else {
+        btn.style.backgroundColor = '#ecfdf5';
+        btn.style.borderColor = '#6ee7b7';
+        btn.style.color = '#065f46';
+        btn.style.fontWeight = '700';
+      }
+    }
     btn.innerHTML = '👤 ' + escapeHtml(e.name);
     btn.onclick = () => openEmployeeDetailPage(e.id);
     tabsContainer.appendChild(btn);
@@ -2456,6 +2485,7 @@ async function updateActiveEmployeeStatus(newStatus: string) {
       target.employment_status = updated?.employment_status || normalized;
       target.termination_date = updated?.termination_date ?? currentTermDate;
     }
+    renderEmployeesNavTabs(currentEmployeesList);
     renderEmployeeAttendanceTable();
     recalcEmployeeLeavesSummaryUI();
     refreshMonthlyEntitlementSocialStatusUI();
@@ -2497,6 +2527,7 @@ async function updateActiveEmployeeTerminationDate(dateVal: string) {
       target.employment_status = 'منقطع عن العمل';
       target.termination_date = updated?.termination_date ?? cleanDate;
     }
+    renderEmployeesNavTabs(currentEmployeesList);
     renderEmployeeAttendanceTable();
     recalcEmployeeLeavesSummaryUI();
     refreshMonthlyEntitlementSocialStatusUI();
