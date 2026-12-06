@@ -1935,8 +1935,10 @@ function applyEmployeesFilters() {
     }
   });
 
-  // 2. Filter summary employee rows
+  // 2. Filter summary employee rows (إظهار الموظفين الذين على رأس عملهم فقط في جدول سجل الموظفين والأداء)
   const filteredEmps = (currentEmployeesList || []).filter(e => {
+    const isTerminated = String(e.employment_status || '').trim() === 'منقطع عن العمل';
+    if (isTerminated) return false;
     if (selectedEmpObj && Number(e.id) !== Number(selectedEmpObj.id)) return false;
     if (searchText) {
       const empHay = [
@@ -1996,23 +1998,18 @@ function applyEmployeesFilters() {
   const useTxTotals = hasDateFilter || selectedType !== 'all' || Boolean(searchText);
   if (tbody) {
     if (filteredEmps.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="8" style="text-align:center; padding:1.5rem; color:#64748b;">لا توجد نتائج مطابقة للفلاتر المحددة.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; padding:1.5rem; color:#64748b;">لا توجد نتائج مطابقة للفلاتر المحددة.</td></tr>';
       if (tfoot) tfoot.innerHTML = '';
     } else {
       tbody.innerHTML = '';
-      let footSalary = 0;
       let footSales = 0;
       let footAdv = 0;
-      let footFiles = 0;
 
       filteredEmps.forEach(e => {
         const dispSales = useTxTotals ? (empSalesMap.get(Number(e.id)) || 0) : Number(e.total_sales || 0);
         const dispAdv = useTxTotals ? (empAdvMap.get(Number(e.id)) || 0) : Number(e.total_advances || 0);
-        const filesCount = Number(e.files_count || 0);
-        footSalary += Number(e.salary || 0);
         footSales += dispSales;
         footAdv += dispAdv;
-        footFiles += filesCount;
 
         const tr = document.createElement('tr');
         tr.innerHTML = `
@@ -2022,15 +2019,8 @@ function applyEmployeesFilters() {
               ${escapeHtml(e.name)}
             </a>
           </td>
-          <td style="text-align:center;">${escapeHtml(e.phone || '-')}</td>
-          <td style="text-align:center; font-weight:600;">${formatCurrency(e.salary)}</td>
           <td style="text-align:center; font-weight:700; color:#059669;">${formatCurrency(dispSales)}</td>
           <td style="text-align:center; font-weight:700; color:#dc2626;">${formatCurrency(dispAdv)}</td>
-          <td style="text-align:center;">
-            <a href="javascript:void(0)" onclick="openEmployeeDetailPage(${e.id})" style="display:inline-flex; align-items:center; gap:3px; font-weight:700; color:#1e3a5f; text-decoration:none; background:#eef2f7; padding:2px 8px; border-radius:999px;" title="عرض ملفات الموظف">
-              📎 ${filesCount}
-            </a>
-          </td>
           <td style="text-align:center; white-space:nowrap;">
             <div style="display:inline-flex; align-items:center; justify-content:center; gap:6px;">
               <button type="button" class="btn-del-row" style="color:#0f766e;" title="الصفحة الخاصة بالموظف" onclick="openEmployeeDetailPage(${e.id})">
@@ -2051,11 +2041,9 @@ function applyEmployeesFilters() {
       if (tfoot) {
         tfoot.innerHTML = `
           <tr style="background:#f1f5f9; font-weight:800;">
-            <td colspan="3" style="text-align:center;">الإجمالي (${filteredEmps.length} موظف)</td>
-            <td style="text-align:center;">${formatCurrency(footSalary)}</td>
+            <td colspan="2" style="text-align:center;">الإجمالي (${filteredEmps.length} موظف)</td>
             <td style="text-align:center; color:#059669;">${formatCurrency(footSales)}</td>
             <td style="text-align:center; color:#dc2626;">${formatCurrency(footAdv)}</td>
-            <td style="text-align:center;">📎 ${footFiles}</td>
             <td></td>
           </tr>
         `;
@@ -2460,6 +2448,7 @@ async function updateActiveEmployeeStatus(newStatus: string) {
       target.termination_date = updated?.termination_date ?? currentTermDate;
     }
     renderEmployeesNavTabs(currentEmployeesList);
+    applyEmployeesFilters();
     renderEmployeeAttendanceTable();
     recalcEmployeeLeavesSummaryUI();
     refreshMonthlyEntitlementSocialStatusUI();
@@ -2502,6 +2491,7 @@ async function updateActiveEmployeeTerminationDate(dateVal: string) {
       target.termination_date = updated?.termination_date ?? cleanDate;
     }
     renderEmployeesNavTabs(currentEmployeesList);
+    applyEmployeesFilters();
     renderEmployeeAttendanceTable();
     recalcEmployeeLeavesSummaryUI();
     refreshMonthlyEntitlementSocialStatusUI();
