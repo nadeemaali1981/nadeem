@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   formatAmmanDateTimeAr,
   formatAmmanShortTime12Ar,
@@ -64,9 +64,10 @@ interface EmployeeScheduleRow {
   is_device_bound?: boolean;
   daily_working_hours: number;
   scheduled_arrival_time: string;
+  scheduled_arrival_time_2: string;
   weekly_off_day: string;
   attendance_pin: string;
-  lunch_free_minutes: number | null;
+  lunch_free_minutes: number | string | null;
 }
 
 interface TodayLogRow {
@@ -115,8 +116,28 @@ export default function AttendanceSettingsPanel() {
   const [devices, setDevices] = useState<TerminalDevice[]>([]);
   const [earlyRequests, setEarlyRequests] = useState<EarlyRequest[]>([]);
   const [employees, setEmployees] = useState<EmployeeScheduleRow[]>([]);
+  const [savedEmpBadgeId, setSavedEmpBadgeId] = useState<number | null>(null);
   const [todayLogs, setTodayLogs] = useState<TodayLogRow[]>([]);
   const [originUrl, setOriginUrl] = useState('');
+
+  const subTabRef = useRef(subTab);
+  const employeesRef = useRef<EmployeeScheduleRow[]>([]);
+  const autoSaveTimersRef = useRef<Record<number, number>>({});
+  const dirtyEmpIdsRef = useRef<Set<number>>(new Set());
+
+  useEffect(() => {
+    subTabRef.current = subTab;
+  }, [subTab]);
+
+  useEffect(() => {
+    employeesRef.current = employees;
+  }, [employees]);
+
+  useEffect(() => {
+    return () => {
+      Object.values(autoSaveTimersRef.current).forEach((t) => window.clearTimeout(t));
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
@@ -124,16 +145,34 @@ export default function AttendanceSettingsPanel() {
     }
   }, []);
 
-  const loadOverview = useCallback(async (silent = false) => {
+  const loadOverview = useCallback(async (silent = false, forceReplaceForms = false) => {
     if (!silent) setLoading(true);
     try {
       const res = await fetch('/api/attendance/admin/overview', { cache: 'no-store' });
       const data = await res.json();
       if (res.ok && data?.success) {
-        if (data.settings) setSettings(data.settings);
+        // Never overwrite form inputs while user is actively viewing/editing them during background polling
+        const isEditingGeneral = silent && !forceReplaceForms && subTabRef.current === 'general';
+        const isEditingSchedules = silent && !forceReplaceForms && subTabRef.current === 'schedules';
+
+        if (data.settings && !isEditingGeneral) {
+          setSettings(data.settings);
+        }
         setDevices(Array.isArray(data.devices) ? data.devices : []);
         setEarlyRequests(Array.isArray(data.early_requests) ? data.early_requests : []);
-        setEmployees(Array.isArray(data.employees) ? data.employees : []);
+        if (Array.isArray(data.employees)) {
+          if (!isEditingSchedules) {
+            setEmployees((prev) => {
+              if (!silent || forceReplaceForms || dirtyEmpIdsRef.current.size === 0) {
+                return data.employees;
+              }
+              const prevMap = new Map(prev.map((e) => [e.id, e]));
+              return data.employees.map((row: EmployeeScheduleRow) =>
+                dirtyEmpIdsRef.current.has(row.id) && prevMap.has(row.id) ? prevMap.get(row.id)! : row
+              );
+            });
+          }
+        }
         setTodayLogs(Array.isArray(data.today_logs) ? data.today_logs : []);
       }
     } catch {
@@ -306,7 +345,7 @@ export default function AttendanceSettingsPanel() {
       if (decision === 'approve') {
         broadcastAttendanceUpdated(req.employee_id, 'early_approved');
       }
-      await loadOverview(true);
+      await loadOverview(true, true);
     } catch {
       setBanner({ type: 'error', text: 'تعذر الاتصال بالخادم' });
     } finally {
@@ -314,28 +353,25 @@ export default function AttendanceSettingsPanel() {
     }
   };
 
-  const handleEmpFieldChange = (id: number, field: keyof EmployeeScheduleRow, value: any) => {
-    setEmployees((prev) =>
-      prev.map((row) => (row.id === id ? { ...row, [field]: value } : row))
-    );
-  };
-
-  const handleSaveEmployeeSchedule = async (emp: EmployeeScheduleRow) => {
+  const persistEmployeeSchedule = useCallback(async (emp: EmployeeScheduleRow, showBannerFeedback = false) => {
     setSavingEmpId(emp.id);
-    setBanner(null);
+    if (showBannerFeedback) setBanner(null);
     try {
+      const rawLunch = emp.lunch_free_minutes;
+      const lunchPayload =
+        rawLunch === null || rawLunch === undefined || String(rawLunch).trim() === ''
+          ? null
+          : Math.min(180, Math.max(0, Math.round(Number(rawLunch))));
+
       const res = await fetch(`/api/attendance/admin/employees/${emp.id}/schedule`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          scheduled_arrival_time: emp.scheduled_arrival_time,
+          scheduled_arrival_time: emp.scheduled_arrival_time || '09:00',
+          scheduled_arrival_time_2: String(emp.scheduled_arrival_time_2 || '').trim(),
           daily_working_hours: Number(emp.daily_working_hours || 8),
-          weekly_off_day: emp.weekly_off_day,
-          attendance_pin: emp.attendance_pin,
-          lunch_free_minutes:
-            emp.lunch_free_minutes === null || (emp.lunch_free_minutes as any) === ''
-              ? null
-              : Number(emp.lunch_free_minutes)
+          weekly_off_day: emp.weekly_off_day || 'الجمعة',
+          lunch_free_minutes: Number.isNaN(lunchPayload as any) ? null : lunchPayload
         })
       });
       const data = await res.json();
@@ -343,13 +379,71 @@ export default function AttendanceSettingsPanel() {
         setBanner({ type: 'error', text: data?.error || 'تعذر حفظ إعدادات الموظف' });
         return;
       }
-      notifyToast(`تم حفظ جدول دوام الموظف ${emp.name}`);
-      setBanner({ type: 'success', text: `تم حفظ إعدادات دوام الموظف "${emp.name}" بنجاح` });
+      dirtyEmpIdsRef.current.delete(emp.id);
+      const savedEmp = data.employee || emp;
+
+      // Sync immediately into every employee's "كشف الدوام والحضور والمغادرات" ledger!
+      if (typeof (window as any).syncEmployeeScheduleFromSettings === 'function') {
+        (window as any).syncEmployeeScheduleFromSettings(savedEmp);
+      }
+      try {
+        window.dispatchEvent(new CustomEvent('employee-schedule-updated', { detail: savedEmp }));
+      } catch {}
+
+      setSavedEmpBadgeId(emp.id);
+      window.setTimeout(() => {
+        setSavedEmpBadgeId((curr) => (curr === emp.id ? null : curr));
+      }, 2200);
+
+      notifyToast(`تم حفظ وتثبيت مواعيد دوام الموظف (${emp.name}) تلقائياً`);
+      if (showBannerFeedback) {
+        setBanner({
+          type: 'success',
+          text: `تم حفظ وتثبيت إعدادات دوام الموظف "${emp.name}" تلقائياً في كشف الدوام والحضور والمغادرات`
+        });
+      }
     } catch {
       setBanner({ type: 'error', text: 'تعذر حفظ إعدادات الموظف' });
     } finally {
-      setSavingEmpId(null);
+      setSavingEmpId((curr) => (curr === emp.id ? null : curr));
     }
+  }, []);
+
+  const handleEmpFieldChange = (
+    id: number,
+    field: keyof EmployeeScheduleRow,
+    value: any,
+    autoSaveDelayMs: number = 0
+  ) => {
+    dirtyEmpIdsRef.current.add(id);
+    let updatedRow: EmployeeScheduleRow | null = null;
+    setEmployees((prev) =>
+      prev.map((row) => {
+        if (row.id !== id) return row;
+        updatedRow = { ...row, [field]: value };
+        return updatedRow;
+      })
+    );
+
+    if (autoSaveTimersRef.current[id]) {
+      window.clearTimeout(autoSaveTimersRef.current[id]);
+    }
+    const delay = Math.max(0, autoSaveDelayMs);
+    autoSaveTimersRef.current[id] = window.setTimeout(() => {
+      delete autoSaveTimersRef.current[id];
+      const latest = employeesRef.current.find((r) => r.id === id) || updatedRow;
+      if (latest) {
+        persistEmployeeSchedule(latest, false);
+      }
+    }, delay);
+  };
+
+  const handleSaveEmployeeSchedule = async (emp: EmployeeScheduleRow) => {
+    if (autoSaveTimersRef.current[emp.id]) {
+      window.clearTimeout(autoSaveTimersRef.current[emp.id]);
+      delete autoSaveTimersRef.current[emp.id];
+    }
+    await persistEmployeeSchedule(emp, true);
   };
 
   const handleForceCheckout = async (log: TodayLogRow) => {
@@ -416,7 +510,7 @@ export default function AttendanceSettingsPanel() {
         type: 'success',
         text: data.message || `تم إلغاء ربط جهاز "${emp.name}" وتوليد رابط تفعيل جديد — يمكنك الآن نسخ أو إرسال الرابط الجديد.`
       });
-      await loadOverview(true);
+      await loadOverview(true, true);
     } catch {
       setBanner({ type: 'error', text: 'تعذر الاتصال بالخادم' });
     } finally {
@@ -996,30 +1090,32 @@ export default function AttendanceSettingsPanel() {
             </div>
           )}
 
-          {/* 4. Employee Attendance Schedules & PINs */}
+          {/* 4. Employee Attendance Schedules (Auto-Saved & Synced to Employee Attendance Ledger) */}
           {subTab === 'schedules' && (
             <div className="card" style={{ marginBottom: 0 }}>
               <div className="card-header">
-                <span className="card-title">👥 إعدادات دوام الموظفين (موعد الوصول، الساعات اليومية، العطلة، الغداء، PIN)</span>
+                <span className="card-title">👥 إعدادات دوام الموظفين (موعدا الوصول المقترحان، الساعات اليومية، العطلة، استراحة غداء)</span>
+                <span className="mod-header-total-pill" style={{ background: '#dcfce7', color: '#166534' }}>
+                  ✅ حفظ وتثبيت تلقائي في كشف دوام كل موظف
+                </span>
               </div>
               <div className="table-responsive">
                 <table className="custom-table" style={{ marginBottom: 0, minWidth: 820 }}>
                   <thead>
                     <tr style={{ background: '#f1f5f9' }}>
                       <th>الموظف</th>
-                      <th style={{ textAlign: 'center', width: 130 }}>موعد الوصول</th>
-                      <th style={{ textAlign: 'center', width: 110 }}>الساعات اليومية</th>
-                      <th style={{ textAlign: 'center', width: 135 }}>العطلة الأسبوعية</th>
-                      <th style={{ textAlign: 'center', width: 135 }}>غداء مجاني (د)</th>
-                      <th style={{ textAlign: 'center', width: 130 }}>رمز PIN اختياري</th>
-                      <th style={{ textAlign: 'center', width: 190 }}>رابط هاتف الموظف (QR)</th>
-                      <th style={{ textAlign: 'center', width: 85 }}>حفظ</th>
+                      <th style={{ textAlign: 'center', width: 220 }}>موعد الوصول (موعدان مقترحان)</th>
+                      <th style={{ textAlign: 'center', width: 105 }}>الساعات اليومية</th>
+                      <th style={{ textAlign: 'center', width: 130 }}>العطلة الأسبوعية</th>
+                      <th style={{ textAlign: 'center', width: 135 }}>استراحة غداء (د)</th>
+                      <th style={{ textAlign: 'center', width: 195 }}>رابط هاتف الموظف (QR)</th>
+                      <th style={{ textAlign: 'center', width: 95 }}>الحالة</th>
                     </tr>
                   </thead>
                   <tbody>
                     {employees.length === 0 ? (
                       <tr>
-                        <td colSpan={8} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                        <td colSpan={7} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
                           لا يوجد موظفون مضافون في النظام بعد.
                         </td>
                       </tr>
@@ -1033,13 +1129,71 @@ export default function AttendanceSettingsPanel() {
                             </div>
                           </td>
                           <td>
-                            <input
-                              type="time"
-                              className="form-input"
-                              value={emp.scheduled_arrival_time || '09:00'}
-                              onChange={(e) => handleEmpFieldChange(emp.id, 'scheduled_arrival_time', e.target.value)}
-                              style={{ height: 32, textAlign: 'center', fontWeight: 700 }}
-                            />
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                                <span style={{ fontSize: '0.72rem', fontWeight: 800, color: '#1e40af', minWidth: 44 }}>
+                                  موعد 1:
+                                </span>
+                                <input
+                                  type="time"
+                                  className="form-input"
+                                  value={emp.scheduled_arrival_time || '09:00'}
+                                  onChange={(e) =>
+                                    handleEmpFieldChange(emp.id, 'scheduled_arrival_time', e.target.value, 150)
+                                  }
+                                  style={{
+                                    height: 30,
+                                    textAlign: 'center',
+                                    fontWeight: 800,
+                                    direction: 'ltr',
+                                    color: '#1e40af',
+                                    borderColor: '#93c5fd',
+                                    flex: 1
+                                  }}
+                                />
+                              </div>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+                                <span style={{ fontSize: '0.72rem', fontWeight: 800, color: '#0f766e', minWidth: 44 }}>
+                                  موعد 2:
+                                </span>
+                                <input
+                                  type="time"
+                                  className="form-input"
+                                  value={emp.scheduled_arrival_time_2 || ''}
+                                  onChange={(e) =>
+                                    handleEmpFieldChange(emp.id, 'scheduled_arrival_time_2', e.target.value, 150)
+                                  }
+                                  title="الموعد المقترح الثاني (اختياري - مثل الشفت المسائي)"
+                                  style={{
+                                    height: 30,
+                                    textAlign: 'center',
+                                    fontWeight: 700,
+                                    direction: 'ltr',
+                                    color: '#0f766e',
+                                    borderColor: '#99f6e4',
+                                    flex: 1
+                                  }}
+                                />
+                                {emp.scheduled_arrival_time_2 && (
+                                  <button
+                                    type="button"
+                                    title="مسح الموعد الثاني"
+                                    onClick={() => handleEmpFieldChange(emp.id, 'scheduled_arrival_time_2', '', 50)}
+                                    style={{
+                                      background: '#f1f5f9',
+                                      border: '1px solid #cbd5e1',
+                                      borderRadius: 6,
+                                      padding: '2px 6px',
+                                      fontSize: '0.7rem',
+                                      cursor: 'pointer',
+                                      color: '#64748b'
+                                    }}
+                                  >
+                                    ✕
+                                  </button>
+                                )}
+                              </div>
+                            </div>
                           </td>
                           <td>
                             <input
@@ -1049,7 +1203,9 @@ export default function AttendanceSettingsPanel() {
                               step={0.5}
                               className="form-input"
                               value={emp.daily_working_hours}
-                              onChange={(e) => handleEmpFieldChange(emp.id, 'daily_working_hours', e.target.value)}
+                              onChange={(e) =>
+                                handleEmpFieldChange(emp.id, 'daily_working_hours', e.target.value, 450)
+                              }
                               style={{ height: 32, textAlign: 'center', fontWeight: 700 }}
                             />
                           </td>
@@ -1057,7 +1213,7 @@ export default function AttendanceSettingsPanel() {
                             <select
                               className="form-input"
                               value={emp.weekly_off_day || 'الجمعة'}
-                              onChange={(e) => handleEmpFieldChange(emp.id, 'weekly_off_day', e.target.value)}
+                              onChange={(e) => handleEmpFieldChange(emp.id, 'weekly_off_day', e.target.value, 100)}
                               style={{ height: 32, fontWeight: 700 }}
                             >
                               {WEEKDAYS_AR.map((day) => (
@@ -1069,30 +1225,32 @@ export default function AttendanceSettingsPanel() {
                           </td>
                           <td>
                             <input
-                              type="number"
-                              min={0}
-                              max={180}
-                              placeholder={`عام (${settings.lunch_free_minutes})`}
+                              type="text"
+                              inputMode="numeric"
+                              placeholder={`عام (${settings.lunch_free_minutes} د)`}
                               className="form-input"
-                              value={emp.lunch_free_minutes ?? ''}
-                              onChange={(e) =>
+                              value={
+                                emp.lunch_free_minutes === null || emp.lunch_free_minutes === undefined
+                                  ? ''
+                                  : String(emp.lunch_free_minutes)
+                              }
+                              onChange={(e) => {
+                                const cleaned = e.target.value.replace(/[^\d]/g, '').slice(0, 3);
                                 handleEmpFieldChange(
                                   emp.id,
                                   'lunch_free_minutes',
-                                  e.target.value === '' ? null : Number(e.target.value)
-                                )
-                              }
-                              style={{ height: 32, textAlign: 'center' }}
-                            />
-                          </td>
-                          <td>
-                            <input
-                              type="text"
-                              placeholder="بدون رمز"
-                              className="form-input"
-                              value={emp.attendance_pin || ''}
-                              onChange={(e) => handleEmpFieldChange(emp.id, 'attendance_pin', e.target.value)}
-                              style={{ height: 32, textAlign: 'center', fontFamily: 'monospace' }}
+                                  cleaned === '' ? '' : cleaned,
+                                  450
+                                );
+                              }}
+                              onBlur={() => {
+                                const latest = employeesRef.current.find((r) => r.id === emp.id) || emp;
+                                if (dirtyEmpIdsRef.current.has(emp.id)) {
+                                  handleSaveEmployeeSchedule(latest);
+                                }
+                              }}
+                              title="مدة استراحة الغداء المجانية بالدقائق لهذا الموظف (اتركها فارغة لاستخدام المدة العامة)"
+                              style={{ height: 32, textAlign: 'center', fontWeight: 700, borderColor: '#7dd3fc' }}
                             />
                           </td>
                           <td style={{ textAlign: 'center' }}>
@@ -1181,14 +1339,32 @@ export default function AttendanceSettingsPanel() {
                             </div>
                           </td>
                           <td style={{ textAlign: 'center' }}>
-                            <button
-                              type="button"
-                              disabled={savingEmpId === emp.id}
-                              onClick={() => handleSaveEmployeeSchedule(emp)}
-                              className="btn btn-primary btn-sm"
-                            >
-                              {savingEmpId === emp.id ? '...' : '💾 حفظ'}
-                            </button>
+                            {savingEmpId === emp.id ? (
+                              <span style={{ fontSize: '0.75rem', fontWeight: 700, color: '#2563eb' }}>جاري الحفظ...</span>
+                            ) : savedEmpBadgeId === emp.id ? (
+                              <span
+                                style={{
+                                  display: 'inline-block',
+                                  padding: '3px 7px',
+                                  borderRadius: 999,
+                                  fontSize: '0.72rem',
+                                  fontWeight: 800,
+                                  background: '#dcfce7',
+                                  color: '#166534'
+                                }}
+                              >
+                                ✅ تم التثبيت
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleSaveEmployeeSchedule(emp)}
+                                className="btn btn-secondary btn-sm"
+                                style={{ fontSize: '0.74rem', fontWeight: 700 }}
+                              >
+                                💾 حفظ
+                              </button>
+                            )}
                           </td>
                         </tr>
                       ))

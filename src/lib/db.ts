@@ -574,6 +574,7 @@ async function initSchema() {
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS overtime_purpose_hours TEXT DEFAULT '';
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS social_security_salary NUMERIC DEFAULT 0;
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS scheduled_arrival_time TEXT DEFAULT '09:00';
+        ALTER TABLE employees ADD COLUMN IF NOT EXISTS scheduled_arrival_time_2 TEXT DEFAULT '';
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS lunch_free_minutes INTEGER DEFAULT NULL;
         ALTER TABLE employee_attendance ADD COLUMN IF NOT EXISTS scheduled_arrival_time TEXT DEFAULT '';
         UPDATE employees SET current_year_start_date = hire_date WHERE (current_year_start_date IS NULL OR current_year_start_date = '') AND hire_date IS NOT NULL AND hire_date != '';
@@ -3774,6 +3775,9 @@ async function updateEmployee(id, data) {
   const newScheduledArrivalTime = data.scheduled_arrival_time !== undefined && String(data.scheduled_arrival_time).trim()
     ? String(data.scheduled_arrival_time).trim()
     : (existing.scheduled_arrival_time || '09:00');
+  const newScheduledArrivalTime2 = data.scheduled_arrival_time_2 !== undefined
+    ? String(data.scheduled_arrival_time_2 || '').trim()
+    : (existing.scheduled_arrival_time_2 || '');
   const newLunchFreeMinutes = data.lunch_free_minutes !== undefined
     ? (data.lunch_free_minutes === '' || data.lunch_free_minutes === null
         ? null
@@ -3802,6 +3806,7 @@ async function updateEmployee(id, data) {
       overtime_purpose_hours = ?,
       social_security_salary = ?,
       scheduled_arrival_time = ?,
+      scheduled_arrival_time_2 = ?,
       lunch_free_minutes = ?
     WHERE id = ?`,
     [
@@ -3825,6 +3830,7 @@ async function updateEmployee(id, data) {
       newOvertimePurpose,
       newSocialSecuritySalary,
       newScheduledArrivalTime,
+      newScheduledArrivalTime2,
       newLunchFreeMinutes,
       Number(id)
     ]
@@ -3854,6 +3860,7 @@ async function updateEmployee(id, data) {
     employment_status: newEmploymentStatus,
     termination_date: newTerminationDate,
     scheduled_arrival_time: newScheduledArrivalTime,
+    scheduled_arrival_time_2: newScheduledArrivalTime2,
     lunch_free_minutes: newLunchFreeMinutes,
     social_security_status: newSocialSecurityStatus,
     leave_carryover_days: newLeaveCarryoverDays,

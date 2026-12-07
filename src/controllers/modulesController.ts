@@ -4853,9 +4853,12 @@ function renderEmployeeAttendanceTable() {
 
   const activeEmpObj = (currentEmployeesList || []).find((e: any) => Number(e.id) === Number(activeEmployeeDetailId));
   const defaultEmpArrival = String(activeEmpObj?.scheduled_arrival_time || '09:00').trim() || '09:00';
-  const defArrivalInput = document.getElementById('empDefaultScheduledArrivalInput') as HTMLInputElement | null;
-  if (defArrivalInput && document.activeElement !== defArrivalInput) {
-    defArrivalInput.value = defaultEmpArrival;
+  const defaultEmpArrival2 = String(activeEmpObj?.scheduled_arrival_time_2 || '').trim();
+  const autoArrivalBadge = document.getElementById('empAutoArrivalSummaryBadge');
+  if (autoArrivalBadge) {
+    autoArrivalBadge.textContent = defaultEmpArrival2
+      ? `⏰ مواعيد الوصول المعتمدة (تلقائي): ${defaultEmpArrival}  |  ${defaultEmpArrival2}`
+      : `⏰ موعد الوصول المعتمد (تلقائي): ${defaultEmpArrival}`;
   }
 
   const parseHHMM = (t: string) => {
@@ -4924,6 +4927,13 @@ function renderEmployeeAttendanceTable() {
       ? 'text-align: center; font-weight: 700; color: #0369a1; background-color: #e0f2fe; border-color: #7dd3fc;'
       : 'text-align: center; font-weight: 700;';
 
+    const suggestedButtonsHtml = defaultEmpArrival2
+      ? `<div style="display: flex; gap: 3px; justify-content: center; margin-top: 3px;">
+           <button type="button" onclick="onEmployeeAttendanceDateChange('${key}', 'scheduled_arrival_time', '${escapeHtml(defaultEmpArrival)}')" title="اعتماد الموعد المقترح الأول" style="font-size: 0.68rem; font-weight: 800; padding: 1px 5px; border-radius: 4px; cursor: pointer; direction: ltr; border: 1px solid ${effectiveSched === defaultEmpArrival ? '#2563eb' : '#cbd5e1'}; background: ${effectiveSched === defaultEmpArrival ? '#2563eb' : '#ffffff'}; color: ${effectiveSched === defaultEmpArrival ? '#ffffff' : '#334155'};">${escapeHtml(defaultEmpArrival)}</button>
+           <button type="button" onclick="onEmployeeAttendanceDateChange('${key}', 'scheduled_arrival_time', '${escapeHtml(defaultEmpArrival2)}')" title="اعتماد الموعد المقترح الثاني" style="font-size: 0.68rem; font-weight: 800; padding: 1px 5px; border-radius: 4px; cursor: pointer; direction: ltr; border: 1px solid ${effectiveSched === defaultEmpArrival2 ? '#0f766e' : '#cbd5e1'}; background: ${effectiveSched === defaultEmpArrival2 ? '#0f766e' : '#ffffff'}; color: ${effectiveSched === defaultEmpArrival2 ? '#ffffff' : '#334155'};">${escapeHtml(defaultEmpArrival2)}</button>
+         </div>`
+      : '';
+
     htmlParts.push(`
       <tr style="${rowBgStyle}">
         <td style="white-space: nowrap;">
@@ -4931,7 +4941,8 @@ function renderEmployeeAttendanceTable() {
           <div style="font-size: 0.76rem; font-weight: 700; color: ${isFriday ? '#b45309' : '#475569'}; margin-top: 1px;">${escapeHtml(dayName || '-')}</div>
         </td>
         <td style="background: ${isCustomDaySched ? '#eff6ff' : '#f8fafc'};">
-          <input type="time" class="form-input" id="empAttScheduled_${key}" value="${escapeHtml(effectiveSched)}" onchange="onEmployeeAttendanceDateChange('${key}', 'scheduled_arrival_time', this.value)" title="موعد وصول الموظف لهذا اليوم (أي محاولة دخول قبل هذا الوقت تُرسل أمر موافقة للمدير)" style="text-align: center; direction: ltr; font-weight: 700; color: #1e40af; border-color: ${isCustomDaySched ? '#60a5fa' : '#cbd5e1'};">
+          <input type="time" class="form-input" id="empAttScheduled_${key}" value="${escapeHtml(effectiveSched)}" onchange="onEmployeeAttendanceDateChange('${key}', 'scheduled_arrival_time', this.value)" title="موعد وصول الموظف لهذا اليوم (مرتبط تلقائياً بإعدادات الحضور QR)" style="text-align: center; direction: ltr; font-weight: 700; color: #1e40af; border-color: ${isCustomDaySched ? '#60a5fa' : '#cbd5e1'};">
+          ${suggestedButtonsHtml}
         </td>
         <td>
           <input type="time" class="form-input" id="empAttIn_${key}" value="${escapeHtml(row.check_in || '')}" onchange="onEmployeeAttendanceDateChange('${key}', 'check_in', this.value)" style="text-align: center; direction: ltr;">
@@ -5050,31 +5061,29 @@ async function reloadActiveEmployeeAttendancePreservingFilters(silent: boolean =
   notifyToastSafe('تم تحديث ومزامنة حركات QR على جدول دوام الموظف');
 };
 
-(window as any).saveActiveEmployeeDefaultArrivalTime = async function() {
-  if (!activeEmployeeDetailId) return;
-  const inp = document.getElementById('empDefaultScheduledArrivalInput') as HTMLInputElement | null;
-  const val = String(inp?.value || '').trim();
-  if (!/^\d{2}:\d{2}$/.test(val)) {
-    notifyToastSafe('يرجى تحديد موعد وصول صحيح (مثال 09:00)');
-    return;
-  }
-  try {
-    const res = await fetch('/api/attendance/admin/employees/' + activeEmployeeDetailId + '/schedule', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ scheduled_arrival_time: val })
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || !data?.success) {
-      notifyToastSafe(data?.error || 'تعذر حفظ موعد الوصول الافتراضي');
-      return;
+(window as any).syncEmployeeScheduleFromSettings = function(updatedEmp: any) {
+  if (!updatedEmp || !updatedEmp.id) return;
+  const targetId = Number(updatedEmp.id);
+  const empObj = (currentEmployeesList || []).find((e: any) => Number(e.id) === targetId);
+  if (empObj) {
+    if (updatedEmp.scheduled_arrival_time !== undefined) {
+      empObj.scheduled_arrival_time = String(updatedEmp.scheduled_arrival_time || '09:00').trim() || '09:00';
     }
-    const empObj = (currentEmployeesList || []).find((e: any) => Number(e.id) === Number(activeEmployeeDetailId));
-    if (empObj) empObj.scheduled_arrival_time = val;
+    if (updatedEmp.scheduled_arrival_time_2 !== undefined) {
+      empObj.scheduled_arrival_time_2 = String(updatedEmp.scheduled_arrival_time_2 || '').trim();
+    }
+    if (updatedEmp.daily_working_hours !== undefined && Number(updatedEmp.daily_working_hours) > 0) {
+      empObj.daily_working_hours = Number(updatedEmp.daily_working_hours);
+    }
+    if (updatedEmp.weekly_off_day !== undefined) {
+      empObj.weekly_off_day = String(updatedEmp.weekly_off_day || 'الجمعة');
+    }
+    if (updatedEmp.lunch_free_minutes !== undefined) {
+      empObj.lunch_free_minutes = updatedEmp.lunch_free_minutes;
+    }
+  }
+  if (Number(activeEmployeeDetailId) === targetId) {
     renderEmployeeAttendanceTable();
-    notifyToastSafe(`تم حفظ موعد الوصول الافتراضي (${val}) بنجاح — أي محاولة دخول قبله ستتطلب موافقة المدير`);
-  } catch {
-    notifyToastSafe('تعذر الاتصال بالخادم');
   }
 };
 

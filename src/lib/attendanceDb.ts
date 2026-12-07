@@ -51,6 +51,7 @@ export async function ensureAttendanceSchema(): Promise<void> {
       );
 
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS scheduled_arrival_time TEXT DEFAULT '09:00';
+      ALTER TABLE employees ADD COLUMN IF NOT EXISTS scheduled_arrival_time_2 TEXT DEFAULT '';
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS weekly_off_day TEXT DEFAULT 'الجمعة';
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS attendance_pin TEXT DEFAULT '';
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS lunch_free_minutes INTEGER DEFAULT NULL;
@@ -1024,6 +1025,7 @@ export async function updateEmployeeAttendanceSchedule(
   employeeId: number,
   data: {
     scheduled_arrival_time?: string;
+    scheduled_arrival_time_2?: string;
     daily_working_hours?: number;
     weekly_off_day?: string;
     attendance_pin?: string;
@@ -1036,9 +1038,15 @@ export async function updateEmployeeAttendanceSchedule(
   if (!emp) throw new Error('الموظف غير موجود');
 
   const arrivalTime =
-    data.scheduled_arrival_time && /^\d{2}:\d{2}$/.test(data.scheduled_arrival_time.trim())
-      ? data.scheduled_arrival_time.trim()
+    data.scheduled_arrival_time && /^\d{1,2}:\d{2}/.test(data.scheduled_arrival_time.trim())
+      ? data.scheduled_arrival_time.trim().slice(0, 5)
       : emp.scheduled_arrival_time || '09:00';
+  const arrivalTime2 =
+    data.scheduled_arrival_time_2 !== undefined
+      ? (/^\d{1,2}:\d{2}/.test(String(data.scheduled_arrival_time_2 || '').trim())
+          ? String(data.scheduled_arrival_time_2).trim().slice(0, 5)
+          : '')
+      : String(emp.scheduled_arrival_time_2 || '').trim();
   const dailyHours =
     data.daily_working_hours !== undefined && Number(data.daily_working_hours) > 0
       ? Math.min(24, Math.max(1, Number(data.daily_working_hours)))
@@ -1050,22 +1058,24 @@ export async function updateEmployeeAttendanceSchedule(
   const lunchFree =
     data.lunch_free_minutes === '' || data.lunch_free_minutes === null
       ? null
-      : data.lunch_free_minutes !== undefined
+      : data.lunch_free_minutes !== undefined && !Number.isNaN(Number(data.lunch_free_minutes))
         ? Math.min(180, Math.max(0, Math.round(Number(data.lunch_free_minutes))))
         : emp.lunch_free_minutes;
 
   const res = await pool.query(
     `UPDATE employees
      SET scheduled_arrival_time = $1,
-         daily_working_hours = $2,
-         monthly_working_hours = $2 * 30,
-         weekly_off_day = $3,
-         attendance_pin = $4,
-         lunch_free_minutes = $5
-     WHERE id = $6
+         scheduled_arrival_time_2 = $2,
+         daily_working_hours = $3,
+         monthly_working_hours = $3 * 30,
+         weekly_off_day = $4,
+         attendance_pin = $5,
+         lunch_free_minutes = $6
+     WHERE id = $7
      RETURNING id, employee_id, name, job_title, daily_working_hours,
-               scheduled_arrival_time, weekly_off_day, attendance_pin, lunch_free_minutes`,
-    [arrivalTime, dailyHours, weeklyOff, pin, lunchFree, employeeId]
+               scheduled_arrival_time, COALESCE(scheduled_arrival_time_2, '') AS scheduled_arrival_time_2,
+               weekly_off_day, attendance_pin, lunch_free_minutes`,
+    [arrivalTime, arrivalTime2, dailyHours, weeklyOff, pin, lunchFree, employeeId]
   );
   return res.rows[0];
 }
@@ -1717,6 +1727,7 @@ export async function getAttendanceAdminOverview() {
     pool.query(
       `SELECT id, employee_id, name, job_title, phone, daily_working_hours,
               COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
+              COALESCE(scheduled_arrival_time_2, '') AS scheduled_arrival_time_2,
               COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
               COALESCE(attendance_pin, '') AS attendance_pin,
               lunch_free_minutes,
