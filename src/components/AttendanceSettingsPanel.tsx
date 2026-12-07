@@ -66,6 +66,7 @@ interface EmployeeScheduleRow {
   scheduled_arrival_time: string;
   scheduled_arrival_time_2: string;
   weekly_off_day: string;
+  employment_status?: string;
   attendance_pin: string;
   lunch_free_minutes: number | string | null;
 }
@@ -161,13 +162,23 @@ export default function AttendanceSettingsPanel() {
         setDevices(Array.isArray(data.devices) ? data.devices : []);
         setEarlyRequests(Array.isArray(data.early_requests) ? data.early_requests : []);
         if (Array.isArray(data.employees)) {
+          const activeSortedEmployees = data.employees
+            .filter((e: EmployeeScheduleRow) => String(e?.employment_status || '').trim() !== 'منقطع عن العمل')
+            .sort((a: EmployeeScheduleRow, b: EmployeeScheduleRow) => {
+              const aId = String(a?.employee_id || '').trim();
+              const bId = String(b?.employee_id || '').trim();
+              if (!aId && !bId) return 0;
+              if (!aId) return 1;
+              if (!bId) return -1;
+              return aId.localeCompare(bId, undefined, { numeric: true, sensitivity: 'base' });
+            });
           if (!isEditingSchedules) {
             setEmployees((prev) => {
               if (!silent || forceReplaceForms || dirtyEmpIdsRef.current.size === 0) {
-                return data.employees;
+                return activeSortedEmployees;
               }
               const prevMap = new Map(prev.map((e) => [e.id, e]));
-              return data.employees.map((row: EmployeeScheduleRow) =>
+              return activeSortedEmployees.map((row: EmployeeScheduleRow) =>
                 dirtyEmpIdsRef.current.has(row.id) && prevMap.has(row.id) ? prevMap.get(row.id)! : row
               );
             });
@@ -260,6 +271,9 @@ export default function AttendanceSettingsPanel() {
         if (typeof (window as any).loadCompanySystemSettings === 'function') {
           (window as any).loadCompanySystemSettings(true);
         }
+      }
+      if (data.settings?.lunch_free_minutes !== undefined && typeof (window as any).syncGlobalLunchFreeMinutes === 'function') {
+        (window as any).syncGlobalLunchFreeMinutes(Number(data.settings.lunch_free_minutes));
       }
       setBanner({ type: 'success', text: 'تم حفظ إعدادات نظام الحضور والانصراف (QR) بنجاح' });
       notifyToast('تم حفظ إعدادات نظام الحضور والانصراف (QR)');

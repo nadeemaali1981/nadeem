@@ -577,6 +577,9 @@ async function initSchema() {
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS scheduled_arrival_time_2 TEXT DEFAULT '';
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS lunch_free_minutes INTEGER DEFAULT NULL;
         ALTER TABLE employee_attendance ADD COLUMN IF NOT EXISTS scheduled_arrival_time TEXT DEFAULT '';
+        ALTER TABLE employee_attendance ADD COLUMN IF NOT EXISTS lunch_out TEXT DEFAULT '';
+        ALTER TABLE employee_attendance ADD COLUMN IF NOT EXISTS lunch_in TEXT DEFAULT '';
+        ALTER TABLE employee_attendance ADD COLUMN IF NOT EXISTS lunch_break_hours NUMERIC DEFAULT 0;
         UPDATE employees SET current_year_start_date = hire_date WHERE (current_year_start_date IS NULL OR current_year_start_date = '') AND hire_date IS NOT NULL AND hire_date != '';
         UPDATE employees SET employment_status = 'على رأس عمله' WHERE employment_status IS NULL OR employment_status = '';
         UPDATE employees SET social_security_status = 'مستجد' WHERE social_security_status IS NULL OR social_security_status = '';
@@ -3191,9 +3194,14 @@ async function getEmployeeAttendance(empId) {
   const idNum = Number(empId);
   const rows = await all(
     `SELECT id, employee_id, work_date, COALESCE(scheduled_arrival_time, '') as scheduled_arrival_time,
-            check_in, break_out, break_in, check_out,
+            check_in, break_out, break_in,
+            COALESCE(lunch_out, '') as lunch_out,
+            COALESCE(lunch_in, '') as lunch_in,
+            check_out,
             official_holiday, leave_status, holiday_hours, work_hours,
-            first_leave_hours, second_leave_hours, final_work_hours, notes, created_at
+            first_leave_hours, second_leave_hours,
+            COALESCE(lunch_break_hours, 0) as lunch_break_hours,
+            final_work_hours, notes, created_at
      FROM employee_attendance
      WHERE employee_id = ?
      ORDER BY COALESCE(NULLIF(work_date, ''), '9999-99-99') ASC, id ASC`,
@@ -3239,6 +3247,8 @@ async function createEmployeeAttendance(empId, data = {}) {
   const checkIn = String(data.check_in || '').trim();
   const breakOut = String(data.break_out || '').trim();
   const breakIn = String(data.break_in || '').trim();
+  const lunchOut = String(data.lunch_out || '').trim();
+  const lunchIn = String(data.lunch_in || '').trim();
   const checkOut = String(data.check_out || '').trim();
   const officialHoliday = String(data.official_holiday || '').trim();
   const leaveStatus = String(data.leave_status || '').trim();
@@ -3246,19 +3256,22 @@ async function createEmployeeAttendance(empId, data = {}) {
   const workHours = Math.max(0, Math.round((Number(data.work_hours) || 0) * 10000) / 10000);
   const firstLeaveHours = Math.max(0, Math.round((Number(data.first_leave_hours) || 0) * 10000) / 10000);
   const secondLeaveHours = Math.max(0, Math.round((Number(data.second_leave_hours) || 0) * 10000) / 10000);
+  const lunchBreakHours = Math.max(0, Math.round((Number(data.lunch_break_hours) || 0) * 10000) / 10000);
   const finalWorkHours = Math.max(0, Math.round((Number(data.final_work_hours) || 0) * 10000) / 10000);
   const notes = String(data.notes || '').trim();
 
   const res = await run(
     `INSERT INTO employee_attendance (
-      employee_id, work_date, scheduled_arrival_time, check_in, break_out, break_in, check_out,
+      employee_id, work_date, scheduled_arrival_time, check_in, break_out, break_in,
+      lunch_out, lunch_in, check_out,
       official_holiday, leave_status, holiday_hours, work_hours,
-      first_leave_hours, second_leave_hours, final_work_hours, notes
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      first_leave_hours, second_leave_hours, lunch_break_hours, final_work_hours, notes
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
-      idNum, workDate, scheduledArrivalTime, checkIn, breakOut, breakIn, checkOut,
+      idNum, workDate, scheduledArrivalTime, checkIn, breakOut, breakIn,
+      lunchOut, lunchIn, checkOut,
       officialHoliday, leaveStatus, holidayHours, workHours,
-      firstLeaveHours, secondLeaveHours, finalWorkHours, notes
+      firstLeaveHours, secondLeaveHours, lunchBreakHours, finalWorkHours, notes
     ]
   );
 
@@ -3270,6 +3283,8 @@ async function createEmployeeAttendance(empId, data = {}) {
     check_in: checkIn,
     break_out: breakOut,
     break_in: breakIn,
+    lunch_out: lunchOut,
+    lunch_in: lunchIn,
     check_out: checkOut,
     official_holiday: officialHoliday,
     leave_status: leaveStatus,
@@ -3277,6 +3292,7 @@ async function createEmployeeAttendance(empId, data = {}) {
     work_hours: workHours,
     first_leave_hours: firstLeaveHours,
     second_leave_hours: secondLeaveHours,
+    lunch_break_hours: lunchBreakHours,
     final_work_hours: finalWorkHours,
     notes
   };
@@ -3313,6 +3329,8 @@ async function updateEmployeeAttendance(attId, data = {}) {
   const checkIn = data.check_in !== undefined ? String(data.check_in).trim() : (existing.check_in || '');
   const breakOut = data.break_out !== undefined ? String(data.break_out).trim() : (existing.break_out || '');
   const breakIn = data.break_in !== undefined ? String(data.break_in).trim() : (existing.break_in || '');
+  const lunchOut = data.lunch_out !== undefined ? String(data.lunch_out).trim() : (existing.lunch_out || '');
+  const lunchIn = data.lunch_in !== undefined ? String(data.lunch_in).trim() : (existing.lunch_in || '');
   const checkOut = data.check_out !== undefined ? String(data.check_out).trim() : (existing.check_out || '');
   const officialHoliday = data.official_holiday !== undefined ? String(data.official_holiday).trim() : (existing.official_holiday || '');
   const leaveStatus = data.leave_status !== undefined ? String(data.leave_status).trim() : (existing.leave_status || '');
@@ -3320,6 +3338,7 @@ async function updateEmployeeAttendance(attId, data = {}) {
   const workHours = data.work_hours !== undefined && data.work_hours !== '' ? Math.max(0, Math.round(Number(data.work_hours) * 10000) / 10000) : Number(existing.work_hours || 0);
   const firstLeaveHours = data.first_leave_hours !== undefined && data.first_leave_hours !== '' ? Math.max(0, Math.round(Number(data.first_leave_hours) * 10000) / 10000) : Number(existing.first_leave_hours || 0);
   const secondLeaveHours = data.second_leave_hours !== undefined && data.second_leave_hours !== '' ? Math.max(0, Math.round(Number(data.second_leave_hours) * 10000) / 10000) : Number(existing.second_leave_hours || 0);
+  const lunchBreakHours = data.lunch_break_hours !== undefined && data.lunch_break_hours !== '' ? Math.max(0, Math.round(Number(data.lunch_break_hours) * 10000) / 10000) : Number(existing.lunch_break_hours || 0);
   const finalWorkHours = data.final_work_hours !== undefined && data.final_work_hours !== '' ? Math.max(0, Math.round(Number(data.final_work_hours) * 10000) / 10000) : Number(existing.final_work_hours || 0);
   const notes = data.notes !== undefined ? String(data.notes).trim() : (existing.notes || '');
 
@@ -3330,6 +3349,8 @@ async function updateEmployeeAttendance(attId, data = {}) {
       check_in = ?,
       break_out = ?,
       break_in = ?,
+      lunch_out = ?,
+      lunch_in = ?,
       check_out = ?,
       official_holiday = ?,
       leave_status = ?,
@@ -3337,13 +3358,15 @@ async function updateEmployeeAttendance(attId, data = {}) {
       work_hours = ?,
       first_leave_hours = ?,
       second_leave_hours = ?,
+      lunch_break_hours = ?,
       final_work_hours = ?,
       notes = ?
      WHERE id = ?`,
     [
-      workDate, scheduledArrivalTime, checkIn, breakOut, breakIn, checkOut,
+      workDate, scheduledArrivalTime, checkIn, breakOut, breakIn,
+      lunchOut, lunchIn, checkOut,
       officialHoliday, leaveStatus, holidayHours, workHours,
-      firstLeaveHours, secondLeaveHours, finalWorkHours, notes, idNum
+      firstLeaveHours, secondLeaveHours, lunchBreakHours, finalWorkHours, notes, idNum
     ]
   );
 
@@ -3355,6 +3378,8 @@ async function updateEmployeeAttendance(attId, data = {}) {
     check_in: checkIn,
     break_out: breakOut,
     break_in: breakIn,
+    lunch_out: lunchOut,
+    lunch_in: lunchIn,
     check_out: checkOut,
     official_holiday: officialHoliday,
     leave_status: leaveStatus,
@@ -3362,6 +3387,7 @@ async function updateEmployeeAttendance(attId, data = {}) {
     work_hours: workHours,
     first_leave_hours: firstLeaveHours,
     second_leave_hours: secondLeaveHours,
+    lunch_break_hours: lunchBreakHours,
     final_work_hours: finalWorkHours,
     notes
   };

@@ -4569,6 +4569,8 @@ function getFilteredEmployeeAttendanceRows(): any[] {
           check_in: '',
           break_out: '',
           break_in: '',
+          lunch_out: '',
+          lunch_in: '',
           check_out: '',
           official_holiday: '',
           leave_status: '',
@@ -4576,6 +4578,7 @@ function getFilteredEmployeeAttendanceRows(): any[] {
           work_hours: 0,
           first_leave_hours: 0,
           second_leave_hours: 0,
+          lunch_break_hours: 0,
           final_work_hours: 0,
           notes: ''
         });
@@ -4726,6 +4729,7 @@ function updateEmployeeAttendanceSummaryUI(precomputedRows?: any[]) {
   let sumWorkMins = 0;
   let sumFirstLeaveMins = 0;
   let sumSecondLeaveMins = 0;
+  let sumLunchBreakMins = 0;
   let sumFinalMins = 0;
   let holidayDaysCount = 0;
   let leaveDaysCount = 0;
@@ -4737,6 +4741,7 @@ function updateEmployeeAttendanceSummaryUI(precomputedRows?: any[]) {
     sumWorkMins += hoursToExactMinutes(r.work_hours);
     sumFirstLeaveMins += hoursToExactMinutes(r.first_leave_hours);
     sumSecondLeaveMins += hoursToExactMinutes(r.second_leave_hours);
+    sumLunchBreakMins += hoursToExactMinutes(r.lunch_break_hours);
     sumFinalMins += fMins;
     if (String(r.official_holiday || '').trim()) holidayDaysCount++;
     if (String(r.leave_status || '').trim()) leaveDaysCount++;
@@ -4800,7 +4805,7 @@ function updateEmployeeAttendanceSummaryUI(precomputedRows?: any[]) {
       const adjRowHtml = showAdjustmentNoteRow
         ? `
           <tr style="background: ${adjBg}; font-weight: 800;">
-            <td colspan="12" style="text-align: right; color: ${adjColor}; padding-right: 0.9rem;">⚖️ ${escapeHtml(adjustmentSummaryText)}</td>
+            <td colspan="15" style="text-align: right; color: ${adjColor}; padding-right: 0.9rem;">⚖️ ${escapeHtml(adjustmentSummaryText)}</td>
             <td style="text-align: center; color: ${adjColor}; direction: ltr; font-weight: 900;">${formatSignedMinutesAsTime(totalAdjustmentMins)}</td>
             <td colspan="2" style="text-align: center; font-size: 0.78rem; color: ${adjColor};">قاعدة 30 يوماً</td>
           </tr>
@@ -4810,7 +4815,7 @@ function updateEmployeeAttendanceSummaryUI(precomputedRows?: any[]) {
       const finalApprovedRowHtml = totalAdjustmentMins !== 0
         ? `
           <tr style="background: #eff6ff; font-weight: 900; border-top: 2px solid #1e3a5f;">
-            <td colspan="12" style="text-align: right; color: #1e3a8a; padding-right: 0.9rem;">✅ الإجمالي النهائي المعتمد لساعات العمل (بعد تسوية نظام 30 يوماً)</td>
+            <td colspan="15" style="text-align: right; color: #1e3a8a; padding-right: 0.9rem;">✅ الإجمالي النهائي المعتمد لساعات العمل (بعد تسوية نظام 30 يوماً)</td>
             <td style="text-align: center; color: #1e3a8a; background: #dbeafe; direction: ltr; font-size: 10.5pt;">${formatHoursAsTime(adjustedFinalMins / 60)}</td>
             <td colspan="2"></td>
           </tr>
@@ -4819,13 +4824,14 @@ function updateEmployeeAttendanceSummaryUI(precomputedRows?: any[]) {
 
       tfoot.innerHTML = `
         <tr style="background: #f1f5f9; font-weight: 800;">
-          <td colspan="6" style="text-align: center; color: #1e293b;">الإجمالي الفعلي (${rows.length} يوم | دوام فعلي: ${workedDaysCount} يوم)</td>
+          <td colspan="8" style="text-align: center; color: #1e293b;">الإجمالي الفعلي (${rows.length} يوم | دوام فعلي: ${workedDaysCount} يوم)</td>
           <td style="text-align: center; color: #0284c7;">${holidayDaysCount} يوم</td>
           <td style="text-align: center; color: #b45309;">${leaveDaysCount} يوم</td>
           <td style="text-align: center; color: #0284c7; direction: ltr;">${formatHoursAsTime(sumHolidayMins / 60)}</td>
           <td style="text-align: center; color: #1e293b; direction: ltr;">${formatHoursAsTime(sumWorkMins / 60)}</td>
           <td style="text-align: center; color: #7c3aed; direction: ltr;">${formatHoursAsTime(sumFirstLeaveMins / 60)}</td>
           <td style="text-align: center; color: #7c3aed; direction: ltr;">${formatHoursAsTime(sumSecondLeaveMins / 60)}</td>
+          <td style="text-align: center; color: #0369a1; background: #f0f9ff; direction: ltr;">${formatHoursAsTime(sumLunchBreakMins / 60)}</td>
           <td style="text-align: center; color: #065f46; background: #ecfdf5; direction: ltr;">${formatHoursAsTime(sumFinalMins / 60)}</td>
           <td colspan="2"></td>
         </tr>
@@ -4834,6 +4840,28 @@ function updateEmployeeAttendanceSummaryUI(precomputedRows?: any[]) {
       `;
     }
   }
+}
+
+let globalLunchFreeMinutes: number = 30;
+(window as any).syncGlobalLunchFreeMinutes = function(mins: number) {
+  if (Number.isFinite(Number(mins)) && Number(mins) >= 0) {
+    globalLunchFreeMinutes = Math.min(180, Math.max(0, Math.round(Number(mins))));
+    if (activeEmployeeDetailId) renderEmployeeAttendanceTable();
+  }
+};
+
+function getActiveEmployeeLunchFreeMinutes(): number {
+  const activeEmpObj = (currentEmployeesList || []).find((e: any) => Number(e.id) === Number(activeEmployeeDetailId));
+  if (
+    activeEmpObj &&
+    activeEmpObj.lunch_free_minutes !== null &&
+    activeEmpObj.lunch_free_minutes !== undefined &&
+    String(activeEmpObj.lunch_free_minutes).trim() !== ''
+  ) {
+    const n = Number(activeEmpObj.lunch_free_minutes);
+    if (Number.isFinite(n) && n >= 0) return Math.min(180, Math.round(n));
+  }
+  return globalLunchFreeMinutes;
 }
 
 function renderEmployeeAttendanceTable() {
@@ -4846,7 +4874,7 @@ function renderEmployeeAttendanceTable() {
     const emptyMsg = isTerminated && terminationDate
       ? `الموظف منقطع عن العمل بتاريخ ${terminationDate} — لا توجد أيام تُعرض في الفترة المحددة بعد تاريخ الانقطاع.`
       : 'لا توجد أيام في الفترة المحددة.';
-    tbody.innerHTML = `<tr><td colspan="15" style="text-align: center; padding: 1.25rem; color: #991b1b; font-weight: 700;">${emptyMsg}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="18" style="text-align: center; padding: 1.25rem; color: #991b1b; font-weight: 700;">${emptyMsg}</td></tr>`;
     updateEmployeeAttendanceSummaryUI(rows);
     return;
   }
@@ -4854,11 +4882,12 @@ function renderEmployeeAttendanceTable() {
   const activeEmpObj = (currentEmployeesList || []).find((e: any) => Number(e.id) === Number(activeEmployeeDetailId));
   const defaultEmpArrival = String(activeEmpObj?.scheduled_arrival_time || '09:00').trim() || '09:00';
   const defaultEmpArrival2 = String(activeEmpObj?.scheduled_arrival_time_2 || '').trim();
+  const effectiveLunchFreeMins = getActiveEmployeeLunchFreeMinutes();
   const autoArrivalBadge = document.getElementById('empAutoArrivalSummaryBadge');
   if (autoArrivalBadge) {
     autoArrivalBadge.textContent = defaultEmpArrival2
-      ? `⏰ مواعيد الوصول المعتمدة (تلقائي): ${defaultEmpArrival}  |  ${defaultEmpArrival2}`
-      : `⏰ موعد الوصول المعتمد (تلقائي): ${defaultEmpArrival}`;
+      ? `⏰ مواعيد الوصول المعتمدة (تلقائي): ${defaultEmpArrival}  |  ${defaultEmpArrival2}  •  🍽️ استراحة غداء مجانية: ${effectiveLunchFreeMins} د`
+      : `⏰ موعد الوصول المعتمد (تلقائي): ${defaultEmpArrival}  •  🍽️ استراحة غداء مجانية: ${effectiveLunchFreeMins} د`;
   }
 
   const parseHHMM = (t: string) => {
@@ -4886,7 +4915,19 @@ function renderEmployeeAttendanceTable() {
     const wHours = Number(row.work_hours || 0);
     const fLeave = Number(row.first_leave_hours || 0);
     const sLeave = Number(row.second_leave_hours || 0);
+    const lBreak = Number(row.lunch_break_hours || 0);
     const finalH = Number(row.final_work_hours || 0);
+
+    const lunchTotalMins = computeMinutesDiffBetweenTimes(row.lunch_out || '', row.lunch_in || '');
+    const lunchDeductMins = hoursToExactMinutes(lBreak);
+    let lunchBadgeHtml = '';
+    if (lunchTotalMins !== null && lunchTotalMins > 0) {
+      if (lunchDeductMins > 0) {
+        lunchBadgeHtml = `<div style="margin-top: 2px; font-size: 0.68rem; font-weight: 800; color: #b91c1c; background: #fee2e2; border-radius: 4px; padding: 1px 4px; text-align: center;">🍽️ ${lunchTotalMins} د (خصم ${lunchDeductMins} د)</div>`;
+      } else {
+        lunchBadgeHtml = `<div style="margin-top: 2px; font-size: 0.68rem; font-weight: 800; color: #047857; background: #dcfce7; border-radius: 4px; padding: 1px 4px; text-align: center;">🍽️ ${lunchTotalMins} د (مجانية)</div>`;
+      }
+    }
     const offHol = String(row.official_holiday || '').trim();
     const lvStat = String(row.leave_status || '').trim();
     const rowSched = String(row.scheduled_arrival_time || '').trim();
@@ -4913,12 +4954,15 @@ function renderEmployeeAttendanceTable() {
       row.check_out ||
       row.break_out ||
       row.break_in ||
+      row.lunch_out ||
+      row.lunch_in ||
       offHol ||
       lvStat ||
       hHours > 0 ||
       wHours > 0 ||
       fLeave > 0 ||
       sLeave > 0 ||
+      lBreak > 0 ||
       row.notes
     );
 
@@ -4954,6 +4998,12 @@ function renderEmployeeAttendanceTable() {
         <td>
           <input type="time" class="form-input" id="empAttBreakIn_${key}" value="${escapeHtml(row.break_in || '')}" onchange="onEmployeeAttendanceDateChange('${key}', 'break_in', this.value)" style="text-align: center; direction: ltr;">
         </td>
+        <td style="background: #f0f9ff;">
+          <input type="time" class="form-input" id="empAttLunchOut_${key}" value="${escapeHtml(row.lunch_out || '')}" onchange="onEmployeeAttendanceDateChange('${key}', 'lunch_out', this.value)" title="وقت الخروج لاستراحة الغداء (${effectiveLunchFreeMins} دقيقة مجانية)" style="text-align: center; direction: ltr; border-color: #7dd3fc;">
+        </td>
+        <td style="background: #f0f9ff;">
+          <input type="time" class="form-input" id="empAttLunchIn_${key}" value="${escapeHtml(row.lunch_in || '')}" onchange="onEmployeeAttendanceDateChange('${key}', 'lunch_in', this.value)" title="وقت العودة من استراحة الغداء (${effectiveLunchFreeMins} دقيقة مجانية)" style="text-align: center; direction: ltr; border-color: #7dd3fc;">
+        </td>
         <td>
           <input type="time" class="form-input" id="empAttOut_${key}" value="${escapeHtml(row.check_out || '')}" onchange="onEmployeeAttendanceDateChange('${key}', 'check_out', this.value)" style="text-align: center; direction: ltr;">
         </td>
@@ -4982,6 +5032,10 @@ function renderEmployeeAttendanceTable() {
         </td>
         <td>
           <input type="text" inputmode="numeric" class="form-input" id="empAttSecondLeave_${key}" value="${sLeave > 0 ? formatHoursAsTime(sLeave) : ''}" placeholder="00:00" onchange="onEmployeeAttendanceDateChange('${key}', 'second_leave_hours', this.value)" style="text-align: center; font-weight: 700; color: #7c3aed; direction: ltr;">
+        </td>
+        <td style="background: #f0f9ff;">
+          <input type="text" inputmode="numeric" class="form-input erp-locked-field" id="empAttLunchHrs_${key}" value="${lBreak > 0 ? formatHoursAsTime(lBreak) : ''}" placeholder="00:00" readonly tabindex="-1" title="خصم استراحة غداء التلقائي (ما يتجاوز ${effectiveLunchFreeMins} دقيقة مجانية فقط يُخصم من ساعات العمل)" style="text-align: center; font-weight: 700; color: ${lBreak > 0 ? '#b91c1c' : '#0369a1'}; direction: ltr;">
+          ${lunchBadgeHtml}
         </td>
         <td style="background: #ecfdf5; font-weight: 900; color: #065f46; direction: ltr;" id="empAttFinal_${key}">
           ${formatHoursAsTime(finalH)}
@@ -5201,6 +5255,19 @@ async function loadEmployeeAttendance(empId: any, options?: { preserveFilters?: 
 
     currentEmployeeAttendanceList = Array.isArray(rows) ? rows : [];
     loadActiveEmployeeEarlyRequests(empId);
+    // Sync global free lunch minutes quietly from attendance settings
+    fetch('/api/attendance/admin/overview', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((ov) => {
+        const m = Number(ov?.settings?.lunch_free_minutes);
+        if (Number.isFinite(m) && m >= 0 && m !== globalLunchFreeMinutes) {
+          globalLunchFreeMinutes = Math.min(180, Math.round(m));
+          if (Number(activeEmployeeDetailId) === Number(empId)) {
+            renderEmployeeAttendanceTable();
+          }
+        }
+      })
+      .catch(() => {});
 
     // فحص وتحديث العطل الرسمية الأردنية تلقائياً لأي يوم فيه تسجيل دخول (مع إلغاء وقفة عرفة وتحديث مسميات أيام العيد)
     const autoUpdates: Array<Promise<any>> = [];
@@ -5299,6 +5366,8 @@ function onEmployeeAttendanceDateChange(workDate: string, field: string, rawValu
       check_in: '',
       break_out: '',
       break_in: '',
+      lunch_out: '',
+      lunch_in: '',
       check_out: '',
       official_holiday: '',
       leave_status: '',
@@ -5306,6 +5375,7 @@ function onEmployeeAttendanceDateChange(workDate: string, field: string, rawValu
       work_hours: 0,
       first_leave_hours: 0,
       second_leave_hours: 0,
+      lunch_break_hours: 0,
       final_work_hours: 0,
       notes: ''
     };
@@ -5374,6 +5444,19 @@ function onEmployeeAttendanceDateChange(workDate: string, field: string, rawValu
       row.first_leave_hours = 0;
       if (flInp) flInp.value = '';
     }
+  } else if (field === 'lunch_out' || field === 'lunch_in') {
+    row[field] = String(rawValue || '').trim();
+    const lunchTotalMins = computeMinutesDiffBetweenTimes(row.lunch_out, row.lunch_in);
+    const freeAllowance = getActiveEmployeeLunchFreeMinutes();
+    const lunchInp = document.getElementById(`empAttLunchHrs_${key}`) as HTMLInputElement | null;
+    if (lunchTotalMins !== null) {
+      const deductMins = Math.max(0, lunchTotalMins - freeAllowance);
+      row.lunch_break_hours = minutesToDecimalHours(deductMins);
+      if (lunchInp) lunchInp.value = deductMins > 0 ? formatHoursAsTime(row.lunch_break_hours) : '';
+    } else if (!row.lunch_out || !row.lunch_in) {
+      row.lunch_break_hours = 0;
+      if (lunchInp) lunchInp.value = '';
+    }
   } else if (field === 'official_holiday') {
     row.official_holiday = String(rawValue || '').trim();
     const holSel = document.getElementById(`empAttHoliday_${key}`) as HTMLSelectElement | null;
@@ -5388,7 +5471,7 @@ function onEmployeeAttendanceDateChange(workDate: string, field: string, rawValu
     }
   } else if (field === 'leave_status' || field === 'notes') {
     row[field] = String(rawValue || '').trim();
-  } else if (field === 'holiday_hours' || field === 'work_hours' || field === 'first_leave_hours') {
+  } else if (field === 'holiday_hours' || field === 'work_hours' || field === 'first_leave_hours' || field === 'lunch_break_hours') {
     return;
   } else if (field === 'second_leave_hours') {
     const valHours = parseTimeDurationToHours(rawValue);
@@ -5397,10 +5480,13 @@ function onEmployeeAttendanceDateChange(workDate: string, field: string, rawValu
     if (inp) inp.value = valHours > 0 ? formatHoursAsTime(valHours) : '';
   }
 
-  // إعادة احتساب إجمالي ساعات العمل النهائية بصيغة الوقت (HH:MM)
+  // إعادة احتساب إجمالي ساعات العمل النهائية بصيغة الوقت (HH:MM) شاملة خصم استراحة الغداء
   const finalMins = Math.max(
     0,
-    hoursToExactMinutes(row.work_hours) - hoursToExactMinutes(row.first_leave_hours) - hoursToExactMinutes(row.second_leave_hours)
+    hoursToExactMinutes(row.work_hours)
+      - hoursToExactMinutes(row.first_leave_hours)
+      - hoursToExactMinutes(row.second_leave_hours)
+      - hoursToExactMinutes(row.lunch_break_hours)
   );
   const finalHours = minutesToDecimalHours(finalMins);
   row.final_work_hours = finalHours;
@@ -5421,6 +5507,10 @@ function onEmployeeAttendanceDateChange(workDate: string, field: string, rawValu
       row.holiday_hours = 0;
       if (holInp) holInp.value = '';
     }
+  }
+
+  if (field === 'lunch_out' || field === 'lunch_in') {
+    renderEmployeeAttendanceTable();
   }
 
   updateEmployeeAttendanceSummaryUI();
@@ -5455,6 +5545,11 @@ function onEmployeeAttendanceDateChange(workDate: string, field: string, rawValu
     } else if (field === 'break_out' || field === 'break_in') {
       base[field] = row[field] || '';
       base.first_leave_hours = row.first_leave_hours || 0;
+      base.final_work_hours = row.final_work_hours || 0;
+      base.holiday_hours = row.holiday_hours || 0;
+    } else if (field === 'lunch_out' || field === 'lunch_in') {
+      base[field] = row[field] || '';
+      base.lunch_break_hours = row.lunch_break_hours || 0;
       base.final_work_hours = row.final_work_hours || 0;
       base.holiday_hours = row.holiday_hours || 0;
     } else if (field === 'second_leave_hours') {

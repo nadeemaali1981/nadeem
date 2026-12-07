@@ -61,6 +61,9 @@ export async function ensureAttendanceSchema(): Promise<void> {
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS bound_device_at TIMESTAMPTZ NULL;
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS bound_device_ip TEXT DEFAULT '';
       ALTER TABLE employee_attendance ADD COLUMN IF NOT EXISTS scheduled_arrival_time TEXT DEFAULT '';
+      ALTER TABLE employee_attendance ADD COLUMN IF NOT EXISTS lunch_out TEXT DEFAULT '';
+      ALTER TABLE employee_attendance ADD COLUMN IF NOT EXISTS lunch_in TEXT DEFAULT '';
+      ALTER TABLE employee_attendance ADD COLUMN IF NOT EXISTS lunch_break_hours NUMERIC DEFAULT 0;
 
       UPDATE employees SET scheduled_arrival_time = '09:00'
       WHERE scheduled_arrival_time IS NULL OR scheduled_arrival_time = '';
@@ -459,31 +462,45 @@ async function syncLogToErpAttendance(logId: number, queryClient?: { query: (sql
     [logId]
   );
   const allBreaks = breaksRes.rows || [];
-  const firstBreak = allBreaks[0] || null;
-  const extraBreaks = allBreaks.slice(1);
+  const regularBreaks = allBreaks.filter((b: any) => b.break_type !== 'lunch');
+  const lunchBreaks = allBreaks.filter((b: any) => b.break_type === 'lunch');
+
+  const firstRegular = regularBreaks[0] || null;
+  const extraRegulars = regularBreaks.slice(1);
+  const firstLunch = lunchBreaks[0] || null;
+  const lastLunch = lunchBreaks.length > 0 ? lunchBreaks[lunchBreaks.length - 1] : null;
 
   const checkInStr = log.check_in_at ? getAmmanShortTime(new Date(log.check_in_at)) : '';
-  const breakOutStr = firstBreak?.departed_at ? getAmmanShortTime(new Date(firstBreak.departed_at)) : '';
-  const breakInStr = firstBreak?.returned_at ? getAmmanShortTime(new Date(firstBreak.returned_at)) : '';
+  const breakOutStr = firstRegular?.departed_at ? getAmmanShortTime(new Date(firstRegular.departed_at)) : '';
+  const breakInStr = firstRegular?.returned_at ? getAmmanShortTime(new Date(firstRegular.returned_at)) : '';
+  const lunchOutStr = firstLunch?.departed_at ? getAmmanShortTime(new Date(firstLunch.departed_at)) : '';
+  const lunchInStr = lastLunch?.returned_at ? getAmmanShortTime(new Date(lastLunch.returned_at)) : '';
   const checkOutStr = log.check_out_at ? getAmmanShortTime(new Date(log.check_out_at)) : '';
 
   const isCompleted = log.status === 'completed';
 
-  // Exact minutes for 1st break deductible & 2nd+ breaks deductible
-  const firstLeaveMins = firstBreak?.returned_at
-    ? Math.max(0, Math.round((Number(firstBreak.deductible_seconds) || 0) / 60))
+  // Exact minutes for regular breaks vs deductible lunch break
+  const firstLeaveMins = firstRegular?.returned_at
+    ? Math.max(0, Math.round((Number(firstRegular.deductible_seconds) || 0) / 60))
     : 0;
-  const secondLeaveMins = extraBreaks.reduce(
+  const secondLeaveMins = extraRegulars.reduce(
+    (sum: number, b: any) => sum + (b.returned_at ? Math.max(0, Math.round((Number(b.deductible_seconds) || 0) / 60)) : 0),
+    0
+  );
+  const lunchDeductibleMins = lunchBreaks.reduce(
     (sum: number, b: any) => sum + (b.returned_at ? Math.max(0, Math.round((Number(b.deductible_seconds) || 0) / 60)) : 0),
     0
   );
 
   const workMins = isCompleted ? Math.max(0, Math.round((Number(log.total_shift_seconds) || 0) / 60)) : 0;
-  const finalMins = isCompleted ? Math.max(0, workMins - firstLeaveMins - secondLeaveMins) : 0;
+  const finalMins = isCompleted
+    ? Math.max(0, workMins - firstLeaveMins - secondLeaveMins - lunchDeductibleMins)
+    : 0;
 
   const workHours = isCompleted ? Math.round((workMins / 60) * 10000) / 10000 : 0;
   const firstLeaveHours = Math.round((firstLeaveMins / 60) * 10000) / 10000;
   const secondLeaveHours = Math.round((secondLeaveMins / 60) * 10000) / 10000;
+  const lunchBreakHours = Math.round((lunchDeductibleMins / 60) * 10000) / 10000;
   const finalWorkHours = isCompleted ? Math.round((finalMins / 60) * 10000) / 10000 : 0;
 
   // Build informative Arabic note for the ERP schedule table
@@ -537,22 +554,28 @@ async function syncLogToErpAttendance(logId: number, queryClient?: { query: (sql
         check_in = $2,
         break_out = $3,
         break_in = $4,
-        check_out = $5,
-        work_hours = $6,
-        first_leave_hours = $7,
-        second_leave_hours = $8,
-        final_work_hours = $9,
-        notes = $10
-       WHERE id = $11`,
+        lunch_out = $5,
+        lunch_in = $6,
+        check_out = $7,
+        work_hours = $8,
+        first_leave_hours = $9,
+        second_leave_hours = $10,
+        lunch_break_hours = $11,
+        final_work_hours = $12,
+        notes = $13
+       WHERE id = $14`,
       [
         mergedSched,
         checkInStr,
         breakOutStr,
         breakInStr,
+        lunchOutStr,
+        lunchInStr,
         checkOutStr,
         workHours,
         firstLeaveHours,
         secondLeaveHours,
+        lunchBreakHours,
         finalWorkHours,
         shouldOverwriteNote ? qrNote : existingNote,
         primaryRow.id
@@ -568,9 +591,10 @@ async function syncLogToErpAttendance(logId: number, queryClient?: { query: (sql
   } else {
     await dbClient.query(
       `INSERT INTO employee_attendance (
-        employee_id, work_date, scheduled_arrival_time, check_in, break_out, break_in, check_out,
-        work_hours, first_leave_hours, second_leave_hours, final_work_hours, notes
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+        employee_id, work_date, scheduled_arrival_time, check_in, break_out, break_in,
+        lunch_out, lunch_in, check_out,
+        work_hours, first_leave_hours, second_leave_hours, lunch_break_hours, final_work_hours, notes
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
       [
         log.employee_id,
         log.work_date,
@@ -578,10 +602,13 @@ async function syncLogToErpAttendance(logId: number, queryClient?: { query: (sql
         checkInStr,
         breakOutStr,
         breakInStr,
+        lunchOutStr,
+        lunchInStr,
         checkOutStr,
         workHours,
         firstLeaveHours,
         secondLeaveHours,
+        lunchBreakHours,
         finalWorkHours,
         qrNote
       ]
@@ -944,14 +971,16 @@ export async function getAttendanceEmployeesPublic() {
   const res = await pool.query(
     `SELECT id, employee_id, name, job_title, daily_working_hours,
             COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
+            COALESCE(scheduled_arrival_time_2, '') AS scheduled_arrival_time_2,
             COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
             COALESCE(employment_status, 'على رأس عمله') AS employment_status,
             lunch_free_minutes,
             CASE WHEN COALESCE(TRIM(attendance_pin), '') != '' THEN TRUE ELSE FALSE END AS has_pin
      FROM employees
+     WHERE COALESCE(TRIM(employment_status), 'على رأس عمله') <> 'منقطع عن العمل'
      ORDER BY id ASC`
   );
-  return res.rows.map((e) => ({
+  const mapped = res.rows.map((e) => ({
     ...e,
     daily_working_hours: Number(e.daily_working_hours || 8),
     effective_lunch_free_minutes:
@@ -959,6 +988,15 @@ export async function getAttendanceEmployeesPublic() {
         ? Number(e.lunch_free_minutes)
         : settings.lunch_free_minutes
   }));
+  mapped.sort((a, b) => {
+    const aId = String(a?.employee_id || '').trim();
+    const bId = String(b?.employee_id || '').trim();
+    if (!aId && !bId) return 0;
+    if (!aId) return 1;
+    if (!bId) return -1;
+    return aId.localeCompare(bId, undefined, { numeric: true, sensitivity: 'base' });
+  });
+  return mapped;
 }
 
 export async function loginAttendanceEmployee(employeeId: number, pin?: string, deviceId?: string) {
@@ -1739,6 +1777,7 @@ export async function getAttendanceAdminOverview() {
               COALESCE(bound_device_name, '') AS bound_device_name,
               bound_device_at
        FROM employees
+       WHERE COALESCE(TRIM(employment_status), 'على رأس عمله') <> 'منقطع عن العمل'
        ORDER BY id ASC`
     ),
     pool.query(
@@ -1761,17 +1800,26 @@ export async function getAttendanceAdminOverview() {
     settings,
     devices,
     early_requests: earlyRes.rows,
-    employees: empRes.rows.map((e) => ({
-      ...e,
-      phone: e.phone || '',
-      daily_working_hours: Number(e.daily_working_hours || 8),
-      qr_link_version: Math.max(1, Number(e.qr_link_version || 1)),
-      bound_device_id: e.bound_device_id || '',
-      bound_device_name: e.bound_device_name || '',
-      bound_device_at: e.bound_device_at || null,
-      is_device_bound: Boolean(String(e.bound_device_id || '').trim()),
-      personal_token: signEmployeeSessionToken(e.id, Math.max(1, Number(e.qr_link_version || 1)))
-    })),
+    employees: empRes.rows
+      .map((e) => ({
+        ...e,
+        phone: e.phone || '',
+        daily_working_hours: Number(e.daily_working_hours || 8),
+        qr_link_version: Math.max(1, Number(e.qr_link_version || 1)),
+        bound_device_id: e.bound_device_id || '',
+        bound_device_name: e.bound_device_name || '',
+        bound_device_at: e.bound_device_at || null,
+        is_device_bound: Boolean(String(e.bound_device_id || '').trim()),
+        personal_token: signEmployeeSessionToken(e.id, Math.max(1, Number(e.qr_link_version || 1)))
+      }))
+      .sort((a, b) => {
+        const aId = String(a?.employee_id || '').trim();
+        const bId = String(b?.employee_id || '').trim();
+        if (!aId && !bId) return 0;
+        if (!aId) return 1;
+        if (!bId) return -1;
+        return aId.localeCompare(bId, undefined, { numeric: true, sensitivity: 'base' });
+      }),
     today_logs: todayLogsRes.rows.map((l) => ({
       ...l,
       total_shift_seconds: Number(l.total_shift_seconds || 0),
