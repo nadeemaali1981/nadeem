@@ -1,5 +1,12 @@
 // @ts-nocheck
 import { calculateMonthlyPayroll, calculatePayrollRates, computeNextEmployeeNumber } from '../lib/payroll';
+import { COMPANY_SETTINGS_LOCAL_KEY, normalizeCompanySettings } from '../lib/companySettings';
+import {
+  broadcastCompanySettingsUpdated,
+  COMPANY_SETTINGS_BROADCAST_CHANNEL,
+  COMPANY_SETTINGS_STORAGE_EVENT_KEY
+} from '../lib/terminalSync';
+import { getAmmanYearNumber } from '../lib/ammanTime';
 
 export function mountModulesController() {
   if (typeof window === 'undefined') return;
@@ -23,6 +30,249 @@ function formatCurrency(val) {
   const num = parseFloat(val) || 0;
   return num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
+
+// Company & System Global Settings State (بيانات المنشأة والنظام + العام التلقائي)
+let currentCompanySettings = (() => {
+  try {
+    const raw = localStorage.getItem(COMPANY_SETTINGS_LOCAL_KEY);
+    return normalizeCompanySettings(raw ? JSON.parse(raw) : null);
+  } catch {
+    return normalizeCompanySettings(null);
+  }
+})();
+
+function getCompanyCurrencySymbol() {
+  return currentCompanySettings?.currency_symbol || 'د.أ';
+}
+
+function getCompanyCurrencyName() {
+  return currentCompanySettings?.currency_name_ar || 'دينار أردني';
+}
+
+function getCompanyDisplayName() {
+  return currentCompanySettings?.company_name || 'نديم للحسابات';
+}
+
+function syncYearSelectOptions(selectId: string, currentYear: number, forceSelectCurrent = false) {
+  const sel = document.getElementById(selectId) as HTMLSelectElement | null;
+  if (!sel) return;
+  const currentYearStr = String(currentYear);
+  const existingVals = new Set(Array.from(sel.options).map((o) => String(o.value)));
+  const yearsToEnsure = [currentYear - 1, currentYear, currentYear + 1, currentYear + 2];
+  let changed = false;
+  for (const y of yearsToEnsure) {
+    const yStr = String(y);
+    if (!existingVals.has(yStr)) {
+      const opt = document.createElement('option');
+      opt.value = yStr;
+      opt.textContent = yStr;
+      sel.appendChild(opt);
+      existingVals.add(yStr);
+      changed = true;
+    }
+  }
+  if (changed) {
+    const sorted = Array.from(sel.options).sort((a, b) => Number(a.value) - Number(b.value));
+    const prevVal = sel.value;
+    sel.innerHTML = '';
+    sorted.forEach((o) => sel.appendChild(o));
+    sel.value = prevVal;
+  }
+  if (forceSelectCurrent || !sel.dataset.userSelectedYear) {
+    sel.value = currentYearStr;
+  }
+  if (!sel.dataset.yearBound) {
+    sel.dataset.yearBound = '1';
+    sel.addEventListener('change', () => {
+      sel.dataset.userSelectedYear = '1';
+    });
+  }
+}
+
+function applyCompanySystemSettings(input?: any, forceOverwriteInputs = false) {
+  currentCompanySettings = normalizeCompanySettings(input || currentCompanySettings);
+  const s = currentCompanySettings;
+  const currentYear = getAmmanYearNumber();
+  s.financial_year = currentYear;
+
+  try {
+    localStorage.setItem(COMPANY_SETTINGS_LOCAL_KEY, JSON.stringify(s));
+  } catch {}
+
+  // 1. Document title
+  try {
+    document.title = `${s.company_name} - نظام ERP لإدارة الحسابات ودفتر اليومية`;
+  } catch {}
+
+  // 2. Main Header & Print Header
+  const headerNameEl = document.getElementById('headerCompanyName');
+  if (headerNameEl) headerNameEl.textContent = s.company_name;
+
+  const printTitleEl = document.getElementById('printCompanyTitle');
+  if (printTitleEl) printTitleEl.textContent = s.company_name;
+
+  // 3. Settings Form Inputs
+  const compInput = document.getElementById('settingCompanyName') as HTMLInputElement | null;
+  if (compInput && (forceOverwriteInputs || document.activeElement !== compInput)) {
+    compInput.value = s.company_name;
+  }
+
+  const curSelect = document.getElementById('settingCurrency') as HTMLSelectElement | HTMLInputElement | null;
+  if (curSelect && (forceOverwriteInputs || document.activeElement !== curSelect)) {
+    if (curSelect.tagName === 'SELECT') {
+      const sel = curSelect as HTMLSelectElement;
+      const hasOpt = Array.from(sel.options).some((o) => o.value === s.currency);
+      if (!hasOpt) {
+        const opt = document.createElement('option');
+        opt.value = s.currency;
+        opt.textContent = s.currency;
+        sel.appendChild(opt);
+      }
+      sel.value = s.currency;
+    } else {
+      curSelect.value = s.currency;
+    }
+  }
+
+  const yearInput = document.getElementById('settingFinancialYear') as HTMLInputElement | null;
+  if (yearInput) {
+    yearInput.value = String(currentYear);
+  }
+
+  // 4. Currency symbols & headers across all pages
+  document.querySelectorAll('.erp-currency-symbol').forEach((el) => {
+    el.textContent = s.currency_symbol;
+  });
+  document.querySelectorAll('.erp-currency-name').forEach((el) => {
+    el.textContent = s.currency_name_ar;
+  });
+  document.querySelectorAll('.erp-currency-with-bi').forEach((el) => {
+    el.textContent = s.currency_with_bi_ar;
+  });
+
+  // 5. Auto-sync current year across year dropdowns & search placeholders
+  syncYearSelectOptions('empMonthlyEntYearFilter', currentYear, false);
+  syncYearSelectOptions('empAttendanceYearFilter', currentYear, false);
+
+  const histSearch = document.getElementById('historySearchInput') as HTMLInputElement | null;
+  if (histSearch && histSearch.placeholder.includes('202')) {
+    histSearch.placeholder = `🔍 بحث في السجل (اكتب التاريخ مثل ${currentYear}-11 أو اسم اليوم مثل الأحد)...`;
+  }
+}
+
+async function loadCompanySystemSettings(forceOverwriteInputs = false) {
+  applyCompanySystemSettings(currentCompanySettings, forceOverwriteInputs);
+  try {
+    const res = await fetch('/api/settings/company', { cache: 'no-store' });
+    const data = await res.json();
+    if (res.ok && data?.success && data?.settings) {
+      applyCompanySystemSettings(data.settings, forceOverwriteInputs);
+    }
+  } catch {}
+}
+
+async function saveCompanySystemSettings() {
+  const compInput = document.getElementById('settingCompanyName') as HTMLInputElement | null;
+  const curInput = document.getElementById('settingCurrency') as HTMLSelectElement | HTMLInputElement | null;
+  const saveBtn = document.getElementById('btnSaveCompanySettings') as HTMLButtonElement | null;
+
+  const companyName = String(compInput?.value || '').trim();
+  const currency = String(curInput?.value || 'دينار أردني (JOD)').trim();
+
+  if (!companyName) {
+    if (typeof showToast === 'function') showToast('يرجى إدخال اسم المنشأة / المحل');
+    compInput?.focus();
+    return;
+  }
+
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.textContent = 'جاري الحفظ والتطبيق...';
+  }
+
+  try {
+    const res = await fetch('/api/settings/company', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ company_name: companyName, currency })
+    });
+    const data = await res.json();
+    if (!res.ok || !data?.success || !data?.settings) {
+      throw new Error(data?.error || 'تعذر حفظ بيانات المنشأة والنظام');
+    }
+
+    applyCompanySystemSettings(data.settings, true);
+    broadcastCompanySettingsUpdated(data.settings);
+
+    // Refresh any cached tables that embed currency symbol dynamically
+    if (typeof (window as any).loadCashMovements === 'function' && cashMovementsCache.length > 0) {
+      (window as any).loadCashMovements();
+    }
+    if (typeof (window as any).loadPerfumeMovements === 'function' && perfumeMovementsCache.length > 0) {
+      (window as any).loadPerfumeMovements();
+    }
+    if (typeof (window as any).loadExtraRevMovements === 'function' && extraRevMovementsCache.length > 0) {
+      (window as any).loadExtraRevMovements();
+    }
+
+    if (typeof showToast === 'function') {
+      showToast(`تم حفظ وتطبيق بيانات "${data.settings.company_name}" على جميع الصفحات بنجاح`);
+    }
+  } catch (err: any) {
+    if (typeof showToast === 'function') {
+      showToast(err?.message || 'حدث خطأ أثناء حفظ بيانات المنشأة');
+    }
+  } finally {
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = '💾 حفظ وتطبيق التغييرات على جميع الصفحات';
+    }
+  }
+}
+
+(window as any).getCompanySettings = () => ({ ...currentCompanySettings, financial_year: getAmmanYearNumber() });
+(window as any).getCompanyCurrencySymbol = getCompanyCurrencySymbol;
+(window as any).getCompanyCurrencyName = getCompanyCurrencyName;
+(window as any).getCompanyDisplayName = getCompanyDisplayName;
+(window as any).applyCompanySystemSettings = applyCompanySystemSettings;
+(window as any).loadCompanySystemSettings = loadCompanySystemSettings;
+(window as any).saveCompanySystemSettings = saveCompanySystemSettings;
+
+// Keep financial year auto-updated & listen for cross-tab company settings updates
+try {
+  window.setInterval(() => {
+    const yNow = getAmmanYearNumber();
+    if (currentCompanySettings.financial_year !== yNow) {
+      applyCompanySystemSettings({ ...currentCompanySettings, financial_year: yNow }, false);
+    }
+  }, 60 * 1000);
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      const yNow = getAmmanYearNumber();
+      if (currentCompanySettings.financial_year !== yNow) {
+        applyCompanySystemSettings({ ...currentCompanySettings, financial_year: yNow }, false);
+      }
+    }
+  });
+
+  if ('BroadcastChannel' in window) {
+    const compChannel = new BroadcastChannel(COMPANY_SETTINGS_BROADCAST_CHANNEL);
+    compChannel.onmessage = (ev) => {
+      if (ev?.data?.settings) {
+        applyCompanySystemSettings(ev.data.settings, false);
+      }
+    };
+  }
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === COMPANY_SETTINGS_STORAGE_EVENT_KEY && ev.newValue) {
+      try {
+        const parsed = JSON.parse(ev.newValue);
+        if (parsed?.settings) applyCompanySystemSettings(parsed.settings, false);
+      } catch {}
+    }
+  });
+} catch {}
 
 // 1. Sales Module (جدول وفلاتر وتحليلات المبيعات)
 async function loadSalesTab() {
@@ -3202,9 +3452,9 @@ function computeEmployeeMonthlyEntitlementForMonth(year: number, month: number) 
         : `حالة الضمان (${ssStatus}) ← 0.000`,
     sales_commission: monthSales > 0
       ? (salesCommInfo.rate > 0
-          ? `مبيعات شهر ${pad(month)}/${year} (${formatWageDecimals(monthSales, 3)} د.أ) × ${salesCommInfo.ratePctLabel}`
-          : `مبيعات شهر ${pad(month)}/${year} (${formatWageDecimals(monthSales, 3)} د.أ) — 1,999 فما دون ← نسبة 0.000`)
-      : `مبيعات شهر ${pad(month)}/${year}: 0.000 د.أ ← 0.000`,
+          ? `مبيعات شهر ${pad(month)}/${year} (${formatWageDecimals(monthSales, 3)} ${getCompanyCurrencySymbol()}) × ${salesCommInfo.ratePctLabel}`
+          : `مبيعات شهر ${pad(month)}/${year} (${formatWageDecimals(monthSales, 3)} ${getCompanyCurrencySymbol()}) — 1,999 فما دون ← نسبة 0.000`)
+      : `مبيعات شهر ${pad(month)}/${year}: 0.000 ${getCompanyCurrencySymbol()} ← 0.000`,
     deduction_social_security: isMonthAfterTermination
       ? `متوقف بعد تاريخ الانقطاع (${terminationDate})`
       : ssStatus === 'مسجّل'
@@ -4759,7 +5009,7 @@ async function fetchActiveEmployeePersonalLink() {
     if (!info) return;
     const digits = String(info.phone || '').replace(/[^\d]/g, '');
     const intlPhone = digits.startsWith('07') && digits.length === 10 ? ('962' + digits.slice(1)) : digits;
-    const msg = `مرحباً ${info.name}،\nهذا رابطك الشخصي لتسجيل الحضور والمغادرات والانصراف عبر مسح رمز QR من هاتفك:\n${info.fullUrl}\n\n💡 افتح الرابط واحفظه على الشاشة الرئيسية لهاتفك ليتم تثبيت دوامك تلقائياً على جدول دوامك.`;
+    const msg = `مرحباً ${info.name}،\nهذا رابطك الشخصي لتسجيل الحضور والمغادرات والانصراف عبر مسح رمز QR من هاتفك في ${getCompanyDisplayName()}:\n${info.fullUrl}\n\n⚠️ مهم: افتح الرابط في متصفح الهاتف الأساسي (Safari أو Chrome) لأن الرابط يتفعّل على جهاز واحد فقط معتمد (أول جهاز يتم فتح الرابط منه) ويربط هاتفك باسمك تلقائياً.`;
     const waUrl = intlPhone
       ? `https://wa.me/${intlPhone}?text=${encodeURIComponent(msg)}`
       : `https://wa.me/?text=${encodeURIComponent(msg)}`;
@@ -5462,7 +5712,7 @@ let empEditModalQrEmpPhone = '';
   }
   const digits = String(empEditModalQrEmpPhone || '').replace(/[^\d]/g, '');
   const intlPhone = digits.startsWith('07') && digits.length === 10 ? ('962' + digits.slice(1)) : digits;
-  const msg = `مرحباً ${empEditModalQrEmpName || ''}،\nهذا رابطك الشخصي لتسجيل الحضور والمغادرات والانصراف عبر مسح رمز QR من هاتفك:\n${url}\n\n💡 افتح الرابط مرة واحدة لربط هاتفك، وبعدها يمكنك المسح مباشرة من كاميرا الهاتف العادية كل يوم.`;
+  const msg = `مرحباً ${empEditModalQrEmpName || ''}،\nهذا رابطك الشخصي لتسجيل الحضور والمغادرات والانصراف عبر مسح رمز QR من هاتفك في ${getCompanyDisplayName()}:\n${url}\n\n⚠️ مهم: افتح الرابط في متصفح الهاتف الأساسي (Safari أو Chrome) لأن الرابط يتفعّل على جهاز واحد فقط معتمد (أول جهاز يتم فتح الرابط منه) ويربط هاتفك باسمك تلقائياً.`;
   const waUrl = intlPhone
     ? `https://wa.me/${intlPhone}?text=${encodeURIComponent(msg)}`
     : `https://wa.me/?text=${encodeURIComponent(msg)}`;
@@ -6049,6 +6299,9 @@ window.showSettingsSection = function(secId, btnEl) {
   if (secId === 'sec_attendance_qr') {
     window.dispatchEvent(new CustomEvent('attendance-settings-opened'));
   }
+  if (secId === 'sec_system_general') {
+    loadCompanySystemSettings(true);
+  }
   if (secId === 'sec_daily_sales') {
     const activeBranch = document.querySelector('.daily-settings-branch-panel.active') || document.getElementById('branch_daily_sales_fields');
     if (activeBranch && typeof (window as any).showDailySettingsBranch === 'function') {
@@ -6203,8 +6456,7 @@ window.applyCustomFieldNames = function() {
 };
 
 window.loadSettingsTab = function() {
-  const compName = document.getElementById('settingCompanyName');
-  if (compName && !compName.value) compName.value = 'نديم للحسابات';
+  loadCompanySystemSettings(true);
   window.populateSettingsFieldInputs();
   window.applyCustomFieldNames();
   if (typeof window.renderExpenseSettingsTables === 'function') {
@@ -6995,14 +7247,15 @@ async function loadCashMovements() {
     const summary = data.summary || { total_credit: 0, total_debit: 0, net_balance: 0, count: 0 };
 
     // Update KPI Cards
+    const curSym = getCompanyCurrencySymbol();
     const netEl = document.getElementById('kpiCashOpeningNet');
-    if (netEl) netEl.textContent = formatCurrency(summary.net_balance) + ' د.أ';
+    if (netEl) netEl.textContent = formatCurrency(summary.net_balance) + ' ' + curSym;
 
     const creditEl = document.getElementById('kpiCashOpeningTotalCredit');
-    if (creditEl) creditEl.textContent = '+' + formatCurrency(summary.total_credit) + ' د.أ';
+    if (creditEl) creditEl.textContent = '+' + formatCurrency(summary.total_credit) + ' ' + curSym;
 
     const debitEl = document.getElementById('kpiCashOpeningTotalDebit');
-    if (debitEl) debitEl.textContent = '-' + formatCurrency(summary.total_debit) + ' د.أ';
+    if (debitEl) debitEl.textContent = '-' + formatCurrency(summary.total_debit) + ' ' + curSym;
 
     const countEl = document.getElementById('kpiCashOpeningCount');
     if (countEl) countEl.textContent = String(summary.count);
@@ -7033,7 +7286,7 @@ async function loadCashMovements() {
                 ${d > 0 ? '-' + formatCurrency(d) : '-'}
               </td>
               <td style="text-align: center; font-weight: 800; color: #0284c7; background: #f0f9ff; direction: ltr;">
-                ${formatCurrency(bal)} د.أ
+                ${formatCurrency(bal)} ${curSym}
               </td>
               <td style="text-align: center;">
                 <button type="button" class="btn btn-danger btn-sm" onclick="deleteCashMovement(${m.id})" title="حذف هذه الحركة" style="padding: 2px 7px; font-size: 0.75rem;">
@@ -7052,7 +7305,7 @@ async function loadCashMovements() {
           <td colspan="3" style="text-align: right; padding: 0.75rem 1rem;">المجموع الكلي:</td>
           <td style="text-align: center; color: #059669; font-weight: 800; background: #ecfdf5;">+${formatCurrency(summary.total_credit)}</td>
           <td style="text-align: center; color: #dc2626; font-weight: 800; background: #fef2f2;">-${formatCurrency(summary.total_debit)}</td>
-          <td style="text-align: center; color: #0284c7; font-weight: 900; background: #e0f2fe; direction: ltr;">${formatCurrency(summary.net_balance)} د.أ</td>
+          <td style="text-align: center; color: #0284c7; font-weight: 900; background: #e0f2fe; direction: ltr;">${formatCurrency(summary.net_balance)} ${curSym}</td>
           <td></td>
         </tr>
       `;
@@ -7178,14 +7431,15 @@ async function loadPerfumeMovements() {
     const summary = data.summary || { total_credit: 0, total_debit: 0, net_balance: 0, count: 0 };
 
     // Update KPI Cards
+    const curSym = getCompanyCurrencySymbol();
     const netEl = document.getElementById('kpiPerfumeOpeningNet');
-    if (netEl) netEl.textContent = formatCurrency(summary.net_balance) + ' د.أ';
+    if (netEl) netEl.textContent = formatCurrency(summary.net_balance) + ' ' + curSym;
 
     const creditEl = document.getElementById('kpiPerfumeOpeningTotalCredit');
-    if (creditEl) creditEl.textContent = '+' + formatCurrency(summary.total_credit) + ' د.أ';
+    if (creditEl) creditEl.textContent = '+' + formatCurrency(summary.total_credit) + ' ' + curSym;
 
     const debitEl = document.getElementById('kpiPerfumeOpeningTotalDebit');
-    if (debitEl) debitEl.textContent = '-' + formatCurrency(summary.total_debit) + ' د.أ';
+    if (debitEl) debitEl.textContent = '-' + formatCurrency(summary.total_debit) + ' ' + curSym;
 
     const countEl = document.getElementById('kpiPerfumeOpeningCount');
     if (countEl) countEl.textContent = String(perfumeMovementsCache.length);
@@ -7232,7 +7486,7 @@ async function loadPerfumeMovements() {
                 ${d > 0 ? '-' + formatCurrency(d) : '-'}
               </td>
               <td style="text-align: center; font-weight: 900; color: #db2777; background: #fdf2f8; direction: ltr;">
-                ${formatCurrency(bal)} د.أ
+                ${formatCurrency(bal)} ${curSym}
               </td>
               <td style="text-align: center;">
                 ${actionBtn}
@@ -7248,7 +7502,7 @@ async function loadPerfumeMovements() {
               <td colspan="4" style="text-align: right; padding: 0.75rem 1rem;">إجمالي كافة الحركات المثبتة:</td>
               <td style="text-align: center; color: #059669; font-weight: 800; background: #ecfdf5;">+${formatCurrency(totalTableCredit)}</td>
               <td style="text-align: center; color: #dc2626; font-weight: 800; background: #fef2f2;">-${formatCurrency(totalTableDebit)}</td>
-              <td style="text-align: center; color: #db2777; font-weight: 900; background: #fce7f3; direction: ltr;">${formatCurrency(finalBal)} د.أ</td>
+              <td style="text-align: center; color: #db2777; font-weight: 900; background: #fce7f3; direction: ltr;">${formatCurrency(finalBal)} ${curSym}</td>
               <td></td>
             </tr>
           `;
@@ -7364,14 +7618,15 @@ async function loadExtraRevMovements() {
     extraRevMovementsCache = Array.isArray(data.movements) ? data.movements : [];
     const summary = data.summary || { total_credit: 0, total_debit: 0, net_balance: 0, count: 0 };
 
+    const curSym = getCompanyCurrencySymbol();
     const netEl = document.getElementById('kpiExtraRevOpeningNet');
-    if (netEl) netEl.textContent = formatCurrency(summary.net_balance) + ' د.أ';
+    if (netEl) netEl.textContent = formatCurrency(summary.net_balance) + ' ' + curSym;
 
     const creditEl = document.getElementById('kpiExtraRevOpeningTotalCredit');
-    if (creditEl) creditEl.textContent = '+' + formatCurrency(summary.total_credit) + ' د.أ';
+    if (creditEl) creditEl.textContent = '+' + formatCurrency(summary.total_credit) + ' ' + curSym;
 
     const debitEl = document.getElementById('kpiExtraRevOpeningTotalDebit');
-    if (debitEl) debitEl.textContent = '-' + formatCurrency(summary.total_debit) + ' د.أ';
+    if (debitEl) debitEl.textContent = '-' + formatCurrency(summary.total_debit) + ' ' + curSym;
 
     const countEl = document.getElementById('kpiExtraRevOpeningCount');
     if (countEl) countEl.textContent = String(extraRevMovementsCache.length);
@@ -7416,7 +7671,7 @@ async function loadExtraRevMovements() {
                 ${d > 0 ? '-' + formatCurrency(d) : '-'}
               </td>
               <td style="text-align: center; font-weight: 900; color: #0f766e; background: #f0fdfa; direction: ltr;">
-                ${formatCurrency(bal)} د.أ
+                ${formatCurrency(bal)} ${curSym}
               </td>
               <td style="text-align: center;">
                 ${actionBtn}
@@ -7432,7 +7687,7 @@ async function loadExtraRevMovements() {
               <td colspan="4" style="text-align: right; padding: 0.75rem 1rem;">إجمالي كافة الحركات المثبتة:</td>
               <td style="text-align: center; color: #059669; font-weight: 800; background: #ecfdf5;">+${formatCurrency(totalTableCredit)}</td>
               <td style="text-align: center; color: #dc2626; font-weight: 800; background: #fef2f2;">-${formatCurrency(totalTableDebit)}</td>
-              <td style="text-align: center; color: #0f766e; font-weight: 900; background: #ccfbf1; direction: ltr;">${formatCurrency(finalBal)} د.أ</td>
+              <td style="text-align: center; color: #0f766e; font-weight: 900; background: #ccfbf1; direction: ltr;">${formatCurrency(finalBal)} ${curSym}</td>
               <td></td>
             </tr>
           `;

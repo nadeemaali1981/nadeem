@@ -4,6 +4,8 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { formatAmmanFullDateAr, formatAmmanTime12Ar } from '@/lib/ammanTime';
 import {
+  COMPANY_SETTINGS_BROADCAST_CHANNEL,
+  COMPANY_SETTINGS_STORAGE_EVENT_KEY,
   TERMINAL_BROADCAST_CHANNEL,
   TERMINAL_DEVICE_ID_KEY,
   TERMINAL_DEVICE_NAME_KEY,
@@ -149,6 +151,55 @@ export default function TerminalQrPage() {
       setCheckingSession(false);
     }
   }, [drawQrOnCanvas, lockTerminal]);
+
+  // 0. Fetch live company/shop name immediately (even on PIN screen) & listen for live updates
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const res = await fetch('/api/settings/company', { cache: 'no-store' });
+        const data = await res.json();
+        if (active && res.ok && data?.success && data?.settings?.company_name) {
+          setShopName(data.settings.company_name);
+        }
+      } catch {}
+    })();
+
+    let compChannel: BroadcastChannel | null = null;
+    try {
+      if ('BroadcastChannel' in window) {
+        compChannel = new BroadcastChannel(COMPANY_SETTINGS_BROADCAST_CHANNEL);
+        compChannel.onmessage = (ev) => {
+          const nextName = ev?.data?.settings?.company_name;
+          if (nextName) setShopName(String(nextName));
+        };
+      }
+    } catch {}
+
+    const onCompStorage = (ev: StorageEvent) => {
+      if (ev.key === COMPANY_SETTINGS_STORAGE_EVENT_KEY && ev.newValue) {
+        try {
+          const parsed = JSON.parse(ev.newValue);
+          if (parsed?.settings?.company_name) setShopName(String(parsed.settings.company_name));
+        } catch {}
+      }
+    };
+    window.addEventListener('storage', onCompStorage);
+
+    return () => {
+      active = false;
+      window.removeEventListener('storage', onCompStorage);
+      try {
+        compChannel?.close();
+      } catch {}
+    };
+  }, []);
+
+  useEffect(() => {
+    try {
+      document.title = `${shopName} — شاشة الحضور والانصراف (QR)`;
+    } catch {}
+  }, [shopName]);
 
   // 1. Initial load: restore stored session token if any
   useEffect(() => {

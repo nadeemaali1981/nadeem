@@ -68,6 +68,9 @@ export default function ErpDashboard() {
 
     document.getElementById('btnRefreshAccounts')?.addEventListener('click', (window as any).loadAccountsTab);
 
+    if (typeof (window as any).loadCompanySystemSettings === 'function') {
+      (window as any).loadCompanySystemSettings(true);
+    }
     if (typeof (window as any).applyCustomFieldNames === 'function') {
       (window as any).applyCustomFieldNames();
     }

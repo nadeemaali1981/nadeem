@@ -17,13 +17,19 @@ function getAmmanParts(date: Date = new Date()) {
     if (p.type !== 'literal') map[p.type] = p.value;
   }
   return {
-    year: map.year || '2026',
+    year: map.year || String(date.getFullYear()),
     month: map.month || '01',
     day: map.day || '01',
     hour: map.hour === '24' ? '00' : (map.hour || '00'),
     minute: map.minute || '00',
     second: map.second || '00'
   };
+}
+
+export function getAmmanYearNumber(date: Date = new Date()): number {
+  const p = getAmmanParts(date);
+  const parsed = parseInt(p.year, 10);
+  return Number.isFinite(parsed) && parsed >= 2000 ? parsed : date.getFullYear();
 }
 
 export function getAmmanDateString(date: Date = new Date()): string {

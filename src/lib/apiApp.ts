@@ -3,14 +3,14 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import db from './db';
 import * as attendanceDb from './attendanceDb';
-import { verifyEmployeeSessionToken } from './attendanceCrypto';
+import { generateEmployeeDeviceId, verifyEmployeeSessionToken } from './attendanceCrypto';
 
 export const app = new Hono();
 
 app.use('/api/*', cors({
   origin: '*',
   allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowHeaders: ['Content-Type', 'Authorization', 'X-Device-Token', 'X-Employee-Token']
+  allowHeaders: ['Content-Type', 'Authorization', 'X-Device-Token', 'X-Employee-Token', 'X-Employee-Device-Id']
 }));
 
 app.onError((err, c) => {
@@ -509,14 +509,68 @@ app.get('/api/reports/general-ledger', async (c) => {
 app.get('/api/reports/income-statement', async (c) => c.json(await db.getIncomeStatement()));
 app.get('/api/reports/balance-sheet', async (c) => c.json(await db.getBalanceSheet()));
 
-// 4. App Settings (إعدادات المصاريف التشغيلية والثابتة)
+// 4. App Settings (إعدادات المصاريف التشغيلية والثابتة + بيانات المنشأة والنظام)
 app.get('/api/settings/expense-definitions', async (c) => c.json(await db.getExpenseDefinitions()));
 app.post('/api/settings/expense-definitions', async (c) => c.json(await db.saveExpenseDefinitions(await c.req.json())));
+
+app.get('/api/settings/company', async (c) => {
+  try {
+    const settings = await db.getCompanySettings();
+    c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
+    return c.json({ success: true, settings });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر جلب بيانات المنشأة والنظام' }, 500);
+  }
+});
+
+app.put('/api/settings/company', async (c) => {
+  try {
+    const body = await c.req.json();
+    const res = await db.saveCompanySettings(body || {});
+    return c.json(res);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر حفظ بيانات المنشأة والنظام' }, 400);
+  }
+});
 
 // 5. Dynamic QR Terminal & Attendance System (نظام الحضور والانصراف عبر QR)
 function extractClientIp(c: any): string {
   const fwd = c.req.header('x-forwarded-for') || c.req.header('cf-connecting-ip') || c.req.header('x-real-ip') || '';
   return String(fwd).split(',')[0].trim() || '127.0.0.1';
+}
+
+function extractCookieValue(c: any, cookieName: string): string {
+  const raw = c.req.header('cookie') || '';
+  if (!raw) return '';
+  const escaped = cookieName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const m = raw.match(new RegExp(`(?:^|;\\s*)${escaped}=([^;]*)`));
+  if (!m) return '';
+  try {
+    return decodeURIComponent(m[1]).trim();
+  } catch {
+    return String(m[1] || '').trim();
+  }
+}
+
+function appendEmployeeCookies(c: any, deviceId: string, token?: string) {
+  const maxAge = 60 * 60 * 24 * 365;
+  const proto = String(c.req.header('x-forwarded-proto') || '').toLowerCase();
+  const isHttps = proto === 'https' || String(c.req.url || '').startsWith('https://');
+  const secureFlag = isHttps ? '; Secure' : '';
+  if (deviceId) {
+    c.header(
+      'Set-Cookie',
+      `nadeem_emp_device_id=${encodeURIComponent(deviceId)}; Path=/; Max-Age=${maxAge}; SameSite=Lax${secureFlag}`,
+      { append: true }
+    );
+  }
+  if (token) {
+    c.header(
+      'Set-Cookie',
+      `nadeem_emp_token=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAge}; SameSite=Lax${secureFlag}`,
+      { append: true }
+    );
+  }
 }
 
 function extractBearerToken(c: any, customHeader?: string): string {
@@ -531,16 +585,54 @@ function extractBearerToken(c: any, customHeader?: string): string {
   return '';
 }
 
-function resolveEmployeeIdFromRequest(c: any, bodyEmployeeId?: any): number {
-  const empToken = extractBearerToken(c, 'x-employee-token');
+function extractEmployeeDeviceId(c: any, bodyDeviceId?: any): string {
+  const fromHeader = String(c.req.header('x-employee-device-id') || '').trim();
+  if (fromHeader) return fromHeader;
+  const fromBody = String(bodyDeviceId || '').trim();
+  if (fromBody) return fromBody;
+  const fromQuery = String(c.req.query('deviceId') || '').trim();
+  if (fromQuery) return fromQuery;
+  return extractCookieValue(c, 'nadeem_emp_device_id');
+}
+
+async function authenticateEmployeeRequest(c: any, body?: any) {
+  const empToken = extractBearerToken(c, 'x-employee-token') || extractCookieValue(c, 'nadeem_emp_token');
+  const requestDeviceId = extractEmployeeDeviceId(c, body?.deviceId);
+
   if (empToken) {
     const verified = verifyEmployeeSessionToken(empToken);
-    if (verified.valid && verified.employeeId) return verified.employeeId;
+    if (!verified.valid || !verified.employeeId) {
+      return {
+        valid: false as const,
+        status: 401,
+        device_revoked: true,
+        error: verified.error || 'جلسة الموظف غير صالحة — يرجى إعادة فتح رابط التفعيل من الإدارة'
+      };
+    }
+    const access = await attendanceDb.verifyEmployeeDeviceAccess({
+      employeeId: verified.employeeId,
+      tokenVersion: verified.version,
+      tokenDeviceId: verified.deviceId,
+      requestDeviceId
+    });
+    if (!access.valid) return access;
+    return { valid: true as const, employeeId: verified.employeeId, deviceId: access.boundDeviceId };
   }
-  const fromBody = Number(bodyEmployeeId || 0);
-  if (fromBody > 0) return fromBody;
-  const fromQuery = Number(c.req.query('employeeId') || 0);
-  return fromQuery > 0 ? fromQuery : 0;
+
+  // Fallback: resolve strictly by bound deviceId in DB (never trust raw employeeId without device proof)
+  if (requestDeviceId) {
+    const resolved = await attendanceDb.resolveEmployeeByBoundDevice(requestDeviceId);
+    if (resolved.success && resolved.bound && resolved.employee?.id) {
+      return { valid: true as const, employeeId: resolved.employee.id, deviceId: requestDeviceId };
+    }
+  }
+
+  return {
+    valid: false as const,
+    status: 403,
+    device_revoked: true,
+    error: '⛔ هذا الجهاز غير مفعّل بعد — يرجى فتح رابط هاتف الموظف (QR) الخاص بك المرسل من الإدارة'
+  };
 }
 
 // 5.1 Terminal Authorization & Dynamic QR Token
@@ -604,7 +696,7 @@ app.delete('/api/terminal/devices/:id', async (c) => {
   }
 });
 
-// 5.2 Employee Attendance Endpoints
+// 5.2 Employee Attendance Endpoints (Single-Device Bound & Locked Identity)
 app.get('/api/attendance/employees', async (c) => {
   try {
     const employees = await attendanceDb.getAttendanceEmployeesPublic();
@@ -614,31 +706,79 @@ app.get('/api/attendance/employees', async (c) => {
   }
 });
 
+app.get('/api/attendance/device-identity', async (c) => {
+  try {
+    const deviceId = extractEmployeeDeviceId(c);
+    if (!deviceId) {
+      c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
+      return c.json({ success: true, bound: false });
+    }
+    const res = await attendanceDb.resolveEmployeeByBoundDevice(deviceId);
+    c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
+    if (!res.success || !res.bound) {
+      return c.json({ success: true, bound: false });
+    }
+    appendEmployeeCookies(c, deviceId, res.token || undefined);
+    return c.json(res);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر التحقق من هوية الجهاز' }, 500);
+  }
+});
+
 app.post('/api/attendance/employee-login', async (c) => {
   try {
     const body = await c.req.json();
+    const deviceId = extractEmployeeDeviceId(c, body?.deviceId);
     const employeeId = Number(body?.employeeId || 0);
-    if (!employeeId) return c.json({ success: false, error: 'يرجى اختيار الموظف' }, 400);
-    const res = await attendanceDb.loginAttendanceEmployee(employeeId, body?.pin);
+    if (!employeeId) return c.json({ success: false, error: 'تعذر تحديد هوية الموظف المرتبط بالجهاز' }, 400);
+    const res = await attendanceDb.loginAttendanceEmployee(employeeId, body?.pin, deviceId);
+    if (res.success && res.token && deviceId) {
+      appendEmployeeCookies(c, deviceId, res.token);
+    }
     return c.json(res, res.status as any);
   } catch (err: any) {
     return c.json({ success: false, error: err?.message || 'تعذر تسجيل دخول الموظف' }, 500);
   }
 });
 
+async function handlePersonalLinkActivation(c: any, linkToken: string, bodyDeviceId?: string) {
+  if (!linkToken) return c.json({ success: false, error: 'رابط الموظف غير صالح' }, 400);
+  const verified = verifyEmployeeSessionToken(linkToken);
+  if (!verified.valid || !verified.employeeId) {
+    return c.json({ success: false, error: 'رابط الموظف غير صالح أو منتهي' }, 401);
+  }
+
+  const deviceId = extractEmployeeDeviceId(c, bodyDeviceId) || generateEmployeeDeviceId();
+  const res = await attendanceDb.activateEmployeePersonalLink({
+    employeeId: verified.employeeId,
+    tokenVersion: verified.version || 1,
+    deviceId,
+    userAgent: c.req.header('user-agent') || '',
+    ipAddress: extractClientIp(c)
+  });
+  c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
+  if (res.success && res.token) {
+    appendEmployeeCookies(c, res.device_id || deviceId, res.token);
+  }
+  return c.json(res, res.status as any);
+}
+
 app.get('/api/attendance/me-from-link', async (c) => {
   try {
     const linkToken = String(c.req.query('link') || '').trim();
-    if (!linkToken) return c.json({ success: false, error: 'رابط الموظف غير صالح' }, 400);
-    const verified = verifyEmployeeSessionToken(linkToken);
-    if (!verified.valid || !verified.employeeId) {
-      return c.json({ success: false, error: 'رابط الموظف غير صالح أو منتهي' }, 401);
-    }
-    const employee = await attendanceDb.resolveEmployeeFromPersonalLink(verified.employeeId);
-    if (!employee) return c.json({ success: false, error: 'الموظف غير موجود' }, 404);
-    return c.json({ success: true, token: linkToken, employee });
+    return await handlePersonalLinkActivation(c, linkToken);
   } catch (err: any) {
-    return c.json({ success: false, error: err?.message || 'تعذر فتح رابط الموظف' }, 500);
+    return c.json({ success: false, error: err?.message || 'تعذر تفعيل رابط الموظف' }, 500);
+  }
+});
+
+app.post('/api/attendance/activate-link', async (c) => {
+  try {
+    const body = await c.req.json();
+    const linkToken = String(body?.link || body?.token || '').trim();
+    return await handlePersonalLinkActivation(c, linkToken, body?.deviceId);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر تفعيل رابط الموظف' }, 500);
   }
 });
 
@@ -653,12 +793,22 @@ app.get('/api/attendance/admin/employees/:id/personal-link', async (c) => {
   }
 });
 
+app.post('/api/attendance/admin/employees/:id/reset-device', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    const res = await attendanceDb.resetEmployeeBoundDevice(id);
+    return c.json(res, res.status as any);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر إلغاء ربط جهاز الموظف' }, 500);
+  }
+});
+
 app.get('/api/attendance/status', async (c) => {
   try {
-    const employeeId = resolveEmployeeIdFromRequest(c);
-    if (!employeeId) return c.json({ success: false, error: 'يرجى تحديد الموظف أولاً' }, 400);
+    const auth = await authenticateEmployeeRequest(c);
+    if (!auth.valid) return c.json({ success: false, ...auth }, auth.status as any);
     const month = c.req.query('month') || undefined;
-    const status = await attendanceDb.getEmployeeAttendanceStatus(employeeId, month);
+    const status = await attendanceDb.getEmployeeAttendanceStatus(auth.employeeId, month);
     c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
     return c.json(status);
   } catch (err: any) {
@@ -669,10 +819,10 @@ app.get('/api/attendance/status', async (c) => {
 app.post('/api/attendance/check-in', async (c) => {
   try {
     const body = await c.req.json();
-    const employeeId = resolveEmployeeIdFromRequest(c, body?.employeeId);
-    if (!employeeId) return c.json({ success: false, error: 'هوية الموظف مطلوبة' }, 400);
+    const auth = await authenticateEmployeeRequest(c, body);
+    if (!auth.valid) return c.json({ success: false, ...auth }, auth.status as any);
     const res = await attendanceDb.performAttendanceCheckIn({
-      employeeId,
+      employeeId: auth.employeeId,
       qrToken: String(body?.qrToken || body?.token || '')
     });
     return c.json(res, res.status as any);
@@ -684,10 +834,10 @@ app.post('/api/attendance/check-in', async (c) => {
 app.post('/api/attendance/action', async (c) => {
   try {
     const body = await c.req.json();
-    const employeeId = resolveEmployeeIdFromRequest(c, body?.employeeId);
-    if (!employeeId) return c.json({ success: false, error: 'هوية الموظف مطلوبة' }, 400);
+    const auth = await authenticateEmployeeRequest(c, body);
+    if (!auth.valid) return c.json({ success: false, ...auth }, auth.status as any);
     const res = await attendanceDb.performAttendanceAction({
-      employeeId,
+      employeeId: auth.employeeId,
       action: body?.action,
       breakType: body?.breakType || body?.break_type,
       qrToken: String(body?.qrToken || body?.token || ''),

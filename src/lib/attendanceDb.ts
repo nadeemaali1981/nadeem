@@ -54,6 +54,11 @@ export async function ensureAttendanceSchema(): Promise<void> {
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS weekly_off_day TEXT DEFAULT 'الجمعة';
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS attendance_pin TEXT DEFAULT '';
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS lunch_free_minutes INTEGER DEFAULT NULL;
+      ALTER TABLE employees ADD COLUMN IF NOT EXISTS qr_link_version INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE employees ADD COLUMN IF NOT EXISTS bound_device_id TEXT DEFAULT '';
+      ALTER TABLE employees ADD COLUMN IF NOT EXISTS bound_device_name TEXT DEFAULT '';
+      ALTER TABLE employees ADD COLUMN IF NOT EXISTS bound_device_at TIMESTAMPTZ NULL;
+      ALTER TABLE employees ADD COLUMN IF NOT EXISTS bound_device_ip TEXT DEFAULT '';
       ALTER TABLE employee_attendance ADD COLUMN IF NOT EXISTS scheduled_arrival_time TEXT DEFAULT '';
 
       UPDATE employees SET scheduled_arrival_time = '09:00'
@@ -207,6 +212,38 @@ export async function saveAttendanceSettings(input: Partial<AttendanceSettings>)
        updated_at = CURRENT_TIMESTAMP`,
     ['attendance_qr_settings', JSON.stringify(next)]
   );
+
+  // Keep global company_system_settings.company_name synchronized when shop_name is changed
+  if (input.shop_name !== undefined && String(input.shop_name).trim()) {
+    try {
+      const compRes = await pool.query(
+        `SELECT setting_value FROM app_settings WHERE setting_key = $1`,
+        ['company_system_settings']
+      );
+      let compObj: any = {
+        company_name: next.shop_name,
+        currency: 'دينار أردني (JOD)',
+        currency_code: 'JOD',
+        currency_symbol: 'د.أ',
+        currency_name_ar: 'دينار أردني',
+        currency_with_bi_ar: 'بالدينار الأردني'
+      };
+      if (compRes.rows[0]?.setting_value) {
+        try {
+          compObj = { ...compObj, ...JSON.parse(compRes.rows[0].setting_value), company_name: next.shop_name };
+        } catch {}
+      }
+      await pool.query(
+        `INSERT INTO app_settings (setting_key, setting_value, updated_at)
+         VALUES ($1, $2, CURRENT_TIMESTAMP)
+         ON CONFLICT (setting_key) DO UPDATE SET
+           setting_value = EXCLUDED.setting_value,
+           updated_at = CURRENT_TIMESTAMP`,
+        ['company_system_settings', JSON.stringify(compObj)]
+      );
+    } catch {}
+  }
+
   return next;
 }
 
@@ -570,21 +607,318 @@ async function syncLogToErpAttendance(logId: number, queryClient?: { query: (sql
 export async function getEmployeePersonalLinkInfo(employeeId: number) {
   await ensureAttendanceSchema();
   const res = await pool.query(
-    `SELECT id, employee_id, name, job_title, phone
+    `SELECT id, employee_id, name, job_title, phone,
+            COALESCE(qr_link_version, 1) AS qr_link_version,
+            COALESCE(bound_device_id, '') AS bound_device_id,
+            COALESCE(bound_device_name, '') AS bound_device_name,
+            bound_device_at
      FROM employees WHERE id = $1`,
     [employeeId]
   );
   const emp = res.rows[0];
   if (!emp) return null;
-  const token = signEmployeeSessionToken(emp.id);
+  const linkVersion = Math.max(1, Number(emp.qr_link_version || 1));
+  const token = signEmployeeSessionToken(emp.id, linkVersion);
   return {
     id: emp.id,
     employee_id: emp.employee_id,
     name: emp.name,
     job_title: emp.job_title,
     phone: emp.phone || '',
+    qr_link_version: linkVersion,
+    bound_device_id: emp.bound_device_id || '',
+    bound_device_name: emp.bound_device_name || '',
+    bound_device_at: emp.bound_device_at || null,
+    is_device_bound: Boolean(String(emp.bound_device_id || '').trim()),
     token,
     path: `/employee/attendance?link=${encodeURIComponent(token)}`
+  };
+}
+
+export async function activateEmployeePersonalLink(params: {
+  employeeId: number;
+  tokenVersion: number;
+  deviceId: string;
+  userAgent: string;
+  ipAddress: string;
+}) {
+  await ensureAttendanceSchema();
+  const cleanDeviceId = String(params.deviceId || '').trim();
+  if (!cleanDeviceId || !/^[A-Za-z0-9_-]{8,128}$/.test(cleanDeviceId)) {
+    return {
+      success: false,
+      status: 400,
+      error: 'تعذر التحقق من معرّف الجهاز — يرجى فتح الرابط من متصفح هاتفك الأساسي (Safari أو Chrome)'
+    };
+  }
+
+  const settings = await getAttendanceSettings();
+  const parsedUa = parseUserAgentDetails(params.userAgent);
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    const empRes = await client.query(
+      `SELECT id, employee_id, name, job_title, daily_working_hours,
+              COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
+              COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
+              COALESCE(attendance_pin, '') AS attendance_pin,
+              lunch_free_minutes,
+              COALESCE(qr_link_version, 1) AS qr_link_version,
+              COALESCE(bound_device_id, '') AS bound_device_id,
+              COALESCE(bound_device_name, '') AS bound_device_name,
+              bound_device_at
+       FROM employees
+       WHERE id = $1
+       FOR UPDATE`,
+      [params.employeeId]
+    );
+    const emp = empRes.rows[0];
+    if (!emp) {
+      await client.query('ROLLBACK');
+      return { success: false, status: 404, error: 'الموظف غير موجود في النظام' };
+    }
+
+    const currentVersion = Math.max(1, Number(emp.qr_link_version || 1));
+    const reqVersion = Math.max(1, Number(params.tokenVersion || 1));
+    if (reqVersion !== currentVersion) {
+      await client.query('ROLLBACK');
+      return {
+        success: false,
+        status: 401,
+        link_revoked: true,
+        error: 'رابط التفعيل هذا قديم أو تم إلغاؤه من الإدارة — يرجى طلب الرابط الجديد من المدير'
+      };
+    }
+
+    const existingBoundId = String(emp.bound_device_id || '').trim();
+    let newlyBound = false;
+    let boundDeviceName = String(emp.bound_device_name || '').trim() || parsedUa.summary;
+    let boundDeviceAt = emp.bound_device_at || new Date().toISOString();
+
+    if (!existingBoundId) {
+      // Prevent binding a single phone to two different employees simultaneously
+      const otherEmpRes = await client.query(
+        `SELECT id, name FROM employees WHERE bound_device_id = $1 AND id <> $2 LIMIT 1`,
+        [cleanDeviceId, emp.id]
+      );
+      if (otherEmpRes.rows[0]) {
+        await client.query('ROLLBACK');
+        return {
+          success: false,
+          status: 403,
+          device_locked: true,
+          error: '⛔ هذا الجهاز معتمد ومرتبط مسبقاً بحساب موظف آخر — لا يُسمح بتفعيل أكثر من رابط موظف على نفس الجهاز. يرجى مراجعة الإدارة.'
+        };
+      }
+
+      const updateRes = await client.query(
+        `UPDATE employees
+         SET bound_device_id = $1,
+             bound_device_name = $2,
+             bound_device_at = NOW(),
+             bound_device_ip = $3
+         WHERE id = $4
+         RETURNING bound_device_at, bound_device_name`,
+        [cleanDeviceId, parsedUa.summary, String(params.ipAddress || '').slice(0, 120), emp.id]
+      );
+      newlyBound = true;
+      boundDeviceName = updateRes.rows[0]?.bound_device_name || parsedUa.summary;
+      boundDeviceAt = updateRes.rows[0]?.bound_device_at || new Date().toISOString();
+    } else if (existingBoundId !== cleanDeviceId) {
+      await client.query('ROLLBACK');
+      return {
+        success: false,
+        status: 403,
+        device_locked: true,
+        error: '⛔ تم تفعيل رابط هاتف الموظف هذا مسبقاً على جهاز آخر معتمد! لا يُسمح بالتفعيل إلا على جهاز واحد فقط (أول جهاز تم تفعيل الرابط من خلاله). في حال تغيير هاتفك، يرجى مراجعة الإدارة لإلغاء ربط الجهاز القديم.'
+      };
+    } else {
+      // Same authorized device opening its own link again
+      await client.query(
+        `UPDATE employees SET bound_device_ip = COALESCE(NULLIF($1, ''), bound_device_ip) WHERE id = $2`,
+        [String(params.ipAddress || '').slice(0, 120), emp.id]
+      );
+    }
+
+    await client.query('COMMIT');
+
+    const hasPin = Boolean(String(emp.attendance_pin || '').trim());
+    const boundToken = signEmployeeSessionToken(emp.id, currentVersion, cleanDeviceId);
+
+    return {
+      success: true,
+      status: 200,
+      newly_bound: newlyBound,
+      device_id: cleanDeviceId,
+      has_pin: hasPin,
+      token: boundToken,
+      employee: {
+        id: emp.id,
+        employee_id: emp.employee_id,
+        name: emp.name,
+        job_title: emp.job_title,
+        daily_working_hours: Number(emp.daily_working_hours || 8),
+        scheduled_arrival_time: emp.scheduled_arrival_time,
+        weekly_off_day: emp.weekly_off_day,
+        lunch_free_minutes:
+          emp.lunch_free_minutes !== null && emp.lunch_free_minutes !== undefined
+            ? Number(emp.lunch_free_minutes)
+            : settings.lunch_free_minutes,
+        has_pin: hasPin,
+        bound_device_name: boundDeviceName,
+        bound_device_at: boundDeviceAt
+      }
+    };
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function resolveEmployeeByBoundDevice(deviceId: string) {
+  await ensureAttendanceSchema();
+  const cleanDeviceId = String(deviceId || '').trim();
+  if (!cleanDeviceId || !/^[A-Za-z0-9_-]{8,128}$/.test(cleanDeviceId)) {
+    return { success: false, bound: false };
+  }
+
+  const settings = await getAttendanceSettings();
+  const res = await pool.query(
+    `SELECT id, employee_id, name, job_title, daily_working_hours,
+            COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
+            COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
+            COALESCE(attendance_pin, '') AS attendance_pin,
+            lunch_free_minutes,
+            COALESCE(qr_link_version, 1) AS qr_link_version,
+            COALESCE(bound_device_name, '') AS bound_device_name,
+            bound_device_at
+     FROM employees
+     WHERE bound_device_id = $1
+     LIMIT 1`,
+    [cleanDeviceId]
+  );
+  const emp = res.rows[0];
+  if (!emp) {
+    return { success: false, bound: false };
+  }
+
+  const hasPin = Boolean(String(emp.attendance_pin || '').trim());
+  const currentVersion = Math.max(1, Number(emp.qr_link_version || 1));
+  const token = hasPin ? '' : signEmployeeSessionToken(emp.id, currentVersion, cleanDeviceId);
+
+  return {
+    success: true,
+    bound: true,
+    requires_pin: hasPin,
+    token,
+    employee: {
+      id: emp.id,
+      employee_id: emp.employee_id,
+      name: emp.name,
+      job_title: emp.job_title,
+      daily_working_hours: Number(emp.daily_working_hours || 8),
+      scheduled_arrival_time: emp.scheduled_arrival_time,
+      weekly_off_day: emp.weekly_off_day,
+      lunch_free_minutes:
+        emp.lunch_free_minutes !== null && emp.lunch_free_minutes !== undefined
+          ? Number(emp.lunch_free_minutes)
+          : settings.lunch_free_minutes,
+      has_pin: hasPin,
+      bound_device_name: emp.bound_device_name || '',
+      bound_device_at: emp.bound_device_at || null
+    }
+  };
+}
+
+export async function verifyEmployeeDeviceAccess(params: {
+  employeeId: number;
+  tokenVersion?: number;
+  tokenDeviceId?: string;
+  requestDeviceId?: string;
+}) {
+  await ensureAttendanceSchema();
+  const res = await pool.query(
+    `SELECT id, COALESCE(qr_link_version, 1) AS qr_link_version, COALESCE(bound_device_id, '') AS bound_device_id
+     FROM employees WHERE id = $1`,
+    [params.employeeId]
+  );
+  const emp = res.rows[0];
+  if (!emp) {
+    return { valid: false as const, status: 404, device_revoked: true, error: 'الموظف غير موجود' };
+  }
+
+  const boundId = String(emp.bound_device_id || '').trim();
+  const currentVersion = Math.max(1, Number(emp.qr_link_version || 1));
+  if (!boundId) {
+    return {
+      valid: false as const,
+      status: 403,
+      device_revoked: true,
+      error: 'هذا الجهاز غير مفعّل بعد — يرجى فتح رابط هاتف الموظف (QR) الخاص بك من الإدارة لاعتماد جهازك'
+    };
+  }
+
+  if (params.tokenVersion && Number(params.tokenVersion) !== currentVersion) {
+    return {
+      valid: false as const,
+      status: 403,
+      device_revoked: true,
+      error: 'تم إلغاء اعتماد هذا الجهاز من قبل الإدارة — يرجى طلب رابط التفعيل الجديد'
+    };
+  }
+
+  const tokenDid = String(params.tokenDeviceId || '').trim();
+  const reqDid = String(params.requestDeviceId || '').trim();
+  const effectiveDid = reqDid || tokenDid;
+
+  if (!effectiveDid || effectiveDid !== boundId || (tokenDid && tokenDid !== boundId)) {
+    return {
+      valid: false as const,
+      status: 403,
+      device_locked: true,
+      device_revoked: true,
+      error: '⛔ هذا الجهاز غير معتمد لهذا الموظف! لا يمكن تسجيل الدوام إلا من الجهاز الأول المعتمد.'
+    };
+  }
+
+  return { valid: true as const, employeeId: emp.id, boundDeviceId: boundId };
+}
+
+export async function resetEmployeeBoundDevice(employeeId: number) {
+  await ensureAttendanceSchema();
+  const res = await pool.query(
+    `UPDATE employees
+     SET bound_device_id = '',
+         bound_device_name = '',
+         bound_device_at = NULL,
+         bound_device_ip = '',
+         qr_link_version = COALESCE(qr_link_version, 1) + 1
+     WHERE id = $1
+     RETURNING id, employee_id, name, job_title, phone, qr_link_version`,
+    [employeeId]
+  );
+  const emp = res.rows[0];
+  if (!emp) {
+    return { success: false, status: 404, error: 'الموظف غير موجود' };
+  }
+  const newVersion = Math.max(1, Number(emp.qr_link_version || 1));
+  const token = signEmployeeSessionToken(emp.id, newVersion);
+  return {
+    success: true,
+    status: 200,
+    message: `تم إلغاء ربط الجهاز القديم للموظف "${emp.name}" وتوليد رابط تفعيل جديد لجهاز واحد معتمد`,
+    employee: {
+      id: emp.id,
+      employee_id: emp.employee_id,
+      name: emp.name,
+      qr_link_version: newVersion,
+      personal_token: token,
+      path: `/employee/attendance?link=${encodeURIComponent(token)}`
+    }
   };
 }
 
@@ -642,13 +976,18 @@ export async function getAttendanceEmployeesPublic() {
   }));
 }
 
-export async function loginAttendanceEmployee(employeeId: number, pin?: string) {
+export async function loginAttendanceEmployee(employeeId: number, pin?: string, deviceId?: string) {
   await ensureAttendanceSchema();
+  const cleanDeviceId = String(deviceId || '').trim();
   const res = await pool.query(
     `SELECT id, employee_id, name, job_title, daily_working_hours,
             COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
             COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
-            attendance_pin, lunch_free_minutes
+            attendance_pin, lunch_free_minutes,
+            COALESCE(qr_link_version, 1) AS qr_link_version,
+            COALESCE(bound_device_id, '') AS bound_device_id,
+            COALESCE(bound_device_name, '') AS bound_device_name,
+            bound_device_at
      FROM employees WHERE id = $1`,
     [employeeId]
   );
@@ -656,13 +995,25 @@ export async function loginAttendanceEmployee(employeeId: number, pin?: string) 
   if (!emp) {
     return { success: false, status: 404, error: 'الموظف غير موجود' };
   }
+
+  const boundId = String(emp.bound_device_id || '').trim();
+  if (!boundId || !cleanDeviceId || boundId !== cleanDeviceId) {
+    return {
+      success: false,
+      status: 403,
+      device_locked: true,
+      error: '⛔ هذا الجهاز غير معتمد لهذا الموظف! يرجى فتح رابط هاتف الموظف (QR) الخاص بك من الإدارة.'
+    };
+  }
+
   const requiredPin = String(emp.attendance_pin || '').trim();
   if (requiredPin && !safeVerifyPin(String(pin || ''), requiredPin)) {
     return { success: false, status: 401, error: 'رمز الدخول (PIN) الخاص بالموظف غير صحيح' };
   }
 
   const settings = await getAttendanceSettings();
-  const token = signEmployeeSessionToken(emp.id);
+  const currentVersion = Math.max(1, Number(emp.qr_link_version || 1));
+  const token = signEmployeeSessionToken(emp.id, currentVersion, cleanDeviceId);
   return {
     success: true,
     status: 200,
@@ -678,7 +1029,9 @@ export async function loginAttendanceEmployee(employeeId: number, pin?: string) 
       lunch_free_minutes:
         emp.lunch_free_minutes !== null && emp.lunch_free_minutes !== undefined
           ? Number(emp.lunch_free_minutes)
-          : settings.lunch_free_minutes
+          : settings.lunch_free_minutes,
+      bound_device_name: emp.bound_device_name || '',
+      bound_device_at: emp.bound_device_at || null
     }
   };
 }
@@ -1383,7 +1736,11 @@ export async function getAttendanceAdminOverview() {
               COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
               COALESCE(attendance_pin, '') AS attendance_pin,
               lunch_free_minutes,
-              COALESCE(employment_status, 'على رأس عمله') AS employment_status
+              COALESCE(employment_status, 'على رأس عمله') AS employment_status,
+              COALESCE(qr_link_version, 1) AS qr_link_version,
+              COALESCE(bound_device_id, '') AS bound_device_id,
+              COALESCE(bound_device_name, '') AS bound_device_name,
+              bound_device_at
        FROM employees
        ORDER BY id ASC`
     ),
@@ -1411,7 +1768,12 @@ export async function getAttendanceAdminOverview() {
       ...e,
       phone: e.phone || '',
       daily_working_hours: Number(e.daily_working_hours || 8),
-      personal_token: signEmployeeSessionToken(e.id)
+      qr_link_version: Math.max(1, Number(e.qr_link_version || 1)),
+      bound_device_id: e.bound_device_id || '',
+      bound_device_name: e.bound_device_name || '',
+      bound_device_at: e.bound_device_at || null,
+      is_device_bound: Boolean(String(e.bound_device_id || '').trim()),
+      personal_token: signEmployeeSessionToken(e.id, Math.max(1, Number(e.qr_link_version || 1)))
     })),
     today_logs: todayLogsRes.rows.map((l) => ({
       ...l,

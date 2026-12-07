@@ -2868,7 +2868,8 @@ async function openHistoryModal() {
     });
 
     if (summaryEl) {
-      summaryEl.innerHTML = `إجمالي السجلات: <b>${allHistoryData.length} يوم</b> | إجمالي المبيعات: <b>${formatMoney(sumSales)} د.أ</b> | إجمالي القطع: <b>${sumItems.toLocaleString()} قطعة</b>`;
+      const curSym = typeof (window as any).getCompanyCurrencySymbol === 'function' ? (window as any).getCompanyCurrencySymbol() : 'د.أ';
+      summaryEl.innerHTML = `إجمالي السجلات: <b>${allHistoryData.length} يوم</b> | إجمالي المبيعات: <b>${formatMoney(sumSales)} ${curSym}</b> | إجمالي القطع: <b>${sumItems.toLocaleString()} قطعة</b>`;
     }
 
     renderHistoryRows(allHistoryData);

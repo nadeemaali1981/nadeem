@@ -11,21 +11,13 @@ import {
   getAmmanShortTime,
   parseTimeToMinutes
 } from '@/lib/ammanTime';
-import { broadcastAttendanceUpdated } from '@/lib/terminalSync';
+import {
+  broadcastAttendanceUpdated,
+  COMPANY_SETTINGS_BROADCAST_CHANNEL,
+  COMPANY_SETTINGS_STORAGE_EVENT_KEY
+} from '@/lib/terminalSync';
 
 type ScannerAction = 'auto' | 'check_in' | 'return' | 'check_out';
-
-interface EmployeeOption {
-  id: number;
-  employee_id: string;
-  name: string;
-  job_title: string;
-  daily_working_hours: number;
-  scheduled_arrival_time: string;
-  weekly_off_day: string;
-  effective_lunch_free_minutes: number;
-  has_pin: boolean;
-}
 
 interface EmployeeUser {
   id: number;
@@ -36,6 +28,9 @@ interface EmployeeUser {
   scheduled_arrival_time: string;
   weekly_off_day: string;
   lunch_free_minutes: number;
+  has_pin?: boolean;
+  bound_device_name?: string;
+  bound_device_at?: string | null;
 }
 
 interface AttendanceBreak {
@@ -87,37 +82,98 @@ interface MonthlySummary {
 
 const EMP_TOKEN_KEY = 'nadeem_emp_attendance_token';
 const EMP_USER_KEY = 'nadeem_emp_attendance_user';
+const EMP_DEVICE_ID_KEY = 'nadeem_emp_device_id_v1';
 const EMP_COOKIE_NAME = 'nadeem_emp_token';
+const EMP_DEVICE_COOKIE_NAME = 'nadeem_emp_device_id';
 const SCAN_COOLDOWN_MS = 2500;
 
-function saveEmployeeCookie(token: string) {
+function writeCookie(name: string, value: string, maxAgeSec: number) {
   try {
-    const maxAge = 60 * 60 * 24 * 365; // 1 year
     const secure = window.location.protocol === 'https:' ? '; Secure' : '';
-    document.cookie = `${EMP_COOKIE_NAME}=${encodeURIComponent(token)}; path=/; max-age=${maxAge}; SameSite=Lax${secure}`;
+    document.cookie = `${name}=${encodeURIComponent(value)}; path=/; max-age=${maxAgeSec}; SameSite=Lax${secure}`;
   } catch {}
 }
 
-function readEmployeeCookie(): string {
+function readCookie(name: string): string {
   try {
-    const match = document.cookie.match(new RegExp(`(?:^|;\\s*)${EMP_COOKIE_NAME}=([^;]*)`));
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = document.cookie.match(new RegExp(`(?:^|;\\s*)${escaped}=([^;]*)`));
     return match ? decodeURIComponent(match[1]) : '';
   } catch {
     return '';
   }
 }
 
+function saveEmployeeCookie(token: string) {
+  writeCookie(EMP_COOKIE_NAME, token, 60 * 60 * 24 * 365);
+}
+
+function readEmployeeCookie(): string {
+  return readCookie(EMP_COOKIE_NAME);
+}
+
 function clearEmployeeCookie() {
+  writeCookie(EMP_COOKIE_NAME, '', 0);
+}
+
+function getOrCreateEmployeeDeviceId(): string {
+  let id = '';
   try {
-    document.cookie = `${EMP_COOKIE_NAME}=; path=/; max-age=0; SameSite=Lax`;
+    id = (localStorage.getItem(EMP_DEVICE_ID_KEY) || '').trim();
   } catch {}
+  if (!id) {
+    id = readCookie(EMP_DEVICE_COOKIE_NAME).trim();
+  }
+  if (!id || !/^[A-Za-z0-9_-]{8,128}$/.test(id)) {
+    let randPart = '';
+    try {
+      if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        randPart = crypto.randomUUID().replace(/-/g, '').slice(0, 16).toUpperCase();
+      } else if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+        const bytes = new Uint8Array(8);
+        crypto.getRandomValues(bytes);
+        randPart = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+      }
+    } catch {}
+    if (!randPart) {
+      randPart = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`.toUpperCase();
+    }
+    id = `EMPDEV-${randPart}`;
+  }
+  try {
+    localStorage.setItem(EMP_DEVICE_ID_KEY, id);
+  } catch {}
+  writeCookie(EMP_DEVICE_COOKIE_NAME, id, 60 * 60 * 24 * 365);
+  return id;
+}
+
+function persistEmployeeDeviceId(deviceId: string) {
+  if (!deviceId) return;
+  try {
+    localStorage.setItem(EMP_DEVICE_ID_KEY, deviceId);
+  } catch {}
+  writeCookie(EMP_DEVICE_COOKIE_NAME, deviceId, 60 * 60 * 24 * 365);
+}
+
+function isInAppWebViewBrowser(): boolean {
+  try {
+    const ua = navigator.userAgent || '';
+    return /WhatsApp|FBAN|FBAV|Instagram|Line\/|Snapchat/i.test(ua);
+  } catch {
+    return false;
+  }
 }
 
 export default function EmployeeAttendancePage() {
-  // Login & employee selector state
-  const [employeesList, setEmployeesList] = useState<EmployeeOption[]>([]);
-  const [loadingEmployees, setLoadingEmployees] = useState(true);
-  const [selectedEmpId, setSelectedEmpId] = useState<string>('');
+  // Company name (synced live from "بيانات المنشأة والنظام")
+  const [companyName, setCompanyName] = useState<string>('نديم للحسابات');
+
+  // Device-bound identity & login state (NO employee dropdown list!)
+  const [checkingIdentity, setCheckingIdentity] = useState(true);
+  const [boundEmployee, setBoundEmployee] = useState<EmployeeUser | null>(null);
+  const [pendingInAppLinkToken, setPendingInAppLinkToken] = useState<string>('');
+  const [activatingLink, setActivatingLink] = useState(false);
+  const [deviceLockError, setDeviceLockError] = useState('');
   const [empPin, setEmpPin] = useState('');
   const [loginError, setLoginError] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
@@ -162,6 +218,7 @@ export default function EmployeeAttendancePage() {
   const activeLogRef = useRef<AttendanceLog | null>(null);
   const userRef = useRef<EmployeeUser | null>(null);
   const empTokenRef = useRef<string>('');
+  const deviceIdRef = useRef<string>('');
   const lastScanAtRef = useRef<number>(0);
   const html5QrRef = useRef<any>(null);
   const selectedMonthRef = useRef<string>(selectedMonth);
@@ -198,12 +255,153 @@ export default function EmployeeAttendancePage() {
     return () => window.clearInterval(id);
   }, []);
 
-  // Load employees list, capture direct phone-camera QR (?t= / ?qr=), & auto-restore recognized phone!
+  // Sync live company name from "بيانات المنشأة والنظام"
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const res = await fetch('/api/settings/company', { cache: 'no-store' });
+        const data = await res.json();
+        if (active && res.ok && data?.success && data?.settings?.company_name) {
+          setCompanyName(String(data.settings.company_name));
+        }
+      } catch {}
+    })();
+
+    let compChannel: BroadcastChannel | null = null;
+    try {
+      if ('BroadcastChannel' in window) {
+        compChannel = new BroadcastChannel(COMPANY_SETTINGS_BROADCAST_CHANNEL);
+        compChannel.onmessage = (ev) => {
+          const nextName = ev?.data?.settings?.company_name;
+          if (nextName) setCompanyName(String(nextName));
+        };
+      }
+    } catch {}
+
+    const onCompStorage = (ev: StorageEvent) => {
+      if (ev.key === COMPANY_SETTINGS_STORAGE_EVENT_KEY && ev.newValue) {
+        try {
+          const parsed = JSON.parse(ev.newValue);
+          if (parsed?.settings?.company_name) setCompanyName(String(parsed.settings.company_name));
+        } catch {}
+      }
+    };
+    window.addEventListener('storage', onCompStorage);
+
+    return () => {
+      active = false;
+      window.removeEventListener('storage', onCompStorage);
+      try {
+        compChannel?.close();
+      } catch {}
+    };
+  }, []);
+
+  useEffect(() => {
+    try {
+      document.title = `${companyName} — بوابة دوام الموظفين (QR)`;
+    } catch {}
+  }, [companyName]);
+
+  const clearInvalidSession = useCallback((reason?: string) => {
+    clearEmployeeCookie();
+    try {
+      localStorage.removeItem(EMP_TOKEN_KEY);
+      localStorage.removeItem(EMP_USER_KEY);
+      localStorage.removeItem('nadeem_emp_personal_link_bound');
+    } catch {}
+    empTokenRef.current = '';
+    userRef.current = null;
+    activeLogRef.current = null;
+    justCompletedWorkDateRef.current = null;
+    statusLoadedForUserIdRef.current = null;
+    setEmpToken('');
+    setUser(null);
+    setBoundEmployee(null);
+    setPersonalLinkBound(false);
+    setActiveCheckinLog(null);
+    setCompletedLog(null);
+    setMonthlyLogs([]);
+    if (reason) setDeviceLockError(reason);
+  }, []);
+
+  const activateLinkOnThisDevice = useCallback(async (linkToken: string) => {
+    const devId = deviceIdRef.current || getOrCreateEmployeeDeviceId();
+    deviceIdRef.current = devId;
+    setActivatingLink(true);
+    setDeviceLockError('');
+    setLoginError('');
+    try {
+      const linkRes = await fetch('/api/attendance/activate-link', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Employee-Device-Id': devId
+        },
+        body: JSON.stringify({ link: linkToken, deviceId: devId }),
+        cache: 'no-store'
+      });
+      const linkData = await linkRes.json().catch(() => ({}));
+      if (linkRes.ok && linkData?.success && linkData?.employee) {
+        const finalDevId = String(linkData.device_id || devId);
+        deviceIdRef.current = finalDevId;
+        persistEmployeeDeviceId(finalDevId);
+        setPendingInAppLinkToken('');
+        setBoundEmployee(linkData.employee);
+
+        if (linkData.has_pin) {
+          // Device is bound to this single employee; require their PIN without showing any dropdown
+          setUser(null);
+          userRef.current = null;
+          setPersonalLinkBound(true);
+        } else {
+          empTokenRef.current = linkData.token;
+          userRef.current = linkData.employee;
+          setEmpToken(linkData.token);
+          setUser(linkData.employee);
+          setPersonalLinkBound(true);
+          saveEmployeeCookie(linkData.token);
+          try {
+            localStorage.setItem(EMP_TOKEN_KEY, linkData.token);
+            localStorage.setItem(EMP_USER_KEY, JSON.stringify(linkData.employee));
+            localStorage.setItem('nadeem_emp_personal_link_bound', '1');
+          } catch {}
+          if (linkData.newly_bound) {
+            setFeedback({
+              type: 'success',
+              text: `🔒 تم تفعيل واعتماد هذا الجهاز باسمك (${linkData.employee.name}) حصرياً — لن يعمل الرابط على أي جهاز آخر.`
+            });
+          }
+        }
+        return true;
+      } else {
+        setPendingInAppLinkToken('');
+        setDeviceLockError(
+          linkData?.error ||
+            '⛔ تعذر تفعيل الرابط — قد يكون مفعّلاً مسبقاً على جهاز آخر معتمد أو منتهي الصلاحية.'
+        );
+        return false;
+      }
+    } catch {
+      setDeviceLockError('حدث خطأ في الاتصال بالخادم أثناء تفعيل الجهاز — حاول مرة أخرى');
+      return false;
+    } finally {
+      setActivatingLink(false);
+    }
+  }, []);
+
+  // Capture direct phone-camera QR (?t= / ?qr=), activate personal link (?link=) on FIRST device only,
+  // or resolve ONLY the single employee bound to this device (NEVER list other employees!).
   useEffect(() => {
     let mounted = true;
     (async () => {
+      const devId = getOrCreateEmployeeDeviceId();
+      deviceIdRef.current = devId;
+
       // 0. Check if employee arrived directly from native phone camera scan (/q?t=SHOP2_... or ?qr=SHOP2_...)
       let params: URLSearchParams | null = null;
+      let linkToken = '';
       try {
         params = new URLSearchParams(window.location.search);
         const directCameraQr = (params.get('t') || params.get('qr') || '').trim();
@@ -211,108 +409,116 @@ export default function EmployeeAttendancePage() {
           pendingCameraQrRef.current = directCameraQr;
           if (mounted) setHasPendingCameraQr(true);
         }
+        linkToken = (params.get('link') || '').trim();
       } catch {}
 
-      // 1. Check personal link query param (?link=EMP1_...) for zero-friction first-time phone binding
-      let autoLoggedViaLink = false;
-      try {
-        const linkToken = (params?.get('link') || '').trim();
-        if (linkToken) {
-          const linkRes = await fetch(`/api/attendance/me-from-link?link=${encodeURIComponent(linkToken)}`, {
-            cache: 'no-store'
-          });
-          const linkData = await linkRes.json().catch(() => ({}));
-          if (mounted && linkRes.ok && linkData?.success && linkData?.employee) {
-            empTokenRef.current = linkData.token;
-            userRef.current = linkData.employee;
-            setEmpToken(linkData.token);
-            setUser(linkData.employee);
-            setPersonalLinkBound(true);
-            autoLoggedViaLink = true;
-            saveEmployeeCookie(linkData.token);
-            try {
-              localStorage.setItem(EMP_TOKEN_KEY, linkData.token);
-              localStorage.setItem(EMP_USER_KEY, JSON.stringify(linkData.employee));
-              localStorage.setItem('nadeem_emp_personal_link_bound', '1');
-            } catch {}
-          } else if (mounted && linkData?.error) {
-            setLoginError(linkData.error);
-          }
-        }
-      } catch {}
-
-      // Clean URL params (?t=, ?qr=, ?link=) cleanly so refreshing never replays an old QR token
+      // Clean URL params (?t=, ?qr=, ?link=) so refreshing never replays an old QR token
       try {
         if (window.location.pathname === '/q' || window.location.search) {
           window.history.replaceState({}, '', '/employee/attendance');
         }
       } catch {}
 
-      // 2. Restore recognized employee IMMEDIATELY from localStorage before waiting for /api/attendance/employees
-      // so direct phone-camera QR scans (/q?t=SHOP2_...) check in right away without losing precious TTL seconds!
-      let restored = autoLoggedViaLink;
-      if (!restored) {
-        try {
-          const savedToken = localStorage.getItem(EMP_TOKEN_KEY) || '';
-          const savedUserStr = localStorage.getItem(EMP_USER_KEY) || '';
-          const wasBound = localStorage.getItem('nadeem_emp_personal_link_bound') === '1';
-          if (savedToken && savedUserStr) {
-            const parsedUser = JSON.parse(savedUserStr) as EmployeeUser;
-            if (parsedUser?.id && mounted) {
-              empTokenRef.current = savedToken;
-              userRef.current = parsedUser;
-              setEmpToken(savedToken);
-              setUser(parsedUser);
-              setPersonalLinkBound(wasBound);
-              saveEmployeeCookie(savedToken);
-              restored = true;
-            }
-          }
-        } catch {}
-      }
-
-      // Cookie fallback: if localStorage wasn't populated, restore device identity from 1-year cookie!
-      if (!restored) {
-        const cookieToken = readEmployeeCookie();
-        if (cookieToken) {
+      // 1. Personal Activation Link (?link=EMP1_...) -> Single-device activation!
+      if (linkToken) {
+        const existingLocalToken = (() => {
           try {
-            const res = await fetch(`/api/attendance/me-from-link?link=${encodeURIComponent(cookieToken)}`, {
-              cache: 'no-store'
-            });
-            const data = await res.json().catch(() => ({}));
-            if (mounted && res.ok && data?.success && data?.employee) {
-              empTokenRef.current = data.token;
-              userRef.current = data.employee;
-              setEmpToken(data.token);
-              setUser(data.employee);
-              setPersonalLinkBound(true);
-              restored = true;
-              try {
-                localStorage.setItem(EMP_TOKEN_KEY, data.token);
-                localStorage.setItem(EMP_USER_KEY, JSON.stringify(data.employee));
-                localStorage.setItem('nadeem_emp_personal_link_bound', '1');
-              } catch {}
-            }
-          } catch {}
+            return localStorage.getItem(EMP_TOKEN_KEY) || '';
+          } catch {
+            return '';
+          }
+        })();
+        // Guard against WhatsApp/Instagram in-app webview burning the 1-device lock accidentally
+        if (isInAppWebViewBrowser() && !existingLocalToken) {
+          if (mounted) {
+            setPendingInAppLinkToken(linkToken);
+            setCheckingIdentity(false);
+          }
+          return;
         }
+
+        await activateLinkOnThisDevice(linkToken);
+        if (mounted) setCheckingIdentity(false);
+        return;
       }
 
-      // 3. Load employees list (in background if already restored, or for login dropdown)
+      // 2. Fast-path restore from localStorage ONLY if we also verify against the server bound device
+      const savedToken = (() => {
+        try {
+          return localStorage.getItem(EMP_TOKEN_KEY) || readEmployeeCookie() || '';
+        } catch {
+          return readEmployeeCookie() || '';
+        }
+      })();
+      const savedUser = (() => {
+        try {
+          const s = localStorage.getItem(EMP_USER_KEY) || '';
+          return s ? (JSON.parse(s) as EmployeeUser) : null;
+        } catch {
+          return null;
+        }
+      })();
+
+      // Always verify device identity with server (/api/attendance/device-identity)
       try {
-        const res = await fetch('/api/attendance/employees', { cache: 'no-store' });
-        const data = await res.json();
-        if (mounted && data?.success && Array.isArray(data.employees)) {
-          setEmployeesList(data.employees);
+        const res = await fetch(`/api/attendance/device-identity?deviceId=${encodeURIComponent(devId)}`, {
+          headers: {
+            'X-Employee-Device-Id': devId,
+            ...(savedToken ? { 'X-Employee-Token': savedToken, Authorization: `Bearer ${savedToken}` } : {})
+          },
+          cache: 'no-store'
+        });
+        const data = await res.json().catch(() => ({}));
+
+        if (!mounted) return;
+
+        if (res.ok && data?.success && data?.bound && data?.employee) {
+          setBoundEmployee(data.employee);
+          setPersonalLinkBound(true);
+          if (!data.requires_pin && data.token) {
+            empTokenRef.current = data.token;
+            userRef.current = data.employee;
+            setEmpToken(data.token);
+            setUser(data.employee);
+            saveEmployeeCookie(data.token);
+            try {
+              localStorage.setItem(EMP_TOKEN_KEY, data.token);
+              localStorage.setItem(EMP_USER_KEY, JSON.stringify(data.employee));
+              localStorage.setItem('nadeem_emp_personal_link_bound', '1');
+            } catch {}
+          } else if (savedToken && savedUser?.id === data.employee.id) {
+            // PIN-protected employee already has a valid session token on this same bound device
+            empTokenRef.current = savedToken;
+            userRef.current = data.employee;
+            setEmpToken(savedToken);
+            setUser(data.employee);
+          } else {
+            // PIN required: show ONLY this single bound employee's name + PIN input (no dropdown!)
+            setUser(null);
+            userRef.current = null;
+          }
+        } else {
+          // Device is NOT bound to any employee (or binding was reset by admin)
+          clearInvalidSession();
         }
       } catch {
+        // Offline fallback only if we already had a locally saved bound session
+        if (mounted && savedToken && savedUser?.id) {
+          empTokenRef.current = savedToken;
+          userRef.current = savedUser;
+          setEmpToken(savedToken);
+          setUser(savedUser);
+          setBoundEmployee(savedUser);
+          setPersonalLinkBound(true);
+        }
       } finally {
-        if (mounted) setLoadingEmployees(false);
+        if (mounted) setCheckingIdentity(false);
       }
     })();
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [activateLinkOnThisDevice, clearInvalidSession]);
 
   const applyAttendancePayload = useCallback((data: any, isFromCheckout = false) => {
     if (!data) return;
@@ -391,11 +597,18 @@ export default function EmployeeAttendancePage() {
           headers['Authorization'] = `Bearer ${empTokenRef.current}`;
           headers['X-Employee-Token'] = empTokenRef.current;
         }
+        if (deviceIdRef.current) {
+          headers['X-Employee-Device-Id'] = deviceIdRef.current;
+        }
         const res = await fetch(
           `/api/attendance/status?employeeId=${currentUser.id}&month=${encodeURIComponent(month)}`,
           { headers, cache: 'no-store' }
         );
         const data = await res.json();
+        if (res.status === 401 || res.status === 403 || data?.device_revoked || data?.device_locked) {
+          clearInvalidSession(data?.error || 'تم إلغاء اعتماد هذا الجهاز — يرجى التواصل مع الإدارة');
+          return null;
+        }
         if (res.ok && data?.success) {
           applyAttendancePayload(data, false);
           statusLoadedForUserIdRef.current = currentUser.id;
@@ -407,7 +620,7 @@ export default function EmployeeAttendancePage() {
       }
       return null;
     },
-    [applyAttendancePayload]
+    [applyAttendancePayload, clearInvalidSession]
   );
 
   // Smart Polling: polls faster (4s) while waiting for early check-in approval,
@@ -508,10 +721,14 @@ export default function EmployeeAttendancePage() {
           headers['Authorization'] = `Bearer ${empTokenRef.current}`;
           headers['X-Employee-Token'] = empTokenRef.current;
         }
+        if (deviceIdRef.current) {
+          headers['X-Employee-Device-Id'] = deviceIdRef.current;
+        }
 
         let endpoint = '/api/attendance/action';
         let bodyPayload: Record<string, any> = {
           employeeId: currentUser.id,
+          deviceId: deviceIdRef.current,
           action: resolvedAction,
           qrToken: token
         };
@@ -520,6 +737,7 @@ export default function EmployeeAttendancePage() {
           endpoint = '/api/attendance/check-in';
           bodyPayload = {
             employeeId: currentUser.id,
+            deviceId: deviceIdRef.current,
             qrToken: token
           };
         }
@@ -538,6 +756,11 @@ export default function EmployeeAttendancePage() {
         setPendingActiveQrToken(null);
         setManualQrInput('');
         setManualMode(false);
+
+        if (res.status === 401 || res.status === 403 || data?.device_revoked || data?.device_locked) {
+          clearInvalidSession(data?.error || '⛔ هذا الجهاز غير معتمد — يرجى مراجعة الإدارة');
+          return;
+        }
 
         if (data?.early_checkin_required) {
           if (data.attendance) applyAttendancePayload(data.attendance, false);
@@ -587,7 +810,7 @@ export default function EmployeeAttendancePage() {
         setActionBusy(false);
       }
     },
-    [applyAttendancePayload, fetchStatus, stopScannerInstance]
+    [applyAttendancePayload, clearInvalidSession, fetchStatus, stopScannerInstance]
   );
 
   // Initial status fetch when user or month changes + auto-process direct native phone camera QR scan!
@@ -738,17 +961,25 @@ export default function EmployeeAttendancePage() {
         headers['Authorization'] = `Bearer ${empTokenRef.current}`;
         headers['X-Employee-Token'] = empTokenRef.current;
       }
+      if (deviceIdRef.current) {
+        headers['X-Employee-Device-Id'] = deviceIdRef.current;
+      }
 
       const res = await fetch('/api/attendance/action', {
         method: 'POST',
         headers,
         body: JSON.stringify({
           employeeId: currentUser.id,
+          deviceId: deviceIdRef.current,
           action: 'depart',
           breakType
         })
       });
       const data = await res.json().catch(() => ({}));
+      if (res.status === 401 || res.status === 403 || data?.device_revoked || data?.device_locked) {
+        clearInvalidSession(data?.error || '⛔ هذا الجهاز غير معتمد — يرجى مراجعة الإدارة');
+        return;
+      }
       if (!res.ok || !data?.success) {
         setFeedback({ type: 'error', text: data?.error || 'تعذر تسجيل المغادرة' });
         return;
@@ -767,32 +998,40 @@ export default function EmployeeAttendancePage() {
     }
   };
 
-  // Employee login handler
+  // Employee PIN login handler (strictly locked to the SINGLE employee bound to this device!)
   const handleEmployeeLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    const idNum = Number(selectedEmpId);
-    if (!idNum) {
-      setLoginError('يرجى اختيار اسمك من القائمة');
+    if (!boundEmployee?.id) {
+      setLoginError('هذا الجهاز غير مرتبط بموظف بعد — يرجى فتح رابط التفعيل الخاص بك من الإدارة');
       return;
     }
     setLoginLoading(true);
     setLoginError('');
 
     try {
+      const devId = deviceIdRef.current || getOrCreateEmployeeDeviceId();
       const res = await fetch('/api/attendance/employee-login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ employeeId: idNum, pin: empPin.trim() })
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Employee-Device-Id': devId
+        },
+        body: JSON.stringify({ employeeId: boundEmployee.id, pin: empPin.trim(), deviceId: devId })
       });
       const data = await res.json().catch(() => ({}));
+      if (res.status === 403 || data?.device_locked) {
+        clearInvalidSession(data?.error || '⛔ هذا الجهاز غير معتمد لهذا الموظف');
+        return;
+      }
       if (!res.ok || !data?.success) {
-        setLoginError(data?.error || 'فشل الدخول — تأكد من البيانات');
+        setLoginError(data?.error || 'فشل الدخول — تأكد من رمز PIN الخاص بك');
         return;
       }
       empTokenRef.current = data.token;
       userRef.current = data.employee;
       setEmpToken(data.token);
       setUser(data.employee);
+      setBoundEmployee(data.employee);
       setEmpPin('');
       setPersonalLinkBound(true);
       justCompletedWorkDateRef.current = null;
@@ -807,27 +1046,6 @@ export default function EmployeeAttendancePage() {
     } finally {
       setLoginLoading(false);
     }
-  };
-
-  const handleEmployeeLogout = () => {
-    clearEmployeeCookie();
-    try {
-      localStorage.removeItem(EMP_TOKEN_KEY);
-      localStorage.removeItem(EMP_USER_KEY);
-      localStorage.removeItem('nadeem_emp_personal_link_bound');
-    } catch {}
-    empTokenRef.current = '';
-    userRef.current = null;
-    activeLogRef.current = null;
-    justCompletedWorkDateRef.current = null;
-    statusLoadedForUserIdRef.current = null;
-    setEmpToken('');
-    setUser(null);
-    setPersonalLinkBound(false);
-    setActiveCheckinLog(null);
-    setCompletedLog(null);
-    setMonthlyLogs([]);
-    setFeedback(null);
   };
 
   // ------------------------------------------------------------------
@@ -875,8 +1093,6 @@ export default function EmployeeAttendancePage() {
       }
     }
   }
-
-  const selectedOptionObj = employeesList.find((e) => String(e.id) === selectedEmpId);
 
   const scannerActionMeta: Record<ScannerAction, { title: string; subtitle: string; accent: string }> = {
     auto: {
@@ -935,7 +1151,7 @@ export default function EmployeeAttendancePage() {
           }}
         >
           <div>
-            <div style={{ fontSize: '1.1rem', fontWeight: 800 }}>⏱️ بوابة دوام الموظفين (QR)</div>
+            <div style={{ fontSize: '1.1rem', fontWeight: 800 }}>⏱️ {companyName} — بوابة دوام الموظفين (QR)</div>
             <div style={{ fontSize: '0.78rem', color: '#cbd5e1' }}>
               توقيت الأردن (عمّان): <b style={{ color: '#38bdf8' }}>{formatAmmanTime12Ar(new Date(nowMs))}</b> —{' '}
               {formatAmmanFullDateAr(new Date(nowMs))}
@@ -943,34 +1159,32 @@ export default function EmployeeAttendancePage() {
           </div>
 
           {user && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
               <div
                 style={{
-                  background: 'rgba(255,255,255,0.12)',
-                  padding: '0.35rem 0.75rem',
+                  background: 'rgba(255,255,255,0.14)',
+                  border: '1px solid rgba(255,255,255,0.25)',
+                  padding: '0.35rem 0.85rem',
                   borderRadius: 999,
-                  fontSize: '0.82rem',
-                  fontWeight: 700
+                  fontSize: '0.84rem',
+                  fontWeight: 800
                 }}
               >
                 👤 {user.name} ({user.employee_id})
               </div>
-              <button
-                type="button"
-                onClick={handleEmployeeLogout}
+              <div
                 style={{
-                  background: 'rgba(239, 68, 68, 0.2)',
-                  border: '1px solid rgba(252, 165, 165, 0.45)',
-                  color: '#fecaca',
-                  borderRadius: 8,
-                  padding: '0.35rem 0.7rem',
-                  fontSize: '0.78rem',
-                  fontWeight: 700,
-                  cursor: 'pointer'
+                  background: 'rgba(16, 185, 129, 0.2)',
+                  border: '1px solid rgba(110, 231, 183, 0.45)',
+                  color: '#a7f3d0',
+                  padding: '0.28rem 0.65rem',
+                  borderRadius: 999,
+                  fontSize: '0.74rem',
+                  fontWeight: 800
                 }}
               >
-                تبديل الموظف
-              </button>
+                🔒 جهاز معتمد
+              </div>
             </div>
           )}
         </div>
@@ -978,10 +1192,10 @@ export default function EmployeeAttendancePage() {
 
       <main style={{ maxWidth: 1080, margin: '1.25rem auto 0', padding: '0 1rem' }}>
         {!user ? (
-          /* Employee Login Card */
+          /* Locked Single-Device Identity / Activation Card (NO Employee Dropdown!) */
           <div
             style={{
-              maxWidth: 460,
+              maxWidth: 480,
               margin: '2rem auto',
               background: '#ffffff',
               borderRadius: 18,
@@ -990,159 +1204,261 @@ export default function EmployeeAttendancePage() {
               boxShadow: '0 12px 30px rgba(15, 23, 42, 0.08)'
             }}
           >
-            <div style={{ textAlign: 'center', marginBottom: '1.25rem' }}>
-              <div
-                style={{
-                  width: 58,
-                  height: 58,
-                  borderRadius: 16,
-                  background: '#eef3f9',
-                  color: '#1e3a5f',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  fontSize: '1.75rem',
-                  margin: '0 auto 0.75rem'
-                }}
-              >
-                🪪
-              </div>
-              <h1 style={{ fontSize: '1.25rem', fontWeight: 800, color: '#152b47', marginBottom: 4 }}>
-                تسجيل دخول الموظف
-              </h1>
-              <p style={{ fontSize: '0.85rem', color: '#64748b' }}>
-                اختر اسمك لمرة واحدة فقط لربط جهازك — وبعدها يمكنك المسح مباشرة من كاميرا الهاتف العادية كل يوم!
-              </p>
-            </div>
-
-            {hasPendingCameraQr && (
-              <div
-                style={{
-                  background: '#ecfdf5',
-                  border: '1.5px solid #10b981',
-                  color: '#065f46',
-                  padding: '0.75rem 0.9rem',
-                  borderRadius: 12,
-                  fontSize: '0.84rem',
-                  fontWeight: 700,
-                  marginBottom: '1rem',
-                  textAlign: 'center'
-                }}
-              >
-                📷 تم التقاط رمز QR من كاميرا هاتفك — اختر اسمك الآن لربط جهازك وإتمام التسجيل تلقائياً!
-              </div>
-            )}
-
-            {loadingEmployees ? (
-              <div style={{ textAlign: 'center', padding: '1.5rem', color: '#64748b' }}>جاري تحميل قائمة الموظفين...</div>
-            ) : employeesList.length === 0 ? (
-              <div
-                style={{
-                  background: '#fffbeb',
-                  border: '1px solid #fde68a',
-                  color: '#92400e',
-                  padding: '1rem',
-                  borderRadius: 12,
-                  textAlign: 'center',
-                  fontSize: '0.88rem'
-                }}
-              >
-                لا يوجد موظفون مسجلون في النظام بعد. يرجى إضافة الموظفين أولاً من قسم الموظفين.
-              </div>
-            ) : (
-              <form onSubmit={handleEmployeeLogin} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-                <div>
-                  <label style={{ display: 'block', fontSize: '0.84rem', fontWeight: 700, color: '#334155', marginBottom: 6 }}>
-                    اختر الموظف:
-                  </label>
-                  <select
-                    value={selectedEmpId}
-                    onChange={(e) => {
-                      setSelectedEmpId(e.target.value);
-                      setLoginError('');
-                    }}
-                    required
-                    style={{
-                      width: '100%',
-                      padding: '0.75rem 0.9rem',
-                      borderRadius: 10,
-                      border: '1.5px solid #cbd5e1',
-                      fontSize: '0.95rem',
-                      fontWeight: 700,
-                      background: '#f8fafc',
-                      color: '#0f172a'
-                    }}
-                  >
-                    <option value="">-- اختر اسمك --</option>
-                    {employeesList.map((emp) => (
-                      <option key={emp.id} value={emp.id}>
-                        {emp.name} ({emp.employee_id}) — {emp.job_title}
-                      </option>
-                    ))}
-                  </select>
+            {checkingIdentity ? (
+              <div style={{ textAlign: 'center', padding: '2rem 1rem', color: '#475569' }}>
+                <div style={{ fontSize: '2rem', marginBottom: 8 }}>🔐</div>
+                <div style={{ fontWeight: 800, fontSize: '1rem', color: '#152b47', marginBottom: 4 }}>
+                  جاري التحقق من الجهاز المعتمد...
                 </div>
-
-                {selectedOptionObj?.has_pin && (
-                  <div>
-                    <label style={{ display: 'block', fontSize: '0.84rem', fontWeight: 700, color: '#334155', marginBottom: 6 }}>
-                      رمز الدخول الخاص بك (PIN):
-                    </label>
-                    <input
-                      type="password"
-                      inputMode="numeric"
-                      value={empPin}
-                      onChange={(e) => setEmpPin(e.target.value)}
-                      placeholder="أدخل رمز PIN الخاص بك"
-                      required
-                      style={{
-                        width: '100%',
-                        padding: '0.75rem',
-                        borderRadius: 10,
-                        border: '1.5px solid #cbd5e1',
-                        fontSize: '1.1rem',
-                        textAlign: 'center',
-                        letterSpacing: '0.25rem',
-                        fontWeight: 700
-                      }}
-                    />
-                  </div>
-                )}
-
-                {loginError && (
-                  <div
-                    style={{
-                      background: '#fef2f2',
-                      border: '1px solid #fecaca',
-                      color: '#b91c1c',
-                      padding: '0.7rem',
-                      borderRadius: 10,
-                      fontSize: '0.84rem',
-                      fontWeight: 700,
-                      textAlign: 'center'
-                    }}
-                  >
-                    ⚠️ {loginError}
-                  </div>
-                )}
-
+                <div style={{ fontSize: '0.82rem', color: '#64748b' }}>
+                  يتم مطابقة جهازك مع رابط التفعيل الشخصي الخاص بك
+                </div>
+              </div>
+            ) : pendingInAppLinkToken ? (
+              <div style={{ textAlign: 'center', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                <div
+                  style={{
+                    width: 60,
+                    height: 60,
+                    borderRadius: 16,
+                    background: '#fffbeb',
+                    border: '1.5px solid #f59e0b',
+                    color: '#b45309',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    fontSize: '1.8rem',
+                    margin: '0 auto'
+                  }}
+                >
+                  📱
+                </div>
+                <h1 style={{ fontSize: '1.18rem', fontWeight: 800, color: '#92400e', margin: 0 }}>
+                  افتح الرابط في المتصفح الأساسي قبل التفعيل
+                </h1>
+                <p style={{ fontSize: '0.86rem', color: '#475569', lineHeight: 1.65, margin: 0 }}>
+                  يبدو أنك فتحت رابط التفعيل داخل متصفح التطبيق الداخلي (مثل واتساب). لأن الرابط يُفعّل على{' '}
+                  <b>جهاز ومتصفح واحد فقط معتمد</b>، يُنصح بالضغط على <b>&quot;فتح في المتصفح&quot; (Safari أو Chrome)</b>{' '}
+                  أولاً حتى يتعرف عليك هاتفك تلقائياً عند مسح QR بالكاميرا.
+                </p>
                 <button
-                  type="submit"
-                  disabled={loginLoading}
+                  type="button"
+                  disabled={activatingLink}
+                  onClick={() => activateLinkOnThisDevice(pendingInAppLinkToken)}
                   style={{
                     width: '100%',
                     padding: '0.85rem',
                     borderRadius: 12,
                     border: 'none',
-                    background: 'linear-gradient(135deg, #1e3a5f, #2563eb)',
+                    background: 'linear-gradient(135deg, #059669, #047857)',
                     color: '#ffffff',
-                    fontSize: '1rem',
+                    fontSize: '0.96rem',
                     fontWeight: 800,
-                    cursor: loginLoading ? 'wait' : 'pointer'
+                    cursor: activatingLink ? 'wait' : 'pointer'
                   }}
                 >
-                  {loginLoading ? 'جاري الدخول...' : 'متابعة إلى صفحة الدوام ⬅️'}
+                  {activatingLink ? 'جاري التفعيل...' : '✅ تفعيل واعتماد هذا الجهاز الآن'}
                 </button>
-              </form>
+              </div>
+            ) : boundEmployee ? (
+              /* Bound Device Recognized: Show ONLY THIS EMPLOYEE'S NAME (NO DROPDOWN!) */
+              <div>
+                <div style={{ textAlign: 'center', marginBottom: '1.25rem' }}>
+                  <div
+                    style={{
+                      width: 60,
+                      height: 60,
+                      borderRadius: 16,
+                      background: '#ecfdf5',
+                      border: '1.5px solid #6ee7b7',
+                      color: '#047857',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      fontSize: '1.8rem',
+                      margin: '0 auto 0.75rem'
+                    }}
+                  >
+                    🪪
+                  </div>
+                  <h1 style={{ fontSize: '1.22rem', fontWeight: 800, color: '#152b47', marginBottom: 4 }}>
+                    تسجيل دخول الموظف المعتمد
+                  </h1>
+                  <p style={{ fontSize: '0.83rem', color: '#64748b', margin: 0 }}>
+                    هذا الجهاز معتمد ومرتبط حصرياً بملفك ورابط التفعيل الخاص بك
+                  </p>
+                </div>
+
+                {hasPendingCameraQr && (
+                  <div
+                    style={{
+                      background: '#ecfdf5',
+                      border: '1.5px solid #10b981',
+                      color: '#065f46',
+                      padding: '0.75rem 0.9rem',
+                      borderRadius: 12,
+                      fontSize: '0.84rem',
+                      fontWeight: 700,
+                      marginBottom: '1rem',
+                      textAlign: 'center'
+                    }}
+                  >
+                    📷 تم التقاط رمز QR من كاميرا هاتفك — أدخل رمزك لتأكيد الدخول وتسجيل حركتك تلقائياً!
+                  </div>
+                )}
+
+                {/* Single Locked Employee Identity Card — NO Dropdown! */}
+                <div
+                  style={{
+                    background: 'linear-gradient(135deg, #f0f9ff 0%, #ecfdf5 100%)',
+                    border: '1.5px solid #93c5fd',
+                    borderRadius: 14,
+                    padding: '1rem 1.1rem',
+                    marginBottom: '1rem',
+                    textAlign: 'center'
+                  }}
+                >
+                  <div style={{ fontSize: '0.76rem', fontWeight: 700, color: '#1e40af', marginBottom: 4 }}>
+                    🔒 الموظف المرتبط بهذا الجهاز
+                  </div>
+                  <div style={{ fontSize: '1.25rem', fontWeight: 900, color: '#0f172a' }}>
+                    {boundEmployee.name}
+                  </div>
+                  <div style={{ fontSize: '0.82rem', fontWeight: 700, color: '#475569', marginTop: 2 }}>
+                    {boundEmployee.employee_id} • {boundEmployee.job_title}
+                  </div>
+                </div>
+
+                <form onSubmit={handleEmployeeLogin} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                  {boundEmployee.has_pin && (
+                    <div>
+                      <label style={{ display: 'block', fontSize: '0.84rem', fontWeight: 700, color: '#334155', marginBottom: 6 }}>
+                        رمز الدخول الخاص بك (PIN):
+                      </label>
+                      <input
+                        type="password"
+                        inputMode="numeric"
+                        value={empPin}
+                        onChange={(e) => setEmpPin(e.target.value)}
+                        placeholder="أدخل رمز PIN الخاص بك"
+                        required
+                        autoFocus
+                        style={{
+                          width: '100%',
+                          padding: '0.75rem',
+                          borderRadius: 10,
+                          border: '1.5px solid #cbd5e1',
+                          fontSize: '1.1rem',
+                          textAlign: 'center',
+                          letterSpacing: '0.25rem',
+                          fontWeight: 700
+                        }}
+                      />
+                    </div>
+                  )}
+
+                  {loginError && (
+                    <div
+                      style={{
+                        background: '#fef2f2',
+                        border: '1px solid #fecaca',
+                        color: '#b91c1c',
+                        padding: '0.7rem',
+                        borderRadius: 10,
+                        fontSize: '0.84rem',
+                        fontWeight: 700,
+                        textAlign: 'center'
+                      }}
+                    >
+                      ⚠️ {loginError}
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={loginLoading}
+                    style={{
+                      width: '100%',
+                      padding: '0.85rem',
+                      borderRadius: 12,
+                      border: 'none',
+                      background: 'linear-gradient(135deg, #1e3a5f, #2563eb)',
+                      color: '#ffffff',
+                      fontSize: '1rem',
+                      fontWeight: 800,
+                      cursor: loginLoading ? 'wait' : 'pointer'
+                    }}
+                  >
+                    {loginLoading ? 'جاري الدخول...' : `متابعة باسم ${boundEmployee.name} ⬅️`}
+                  </button>
+                </form>
+              </div>
+            ) : (
+              /* Unbound Device or Rejected Duplicate-Device Activation — NO Dropdown! */
+              <div style={{ textAlign: 'center', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                <div
+                  style={{
+                    width: 64,
+                    height: 64,
+                    borderRadius: 18,
+                    background: deviceLockError ? '#fef2f2' : '#eef3f9',
+                    border: `1.5px solid ${deviceLockError ? '#fca5a5' : '#cbd5e1'}`,
+                    color: deviceLockError ? '#dc2626' : '#1e3a5f',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    fontSize: '1.9rem',
+                    margin: '0 auto'
+                  }}
+                >
+                  {deviceLockError ? '⛔' : '🔒'}
+                </div>
+
+                <h1 style={{ fontSize: '1.2rem', fontWeight: 900, color: deviceLockError ? '#991b1b' : '#152b47', margin: 0 }}>
+                  {deviceLockError ? 'لا يمكن تفعيل الرابط على هذا الجهاز' : 'هذا الجهاز غير مفعّل بعد'}
+                </h1>
+
+                {deviceLockError ? (
+                  <div
+                    style={{
+                      background: '#fef2f2',
+                      border: '1.5px solid #fca5a5',
+                      color: '#991b1b',
+                      padding: '0.9rem 1rem',
+                      borderRadius: 12,
+                      fontSize: '0.86rem',
+                      fontWeight: 700,
+                      lineHeight: 1.65
+                    }}
+                  >
+                    {deviceLockError}
+                  </div>
+                ) : (
+                  <div
+                    style={{
+                      background: '#f8fafc',
+                      border: '1px solid #cbd5e1',
+                      color: '#334155',
+                      padding: '1rem',
+                      borderRadius: 12,
+                      fontSize: '0.86rem',
+                      lineHeight: 1.7
+                    }}
+                  >
+                    {hasPendingCameraQr && (
+                      <div style={{ color: '#047857', fontWeight: 800, marginBottom: 8 }}>
+                        📷 تم قراءة رمز QR من كاميرا هاتفك، لكن جهازك غير مربوط بحسابك بعد.
+                      </div>
+                    )}
+                    لتسجيل الدخول عبر QR، يجب أولاً فتح <b>&quot;رابط هاتف الموظف (QR)&quot;</b> المرسل لك من الإدارة
+                    على هذا الهاتف لمرة واحدة فقط، ليتم ربط جهازك باسمك حصرياً كجهازك الوحيد المعتمد.
+                  </div>
+                )}
+
+                <div style={{ fontSize: '0.78rem', color: '#64748b', fontWeight: 600 }}>
+                  🛡️ لأغراض الأمان: لا يُسمح باختيار الأسماء يدوياً أو تفعيل رابط الموظف على أكثر من جهاز واحد.
+                </div>
+              </div>
             )}
           </div>
         ) : (

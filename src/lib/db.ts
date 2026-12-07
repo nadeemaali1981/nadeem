@@ -1,6 +1,7 @@
 // @ts-nocheck
 import historicalData from "./historicalData";
 import { calculateMonthlyPayroll, calculatePayrollRates, computeNextEmployeeNumber } from "./payroll";
+import { normalizeCompanySettings } from "./companySettings";
 export { calculateMonthlyPayroll, calculatePayrollRates, computeNextEmployeeNumber };
 export type { PayrollCalculationInput, PayrollCalculationResult } from "./payroll";
 import { Pool } from 'pg';
@@ -4585,6 +4586,88 @@ async function saveExpenseDefinitions(data = {}) {
   return { success: true, ...payload };
 }
 
+async function getCompanySettings() {
+  await ensureSettingsTable();
+  const [compRow, attRow] = await Promise.all([
+    get('SELECT setting_value, updated_at FROM app_settings WHERE setting_key = ?', ['company_system_settings']),
+    get('SELECT setting_value FROM app_settings WHERE setting_key = ?', ['attendance_qr_settings'])
+  ]);
+
+  let parsed: any = {};
+  if (compRow?.setting_value) {
+    try {
+      parsed = JSON.parse(compRow.setting_value) || {};
+    } catch {
+      parsed = {};
+    }
+  } else if (attRow?.setting_value) {
+    try {
+      const attParsed = JSON.parse(attRow.setting_value);
+      if (attParsed?.shop_name) parsed.company_name = attParsed.shop_name;
+    } catch {}
+  }
+
+  return normalizeCompanySettings({
+    ...parsed,
+    updated_at: compRow?.updated_at ? String(compRow.updated_at) : undefined
+  });
+}
+
+async function saveCompanySettings(data: any = {}) {
+  await ensureSettingsTable();
+  const current = await getCompanySettings();
+  const next = normalizeCompanySettings({
+    company_name: data?.company_name !== undefined ? data.company_name : current.company_name,
+    currency: data?.currency !== undefined ? data.currency : current.currency,
+    currency_code: data?.currency_code !== undefined ? data.currency_code : undefined
+  });
+
+  await run(`
+    INSERT INTO app_settings (setting_key, setting_value, updated_at)
+    VALUES ('company_system_settings', ?, CURRENT_TIMESTAMP)
+    ON CONFLICT (setting_key) DO UPDATE SET
+      setting_value = EXCLUDED.setting_value,
+      updated_at = CURRENT_TIMESTAMP
+  `, [JSON.stringify({
+    company_name: next.company_name,
+    currency: next.currency,
+    currency_code: next.currency_code,
+    currency_symbol: next.currency_symbol,
+    currency_name_ar: next.currency_name_ar,
+    currency_with_bi_ar: next.currency_with_bi_ar
+  })]);
+
+  // Keep Attendance QR shop_name synchronized automatically with company_name
+  try {
+    const attRow = await get('SELECT setting_value FROM app_settings WHERE setting_key = ?', ['attendance_qr_settings']);
+    let attObj: any = {
+      terminal_pin: '1234',
+      qr_refresh_seconds: 8,
+      qr_token_ttl_seconds: 22,
+      lunch_free_minutes: 30,
+      early_checkin_grace_minutes: 0,
+      auto_sync_to_erp_attendance: true,
+      shop_name: next.company_name
+    };
+    if (attRow?.setting_value) {
+      try {
+        attObj = { ...attObj, ...JSON.parse(attRow.setting_value), shop_name: next.company_name };
+      } catch {}
+    }
+    await run(`
+      INSERT INTO app_settings (setting_key, setting_value, updated_at)
+      VALUES ('attendance_qr_settings', ?, CURRENT_TIMESTAMP)
+      ON CONFLICT (setting_key) DO UPDATE SET
+        setting_value = EXCLUDED.setting_value,
+        updated_at = CURRENT_TIMESTAMP
+    `, [JSON.stringify(attObj)]);
+  } catch (syncErr) {
+    console.warn('Attendance shop_name sync warning:', syncErr?.message || syncErr);
+  }
+
+  return { success: true, settings: next };
+}
+
 // Auto Initialize Schema immediately
 initSchema().catch(err => {
   console.error('Initial Supabase schema setup warning:', err.message);
@@ -5642,6 +5725,8 @@ const db = {
   getMediaStorageStats,
   getExpenseDefinitions,
   saveExpenseDefinitions,
+  getCompanySettings,
+  saveCompanySettings,
   getCashOpeningSummary,
   getCashOpeningMovements,
   addCashOpeningMovement,

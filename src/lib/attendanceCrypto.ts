@@ -179,16 +179,33 @@ export function verifyDeviceSessionToken(rawToken: string): { valid: boolean; de
 }
 
 // ------------------------------------------------------------------
-// 3. Employee Session Token (HMAC-SHA256)
+// 3. Employee Session / Personal Link Token (HMAC-SHA256)
 // ------------------------------------------------------------------
-export function signEmployeeSessionToken(employeeId: number): string {
-  const payload = { employeeId: Number(employeeId), iat: Date.now() };
+export function signEmployeeSessionToken(
+  employeeId: number,
+  version: number = 1,
+  deviceId: string = ''
+): string {
+  const payload: Record<string, any> = {
+    employeeId: Number(employeeId),
+    v: Math.max(1, Number(version) || 1),
+    iat: Date.now()
+  };
+  if (deviceId && String(deviceId).trim()) {
+    payload.did = String(deviceId).trim();
+  }
   const payloadB64 = toBase64Url(JSON.stringify(payload));
   const sig = hmacSign(`EMP1:${payloadB64}`);
   return `EMP1_${payloadB64}.${sig}`;
 }
 
-export function verifyEmployeeSessionToken(rawToken: string): { valid: boolean; employeeId?: number; error?: string } {
+export function verifyEmployeeSessionToken(rawToken: string): {
+  valid: boolean;
+  employeeId?: number;
+  version?: number;
+  deviceId?: string;
+  error?: string;
+} {
   const token = String(rawToken || '').trim();
   if (!token.startsWith('EMP1_')) return { valid: false, error: 'جلسة الموظف غير صالحة' };
   const body = token.slice('EMP1_'.length);
@@ -202,10 +219,16 @@ export function verifyEmployeeSessionToken(rawToken: string): { valid: boolean; 
     const parsed = JSON.parse(fromBase64Url(payloadB64));
     const empId = Number(parsed?.employeeId);
     if (!empId || Number.isNaN(empId)) return { valid: false, error: 'معرّف الموظف مفقود' };
-    return { valid: true, employeeId: empId };
+    const version = Math.max(1, Number(parsed?.v || 1) || 1);
+    const deviceId = typeof parsed?.did === 'string' ? parsed.did.trim() : '';
+    return { valid: true, employeeId: empId, version, deviceId };
   } catch {
     return { valid: false, error: 'بيانات جلسة الموظف غير صالحة' };
   }
+}
+
+export function generateEmployeeDeviceId(): string {
+  return `EMPDEV-${crypto.randomUUID().replace(/-/g, '').slice(0, 16).toUpperCase()}`;
 }
 
 // ------------------------------------------------------------------

@@ -6,7 +6,13 @@ import {
   formatAmmanShortTime12Ar,
   formatSecondsHoursMinutesAr
 } from '@/lib/ammanTime';
-import { broadcastAttendanceUpdated, broadcastTerminalRevocation } from '@/lib/terminalSync';
+import {
+  broadcastAttendanceUpdated,
+  broadcastCompanySettingsUpdated,
+  broadcastTerminalRevocation,
+  COMPANY_SETTINGS_BROADCAST_CHANNEL,
+  COMPANY_SETTINGS_STORAGE_EVENT_KEY
+} from '@/lib/terminalSync';
 
 interface AttendanceSettings {
   terminal_pin: string;
@@ -51,6 +57,11 @@ interface EmployeeScheduleRow {
   job_title: string;
   phone?: string;
   personal_token?: string;
+  qr_link_version?: number;
+  bound_device_id?: string;
+  bound_device_name?: string;
+  bound_device_at?: string | null;
+  is_device_bound?: boolean;
   daily_working_hours: number;
   scheduled_arrival_time: string;
   weekly_off_day: string;
@@ -134,7 +145,37 @@ export default function AttendanceSettingsPanel() {
   useEffect(() => {
     loadOverview(false);
     const onOpened = () => loadOverview(true);
+    const onCompanyUpdated = (ev: any) => {
+      const nextName = ev?.detail?.company_name;
+      if (nextName) {
+        setSettings((prev) => ({ ...prev, shop_name: String(nextName) }));
+      }
+    };
     window.addEventListener('attendance-settings-opened', onOpened);
+    window.addEventListener('company-settings-updated', onCompanyUpdated as EventListener);
+
+    let compCh: BroadcastChannel | null = null;
+    try {
+      if ('BroadcastChannel' in window) {
+        compCh = new BroadcastChannel(COMPANY_SETTINGS_BROADCAST_CHANNEL);
+        compCh.onmessage = (ev) => {
+          const nextName = ev?.data?.settings?.company_name;
+          if (nextName) setSettings((prev) => ({ ...prev, shop_name: String(nextName) }));
+        };
+      }
+    } catch {}
+
+    const onCompStorage = (ev: StorageEvent) => {
+      if (ev.key === COMPANY_SETTINGS_STORAGE_EVENT_KEY && ev.newValue) {
+        try {
+          const parsed = JSON.parse(ev.newValue);
+          if (parsed?.settings?.company_name) {
+            setSettings((prev) => ({ ...prev, shop_name: String(parsed.settings.company_name) }));
+          }
+        } catch {}
+      }
+    };
+    window.addEventListener('storage', onCompStorage);
 
     // Light polling for live early check-in requests & device activity
     const poll = window.setInterval(() => {
@@ -146,6 +187,11 @@ export default function AttendanceSettingsPanel() {
 
     return () => {
       window.removeEventListener('attendance-settings-opened', onOpened);
+      window.removeEventListener('company-settings-updated', onCompanyUpdated as EventListener);
+      window.removeEventListener('storage', onCompStorage);
+      try {
+        compCh?.close();
+      } catch {}
       window.clearInterval(poll);
     };
   }, [loadOverview]);
@@ -170,6 +216,12 @@ export default function AttendanceSettingsPanel() {
         return;
       }
       setSettings(data.settings);
+      if (data.settings?.shop_name) {
+        broadcastCompanySettingsUpdated({ company_name: data.settings.shop_name });
+        if (typeof (window as any).loadCompanySystemSettings === 'function') {
+          (window as any).loadCompanySystemSettings(true);
+        }
+      }
       setBanner({ type: 'success', text: 'تم حفظ إعدادات نظام الحضور والانصراف (QR) بنجاح' });
       notifyToast('تم حفظ إعدادات نظام الحضور والانصراف (QR)');
     } catch {
@@ -336,15 +388,47 @@ export default function AttendanceSettingsPanel() {
     notifyToast(`تم نسخ رابط هاتف الموظف (${emp.name}) بنجاح`);
     setBanner({
       type: 'success',
-      text: `تم نسخ الرابط الشخصي للموظف "${emp.name}" — أرسله له ليفتحه من هاتفه ويمسح QR المحل تلقائياً`
+      text: `تم نسخ الرابط الشخصي للموظف "${emp.name}" — يتفعّل هذا الرابط على جهاز واحد فقط معتمد (أول جهاز يفتحه الموظف).`
     });
+  };
+
+  const handleResetEmployeeDevice = async (emp: EmployeeScheduleRow) => {
+    if (
+      !window.confirm(
+        `هل تريد إلغاء ربط الجهاز الحالي للموظف "${emp.name}" وتوليد رابط تفعيل جديد؟\nسيتم إيقاف الجهاز القديم فوراً ولن يعمل إلا أول جهاز جديد يفتح الرابط الجديد.`
+      )
+    ) {
+      return;
+    }
+    setBusyKey(`reset-emp-dev-${emp.id}`);
+    setBanner(null);
+    try {
+      const res = await fetch(`/api/attendance/admin/employees/${emp.id}/reset-device`, {
+        method: 'POST'
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        setBanner({ type: 'error', text: data?.error || 'تعذر إلغاء ربط الجهاز' });
+        return;
+      }
+      notifyToast(data.message || `تم إلغاء ربط جهاز الموظف ${emp.name}`);
+      setBanner({
+        type: 'success',
+        text: data.message || `تم إلغاء ربط جهاز "${emp.name}" وتوليد رابط تفعيل جديد — يمكنك الآن نسخ أو إرسال الرابط الجديد.`
+      });
+      await loadOverview(true);
+    } catch {
+      setBanner({ type: 'error', text: 'تعذر الاتصال بالخادم' });
+    } finally {
+      setBusyKey('');
+    }
   };
 
   const handleWhatsAppEmployeeLink = (emp: EmployeeScheduleRow) => {
     const url = buildPersonalEmployeeUrl(emp);
     const digits = String(emp.phone || '').replace(/[^\d]/g, '');
     const intlPhone = digits.startsWith('07') && digits.length === 10 ? `962${digits.slice(1)}` : digits;
-    const msg = `مرحباً ${emp.name}،\nهذا رابطك الشخصي لتسجيل الحضور والمغادرات والانصراف عبر مسح رمز QR من هاتفك في ${settings.shop_name}:\n${url}\n\n💡 افتح الرابط واحفظه على الشاشة الرئيسية لهاتفك للاستخدام اليومي بضغطة واحدة.`;
+    const msg = `مرحباً ${emp.name}،\nهذا رابطك الشخصي لتسجيل الحضور والمغادرات والانصراف عبر مسح رمز QR من هاتفك في ${settings.shop_name}:\n${url}\n\n⚠️ مهم: افتح الرابط من متصفح الهاتف الأساسي (Safari أو Chrome) لأن الرابط يتفعّل على جهاز واحد فقط معتمد (أول جهاز يتم فتح الرابط من خلاله) وسيُظهر اسمك فقط تلقائياً عند مسح QR.`;
     const waUrl = intlPhone
       ? `https://wa.me/${intlPhone}?text=${encodeURIComponent(msg)}`
       : `https://wa.me/?text=${encodeURIComponent(msg)}`;
@@ -1008,31 +1092,88 @@ export default function AttendanceSettingsPanel() {
                             />
                           </td>
                           <td style={{ textAlign: 'center' }}>
-                            <div style={{ display: 'flex', gap: '0.3rem', justifyContent: 'center', flexWrap: 'wrap' }}>
-                              <button
-                                type="button"
-                                onClick={() => handleCopyEmployeePhoneLink(emp)}
-                                className="btn btn-secondary btn-sm"
-                                title="نسخ الرابط الشخصي لفتح صفحة QR على هاتف الموظف تلقائياً"
-                                style={{ fontWeight: 700, fontSize: '0.76rem' }}
-                              >
-                                🔗 نسخ الرابط
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleWhatsAppEmployeeLink(emp)}
-                                className="btn btn-sm"
-                                title="إرسال الرابط الشخصي للموظف عبر واتساب"
-                                style={{
-                                  background: '#ecfdf5',
-                                  color: '#047857',
-                                  border: '1px solid #6ee7b7',
-                                  fontWeight: 700,
-                                  fontSize: '0.76rem'
-                                }}
-                              >
-                                💬 واتساب
-                              </button>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', alignItems: 'center' }}>
+                              <div style={{ display: 'flex', gap: '0.3rem', justifyContent: 'center', flexWrap: 'wrap' }}>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyEmployeePhoneLink(emp)}
+                                  className="btn btn-secondary btn-sm"
+                                  title="نسخ الرابط الشخصي لفتح صفحة QR على هاتف الموظف (يتفعّل على جهاز واحد فقط)"
+                                  style={{ fontWeight: 700, fontSize: '0.76rem' }}
+                                >
+                                  🔗 نسخ الرابط
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleWhatsAppEmployeeLink(emp)}
+                                  className="btn btn-sm"
+                                  title="إرسال الرابط الشخصي للموظف عبر واتساب"
+                                  style={{
+                                    background: '#ecfdf5',
+                                    color: '#047857',
+                                    border: '1px solid #6ee7b7',
+                                    fontWeight: 700,
+                                    fontSize: '0.76rem'
+                                  }}
+                                >
+                                  💬 واتساب
+                                </button>
+                              </div>
+                              {emp.is_device_bound ? (
+                                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}>
+                                  <span
+                                    title={
+                                      emp.bound_device_name
+                                        ? `${emp.bound_device_name}${emp.bound_device_at ? ` — ${formatAmmanDateTimeAr(emp.bound_device_at)}` : ''}`
+                                        : 'مرتبط بجهاز واحد معتمد'
+                                    }
+                                    style={{
+                                      display: 'inline-block',
+                                      padding: '2px 7px',
+                                      borderRadius: 999,
+                                      fontSize: '0.68rem',
+                                      fontWeight: 800,
+                                      background: '#dcfce7',
+                                      color: '#166534',
+                                      border: '1px solid #86efac'
+                                    }}
+                                  >
+                                    🔒 مرتبط بجهاز معتمد
+                                  </span>
+                                  <button
+                                    type="button"
+                                    disabled={busyKey === `reset-emp-dev-${emp.id}`}
+                                    onClick={() => handleResetEmployeeDevice(emp)}
+                                    style={{
+                                      background: '#fef2f2',
+                                      color: '#b91c1c',
+                                      border: '1px solid #fca5a5',
+                                      borderRadius: 6,
+                                      padding: '2px 7px',
+                                      fontSize: '0.68rem',
+                                      fontWeight: 700,
+                                      cursor: 'pointer'
+                                    }}
+                                  >
+                                    {busyKey === `reset-emp-dev-${emp.id}` ? '...' : '🔓 إلغاء ربط الجهاز'}
+                                  </button>
+                                </div>
+                              ) : (
+                                <span
+                                  style={{
+                                    display: 'inline-block',
+                                    padding: '2px 7px',
+                                    borderRadius: 999,
+                                    fontSize: '0.68rem',
+                                    fontWeight: 700,
+                                    background: '#f1f5f9',
+                                    color: '#475569',
+                                    border: '1px solid #cbd5e1'
+                                  }}
+                                >
+                                  ⏳ بانتظار التفعيل (جهاز واحد)
+                                </span>
+                              )}
                             </div>
                           </td>
                           <td style={{ textAlign: 'center' }}>
