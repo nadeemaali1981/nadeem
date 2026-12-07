@@ -4576,9 +4576,9 @@ async function saveExpenseDefinitions(data = {}) {
     employees: Array.isArray(data.employees) ? data.employees : [],
     suppliers: Array.isArray(data.suppliers) ? data.suppliers : []
   };
-  await run(`
+  await pool.query(`
     INSERT INTO app_settings (setting_key, setting_value, updated_at)
-    VALUES ('expense_definitions', ?, CURRENT_TIMESTAMP)
+    VALUES ('expense_definitions', $1, CURRENT_TIMESTAMP)
     ON CONFLICT (setting_key) DO UPDATE SET
       setting_value = EXCLUDED.setting_value,
       updated_at = CURRENT_TIMESTAMP
@@ -4588,10 +4588,12 @@ async function saveExpenseDefinitions(data = {}) {
 
 async function getCompanySettings() {
   await ensureSettingsTable();
-  const [compRow, attRow] = await Promise.all([
-    get('SELECT setting_value, updated_at FROM app_settings WHERE setting_key = ?', ['company_system_settings']),
-    get('SELECT setting_value FROM app_settings WHERE setting_key = ?', ['attendance_qr_settings'])
+  const [compRes, attRes] = await Promise.all([
+    pool.query('SELECT setting_value, updated_at FROM app_settings WHERE setting_key = $1', ['company_system_settings']),
+    pool.query('SELECT setting_value FROM app_settings WHERE setting_key = $1', ['attendance_qr_settings'])
   ]);
+  const compRow = compRes.rows[0] || null;
+  const attRow = attRes.rows[0] || null;
 
   let parsed: any = {};
   if (compRow?.setting_value) {
@@ -4622,9 +4624,9 @@ async function saveCompanySettings(data: any = {}) {
     currency_code: data?.currency_code !== undefined ? data.currency_code : undefined
   });
 
-  await run(`
+  await pool.query(`
     INSERT INTO app_settings (setting_key, setting_value, updated_at)
-    VALUES ('company_system_settings', ?, CURRENT_TIMESTAMP)
+    VALUES ('company_system_settings', $1, CURRENT_TIMESTAMP)
     ON CONFLICT (setting_key) DO UPDATE SET
       setting_value = EXCLUDED.setting_value,
       updated_at = CURRENT_TIMESTAMP
@@ -4639,7 +4641,8 @@ async function saveCompanySettings(data: any = {}) {
 
   // Keep Attendance QR shop_name synchronized automatically with company_name
   try {
-    const attRow = await get('SELECT setting_value FROM app_settings WHERE setting_key = ?', ['attendance_qr_settings']);
+    const attRes = await pool.query('SELECT setting_value FROM app_settings WHERE setting_key = $1', ['attendance_qr_settings']);
+    const attRow = attRes.rows[0] || null;
     let attObj: any = {
       terminal_pin: '1234',
       qr_refresh_seconds: 8,
@@ -4654,9 +4657,9 @@ async function saveCompanySettings(data: any = {}) {
         attObj = { ...attObj, ...JSON.parse(attRow.setting_value), shop_name: next.company_name };
       } catch {}
     }
-    await run(`
+    await pool.query(`
       INSERT INTO app_settings (setting_key, setting_value, updated_at)
-      VALUES ('attendance_qr_settings', ?, CURRENT_TIMESTAMP)
+      VALUES ('attendance_qr_settings', $1, CURRENT_TIMESTAMP)
       ON CONFLICT (setting_key) DO UPDATE SET
         setting_value = EXCLUDED.setting_value,
         updated_at = CURRENT_TIMESTAMP

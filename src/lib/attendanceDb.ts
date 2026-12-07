@@ -147,15 +147,27 @@ export async function ensureAttendanceSchema(): Promise<void> {
 // ------------------------------------------------------------------
 export async function getAttendanceSettings(): Promise<AttendanceSettings> {
   await ensureAttendanceSchema();
-  const res = await pool.query(
-    `SELECT setting_value FROM app_settings WHERE setting_key = $1`,
-    ['attendance_qr_settings']
-  );
-  if (!res.rows[0]?.setting_value) {
-    return { ...DEFAULT_ATTENDANCE_SETTINGS };
+  const [attRes, compRes] = await Promise.all([
+    pool.query(`SELECT setting_value FROM app_settings WHERE setting_key = $1`, ['attendance_qr_settings']),
+    pool.query(`SELECT setting_value FROM app_settings WHERE setting_key = $1`, ['company_system_settings'])
+  ]);
+
+  let companyNameFromSystem = '';
+  if (compRes.rows[0]?.setting_value) {
+    try {
+      const compParsed = JSON.parse(compRes.rows[0].setting_value);
+      companyNameFromSystem = String(compParsed?.company_name || '').trim();
+    } catch {}
+  }
+
+  if (!attRes.rows[0]?.setting_value) {
+    return {
+      ...DEFAULT_ATTENDANCE_SETTINGS,
+      shop_name: companyNameFromSystem || DEFAULT_ATTENDANCE_SETTINGS.shop_name
+    };
   }
   try {
-    const parsed = JSON.parse(res.rows[0].setting_value);
+    const parsed = JSON.parse(attRes.rows[0].setting_value);
     return {
       terminal_pin: String(parsed.terminal_pin || DEFAULT_ATTENDANCE_SETTINGS.terminal_pin).trim() || '1234',
       qr_refresh_seconds: Math.min(30, Math.max(4, Number(parsed.qr_refresh_seconds) || 8)),
@@ -163,10 +175,16 @@ export async function getAttendanceSettings(): Promise<AttendanceSettings> {
       lunch_free_minutes: Math.min(180, Math.max(0, Number(parsed.lunch_free_minutes ?? 30))),
       early_checkin_grace_minutes: Math.min(60, Math.max(0, Number(parsed.early_checkin_grace_minutes ?? 0))),
       auto_sync_to_erp_attendance: parsed.auto_sync_to_erp_attendance !== false,
-      shop_name: String(parsed.shop_name || DEFAULT_ATTENDANCE_SETTINGS.shop_name).trim() || 'نديم للحسابات'
+      shop_name:
+        companyNameFromSystem ||
+        String(parsed.shop_name || DEFAULT_ATTENDANCE_SETTINGS.shop_name).trim() ||
+        'نديم للحسابات'
     };
   } catch {
-    return { ...DEFAULT_ATTENDANCE_SETTINGS };
+    return {
+      ...DEFAULT_ATTENDANCE_SETTINGS,
+      shop_name: companyNameFromSystem || DEFAULT_ATTENDANCE_SETTINGS.shop_name
+    };
   }
 }
 
@@ -198,10 +216,7 @@ export async function saveAttendanceSettings(input: Partial<AttendanceSettings>)
       input.auto_sync_to_erp_attendance !== undefined
         ? Boolean(input.auto_sync_to_erp_attendance)
         : current.auto_sync_to_erp_attendance,
-    shop_name:
-      input.shop_name !== undefined && String(input.shop_name).trim()
-        ? String(input.shop_name).trim()
-        : current.shop_name
+    shop_name: current.shop_name
   };
 
   await pool.query(
@@ -212,37 +227,6 @@ export async function saveAttendanceSettings(input: Partial<AttendanceSettings>)
        updated_at = CURRENT_TIMESTAMP`,
     ['attendance_qr_settings', JSON.stringify(next)]
   );
-
-  // Keep global company_system_settings.company_name synchronized when shop_name is changed
-  if (input.shop_name !== undefined && String(input.shop_name).trim()) {
-    try {
-      const compRes = await pool.query(
-        `SELECT setting_value FROM app_settings WHERE setting_key = $1`,
-        ['company_system_settings']
-      );
-      let compObj: any = {
-        company_name: next.shop_name,
-        currency: 'دينار أردني (JOD)',
-        currency_code: 'JOD',
-        currency_symbol: 'د.أ',
-        currency_name_ar: 'دينار أردني',
-        currency_with_bi_ar: 'بالدينار الأردني'
-      };
-      if (compRes.rows[0]?.setting_value) {
-        try {
-          compObj = { ...compObj, ...JSON.parse(compRes.rows[0].setting_value), company_name: next.shop_name };
-        } catch {}
-      }
-      await pool.query(
-        `INSERT INTO app_settings (setting_key, setting_value, updated_at)
-         VALUES ($1, $2, CURRENT_TIMESTAMP)
-         ON CONFLICT (setting_key) DO UPDATE SET
-           setting_value = EXCLUDED.setting_value,
-           updated_at = CURRENT_TIMESTAMP`,
-        ['company_system_settings', JSON.stringify(compObj)]
-      );
-    } catch {}
-  }
 
   return next;
 }

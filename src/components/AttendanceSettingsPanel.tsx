@@ -730,9 +730,13 @@ export default function AttendanceSettingsPanel() {
                       type="text"
                       className="form-input"
                       value={settings.shop_name}
-                      onChange={(e) => setSettings({ ...settings, shop_name: e.target.value })}
-                      style={{ fontWeight: 700 }}
+                      readOnly
+                      tabIndex={-1}
+                      style={{ fontWeight: 800, background: '#f1f5f9', color: '#1e3a5f' }}
                     />
+                    <span style={{ fontSize: '0.72rem', color: '#059669', fontWeight: 700 }}>
+                      🔗 يؤخذ تلقائياً من خانة &quot;اسم المنشأة / المحل&quot; في إعدادات النظام والمنشأة
+                    </span>
                   </div>
                 </div>
 

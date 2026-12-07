@@ -104,12 +104,16 @@ function applyCompanySystemSettings(input?: any, forceOverwriteInputs = false) {
     document.title = `${s.company_name} - نظام ERP لإدارة الحسابات ودفتر اليومية`;
   } catch {}
 
-  // 2. Main Header & Print Header
+  // 2. Main Header, Print Header & Any Linked Company Name Elements
   const headerNameEl = document.getElementById('headerCompanyName');
   if (headerNameEl) headerNameEl.textContent = s.company_name;
 
   const printTitleEl = document.getElementById('printCompanyTitle');
   if (printTitleEl) printTitleEl.textContent = s.company_name;
+
+  document.querySelectorAll('.erp-company-name').forEach((el) => {
+    el.textContent = s.company_name;
+  });
 
   // 3. Settings Form Inputs
   const compInput = document.getElementById('settingCompanyName') as HTMLInputElement | null;
@@ -175,12 +179,23 @@ async function saveCompanySystemSettings() {
   const compInput = document.getElementById('settingCompanyName') as HTMLInputElement | null;
   const curInput = document.getElementById('settingCurrency') as HTMLSelectElement | HTMLInputElement | null;
   const saveBtn = document.getElementById('btnSaveCompanySettings') as HTMLButtonElement | null;
+  const statusEl = document.getElementById('companySettingsStatusMsg') as HTMLElement | null;
+
+  const showStatus = (ok: boolean, msg: string) => {
+    if (!statusEl) return;
+    statusEl.style.display = 'block';
+    statusEl.style.background = ok ? '#ecfdf5' : '#fef2f2';
+    statusEl.style.border = ok ? '1px solid #6ee7b7' : '1px solid #fca5a5';
+    statusEl.style.color = ok ? '#065f46' : '#991b1b';
+    statusEl.textContent = (ok ? '✅ ' : '❌ ') + msg;
+  };
 
   const companyName = String(compInput?.value || '').trim();
   const currency = String(curInput?.value || 'دينار أردني (JOD)').trim();
 
   if (!companyName) {
-    if (typeof showToast === 'function') showToast('يرجى إدخال اسم المنشأة / المحل');
+    showStatus(false, 'يرجى إدخال اسم المنشأة / المحل');
+    notifyToastSafe('يرجى إدخال اسم المنشأة / المحل');
     compInput?.focus();
     return;
   }
@@ -189,6 +204,7 @@ async function saveCompanySystemSettings() {
     saveBtn.disabled = true;
     saveBtn.textContent = 'جاري الحفظ والتطبيق...';
   }
+  if (statusEl) statusEl.style.display = 'none';
 
   try {
     const res = await fetch('/api/settings/company', {
@@ -196,7 +212,7 @@ async function saveCompanySystemSettings() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ company_name: companyName, currency })
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
     if (!res.ok || !data?.success || !data?.settings) {
       throw new Error(data?.error || 'تعذر حفظ بيانات المنشأة والنظام');
     }
@@ -215,13 +231,13 @@ async function saveCompanySystemSettings() {
       (window as any).loadExtraRevMovements();
     }
 
-    if (typeof showToast === 'function') {
-      showToast(`تم حفظ وتطبيق بيانات "${data.settings.company_name}" على جميع الصفحات بنجاح`);
-    }
+    const successMsg = `تم حفظ "${data.settings.company_name}" وتطبيقه على جميع الصفحات والخانات المرتبطة به بنجاح`;
+    showStatus(true, successMsg);
+    notifyToastSafe(successMsg);
   } catch (err: any) {
-    if (typeof showToast === 'function') {
-      showToast(err?.message || 'حدث خطأ أثناء حفظ بيانات المنشأة');
-    }
+    const errMsg = err?.message || 'حدث خطأ أثناء حفظ بيانات المنشأة';
+    showStatus(false, errMsg);
+    notifyToastSafe(errMsg);
   } finally {
     if (saveBtn) {
       saveBtn.disabled = false;
