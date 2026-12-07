@@ -1062,20 +1062,22 @@ export async function updateEmployeeAttendanceSchedule(
         ? Math.min(180, Math.max(0, Math.round(Number(data.lunch_free_minutes))))
         : emp.lunch_free_minutes;
 
+  const monthlyHours = Math.round(dailyHours * 30 * 100) / 100;
+
   const res = await pool.query(
     `UPDATE employees
      SET scheduled_arrival_time = $1,
          scheduled_arrival_time_2 = $2,
-         daily_working_hours = $3,
-         monthly_working_hours = $3 * 30,
-         weekly_off_day = $4,
-         attendance_pin = $5,
-         lunch_free_minutes = $6
-     WHERE id = $7
+         daily_working_hours = $3::numeric,
+         monthly_working_hours = $4::numeric,
+         weekly_off_day = $5,
+         attendance_pin = $6,
+         lunch_free_minutes = $7
+     WHERE id = $8
      RETURNING id, employee_id, name, job_title, daily_working_hours,
                scheduled_arrival_time, COALESCE(scheduled_arrival_time_2, '') AS scheduled_arrival_time_2,
                weekly_off_day, attendance_pin, lunch_free_minutes`,
-    [arrivalTime, arrivalTime2, dailyHours, weeklyOff, pin, lunchFree, employeeId]
+    [arrivalTime, arrivalTime2, dailyHours, monthlyHours, weeklyOff, pin, lunchFree, employeeId]
   );
   return res.rows[0];
 }
