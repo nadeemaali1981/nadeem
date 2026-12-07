@@ -849,6 +849,23 @@ app.post('/api/attendance/action', async (c) => {
   }
 });
 
+app.post('/api/attendance/note', async (c) => {
+  try {
+    const body = await c.req.json();
+    const auth = await authenticateEmployeeRequest(c, body);
+    if (!auth.valid) return c.json({ success: false, ...auth }, auth.status as any);
+    const res = await attendanceDb.saveEmployeeAttendanceNote({
+      employeeId: auth.employeeId,
+      note: String(body?.note ?? body?.notes ?? ''),
+      logId: body?.logId ? Number(body.logId) : undefined,
+      workDate: body?.workDate ? String(body.workDate) : undefined
+    });
+    return c.json(res, res.status as any);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر حفظ ملاحظة الدوام' }, 500);
+  }
+});
+
 // 5.3 Owner Admin Attendance Settings & Approvals
 app.get('/api/attendance/admin/overview', async (c) => {
   try {

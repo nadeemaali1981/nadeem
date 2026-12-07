@@ -20,6 +20,7 @@ interface AttendanceSettings {
   qr_token_ttl_seconds: number;
   lunch_free_minutes: number;
   early_checkin_grace_minutes: number;
+  require_qr_for_lunch_depart: boolean;
   auto_sync_to_erp_attendance: boolean;
   shop_name: string;
 }
@@ -48,6 +49,7 @@ interface EarlyRequest {
   scheduled_arrival_time: string;
   early_minutes: number;
   status: 'pending' | 'approved' | 'rejected' | 'consumed';
+  notes?: string;
 }
 
 interface EmployeeScheduleRow {
@@ -85,6 +87,7 @@ interface TodayLogRow {
   deductible_break_seconds: number;
   net_work_seconds: number;
   is_early_checkin?: boolean;
+  employee_notes?: string;
 }
 
 const WEEKDAYS_AR = ['الجمعة', 'السبت', 'الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'بدون'];
@@ -110,6 +113,7 @@ export default function AttendanceSettingsPanel() {
     qr_token_ttl_seconds: 22,
     lunch_free_minutes: 30,
     early_checkin_grace_minutes: 0,
+    require_qr_for_lunch_depart: true,
     auto_sync_to_erp_attendance: true,
     shop_name: 'نديم للحسابات'
   });
@@ -855,6 +859,32 @@ export default function AttendanceSettingsPanel() {
                     gap: '0.6rem',
                     fontSize: '0.86rem',
                     fontWeight: 700,
+                    color: '#075985',
+                    background: '#f0f9ff',
+                    padding: '0.7rem 0.9rem',
+                    borderRadius: 8,
+                    border: '1px solid #7dd3fc',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={settings.require_qr_for_lunch_depart !== false}
+                    onChange={(e) =>
+                      setSettings({ ...settings, require_qr_for_lunch_depart: e.target.checked })
+                    }
+                    style={{ width: 18, height: 18 }}
+                  />
+                  📷 إلزام الموظف بمسح رمز QR عند الخروج لاستراحة الغداء (كما هو عند العودة)
+                </label>
+
+                <label
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: '0.6rem',
+                    fontSize: '0.86rem',
+                    fontWeight: 700,
                     color: '#1e293b',
                     background: '#f8fafc',
                     padding: '0.7rem 0.9rem',
@@ -1024,6 +1054,21 @@ export default function AttendanceSettingsPanel() {
                             <div style={{ fontSize: '0.74rem', color: '#64748b' }}>
                               {req.employee_code} • {req.job_title}
                             </div>
+                            {req.notes && (
+                              <div
+                                style={{
+                                  fontSize: '0.74rem',
+                                  color: '#0369a1',
+                                  background: '#e0f2fe',
+                                  padding: '2px 6px',
+                                  borderRadius: 6,
+                                  marginTop: 4,
+                                  display: 'inline-block'
+                                }}
+                              >
+                                📝 {req.notes}
+                              </div>
+                            )}
                           </td>
                           <td style={{ textAlign: 'center', fontWeight: 700 }}>{req.work_date}</td>
                           <td style={{ textAlign: 'center', fontWeight: 800, color: '#1e3a5f' }}>
@@ -1407,13 +1452,14 @@ export default function AttendanceSettingsPanel() {
                       <th style={{ textAlign: 'center' }}>مغادرات مخصومة</th>
                       <th style={{ textAlign: 'center' }}>صافي الساعات</th>
                       <th style={{ textAlign: 'center' }}>الحالة</th>
+                      <th style={{ textAlign: 'right' }}>ملاحظة الموظف</th>
                       <th style={{ textAlign: 'center' }}>تحكم</th>
                     </tr>
                   </thead>
                   <tbody>
                     {todayLogs.length === 0 ? (
                       <tr>
-                        <td colSpan={8} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                        <td colSpan={9} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
                           لم يسجل أي موظف دخوله اليوم عبر QR بعد.
                         </td>
                       </tr>
@@ -1465,6 +1511,17 @@ export default function AttendanceSettingsPanel() {
                                     : '☕ في مغادرة'
                                   : '✅ مكتمل'}
                             </span>
+                          </td>
+                          <td
+                            style={{
+                              textAlign: 'right',
+                              fontSize: '0.8rem',
+                              color: log.employee_notes ? '#0f172a' : '#94a3b8',
+                              maxWidth: 220,
+                              wordBreak: 'break-word'
+                            }}
+                          >
+                            {log.employee_notes || '—'}
                           </td>
                           <td style={{ textAlign: 'center' }}>
                             {log.status !== 'completed' ? (

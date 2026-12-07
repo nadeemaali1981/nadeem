@@ -17,7 +17,7 @@ import {
   COMPANY_SETTINGS_STORAGE_EVENT_KEY
 } from '@/lib/terminalSync';
 
-type ScannerAction = 'auto' | 'check_in' | 'return' | 'check_out';
+type ScannerAction = 'auto' | 'check_in' | 'depart_lunch' | 'return' | 'check_out';
 
 interface EmployeeUser {
   id: number;
@@ -59,6 +59,7 @@ interface AttendanceLog {
   lunch_allowance_seconds?: number;
   remaining_free_lunch_seconds?: number;
   is_early_checkin?: boolean;
+  employee_notes?: string;
   breaks: AttendanceBreak[];
   open_break: AttendanceBreak | null;
 }
@@ -211,9 +212,15 @@ export default function EmployeeAttendancePage() {
   const [personalLinkBound, setPersonalLinkBound] = useState(false);
   const [cameraAutoProcessing, setCameraAutoProcessing] = useState(false);
   const [hasPendingCameraQr, setHasPendingCameraQr] = useState(false);
+  const [requireQrForLunchDepart, setRequireQrForLunchDepart] = useState(true);
+  const [shiftNote, setShiftNote] = useState('');
+  const [savedShiftNote, setSavedShiftNote] = useState('');
+  const [noteSaving, setNoteSaving] = useState(false);
+  const [noteSavedToast, setNoteSavedToast] = useState(false);
 
   // Mandatory React Refs to prevent stale closures & duplicate camera submissions
   const isProcessingRef = useRef<boolean>(false);
+  const noteDirtyRef = useRef<boolean>(false);
   const scannerActionRef = useRef<ScannerAction | null>(null);
   const activeLogRef = useRef<AttendanceLog | null>(null);
   const userRef = useRef<EmployeeUser | null>(null);
@@ -323,6 +330,9 @@ export default function EmployeeAttendancePage() {
     setActiveCheckinLog(null);
     setCompletedLog(null);
     setMonthlyLogs([]);
+    noteDirtyRef.current = false;
+    setShiftNote('');
+    setSavedShiftNote('');
     if (reason) setDeviceLockError(reason);
   }, []);
 
@@ -528,6 +538,9 @@ export default function EmployeeAttendancePage() {
       setNowMs(Date.now() + serverOffsetMsRef.current);
     }
     if (data.ammanDate) setAmmanDate(data.ammanDate);
+    if (typeof data.require_qr_for_lunch_depart === 'boolean') {
+      setRequireQrForLunchDepart(data.require_qr_for_lunch_depart);
+    }
     if (data.employee) {
       setUser(data.employee);
       userRef.current = data.employee;
@@ -581,6 +594,16 @@ export default function EmployeeAttendancePage() {
     }
     if (data.monthly_summary) {
       setMonthlySummary(data.monthly_summary);
+    }
+    const serverNote = String(
+      data.today_employee_note ??
+        data.active_checkin_log?.employee_notes ??
+        data.completed_log?.employee_notes ??
+        ''
+    );
+    setSavedShiftNote(serverNote);
+    if (!noteDirtyRef.current) {
+      setShiftNote(serverNote);
     }
   }, []);
 
@@ -670,7 +693,7 @@ export default function EmployeeAttendancePage() {
 
   // Submit scanned (or manually entered) QR token using REFS (zero stale closures!)
   const processQrToken = useCallback(
-    async (rawQrText: string, explicitAction?: 'check_in' | 'return' | 'check_out') => {
+    async (rawQrText: string, explicitAction?: 'check_in' | 'depart_lunch' | 'return' | 'check_out') => {
       const token = String(rawQrText || '').trim();
       if (!token) return;
 
@@ -684,7 +707,7 @@ export default function EmployeeAttendancePage() {
       if (!requestedAction || !currentUser?.id) return;
 
       // Resolve Smart Auto Action based on live activeLogRef!
-      let resolvedAction: 'check_in' | 'return' | 'check_out' | null = null;
+      let resolvedAction: 'check_in' | 'depart_lunch' | 'return' | 'check_out' | null = null;
       if (requestedAction === 'auto') {
         const liveLog = activeLogRef.current;
         if (!liveLog) {
@@ -738,6 +761,15 @@ export default function EmployeeAttendancePage() {
           bodyPayload = {
             employeeId: currentUser.id,
             deviceId: deviceIdRef.current,
+            qrToken: token
+          };
+        } else if (resolvedAction === 'depart_lunch') {
+          endpoint = '/api/attendance/action';
+          bodyPayload = {
+            employeeId: currentUser.id,
+            deviceId: deviceIdRef.current,
+            action: 'depart',
+            breakType: 'lunch',
             qrToken: token
           };
         }
@@ -998,6 +1030,71 @@ export default function EmployeeAttendancePage() {
     }
   };
 
+  // Save employee shift note (synced immediately to ERP attendance ledger & live admin monitor)
+  const handleSaveShiftNote = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const currentUser = userRef.current;
+    if (!currentUser?.id || noteSaving) return;
+
+    setNoteSaving(true);
+    setNoteSavedToast(false);
+    setFeedback(null);
+
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (empTokenRef.current) {
+        headers['Authorization'] = `Bearer ${empTokenRef.current}`;
+        headers['X-Employee-Token'] = empTokenRef.current;
+      }
+      if (deviceIdRef.current) {
+        headers['X-Employee-Device-Id'] = deviceIdRef.current;
+      }
+
+      const cleanedNote = shiftNote.trim();
+      const targetLog = activeCheckinLog || completedLog;
+
+      const res = await fetch('/api/attendance/note', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          employeeId: currentUser.id,
+          deviceId: deviceIdRef.current,
+          note: cleanedNote,
+          logId: targetLog?.id,
+          workDate: targetLog?.work_date || ammanDate || undefined
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401 || res.status === 403 || data?.device_revoked || data?.device_locked) {
+        clearInvalidSession(data?.error || '⛔ هذا الجهاز غير معتمد — يرجى مراجعة الإدارة');
+        return;
+      }
+      if (!res.ok || !data?.success) {
+        setFeedback({ type: 'error', text: data?.error || 'تعذر حفظ الملاحظة — حاول مرة أخرى' });
+        return;
+      }
+
+      noteDirtyRef.current = false;
+      const persistedNote = String(data.note ?? cleanedNote);
+      setShiftNote(persistedNote);
+      setSavedShiftNote(persistedNote);
+      if (data.attendance) {
+        applyAttendancePayload(data.attendance, data.attendance.state === 'completed');
+      }
+      broadcastAttendanceUpdated(currentUser.id, 'note_updated');
+      setNoteSavedToast(true);
+      window.setTimeout(() => setNoteSavedToast(false), 3000);
+      setFeedback({
+        type: 'success',
+        text: data.message || 'تم حفظ ملاحظتك حول الدوام بنجاح'
+      });
+    } catch {
+      setFeedback({ type: 'error', text: 'حدث خطأ في الاتصال بالخادم أثناء حفظ الملاحظة' });
+    } finally {
+      setNoteSaving(false);
+    }
+  };
+
   // Employee PIN login handler (strictly locked to the SINGLE employee bound to this device!)
   const handleEmployeeLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1104,6 +1201,11 @@ export default function EmployeeAttendancePage() {
       title: 'مسح QR لتسجيل الدخول',
       subtitle: 'وجّه الكاميرا نحو رمز QR المتجدد على شاشة المحل لبدء دوامك',
       accent: '#059669'
+    },
+    depart_lunch: {
+      title: 'مسح QR لمغادرة استراحة الغداء',
+      subtitle: 'وجّه الكاميرا نحو رمز QR المتجدد على شاشة المحل لتسجيل خروجك لاستراحة الغداء',
+      accent: '#0284c7'
     },
     return: {
       title: 'مسح QR للعودة من المغادرة',
@@ -1877,7 +1979,9 @@ export default function EmployeeAttendancePage() {
                         <button
                           type="button"
                           disabled={actionBusy}
-                          onClick={() => handleDepart('lunch')}
+                          onClick={() =>
+                            requireQrForLunchDepart ? openScannerFor('depart_lunch') : handleDepart('lunch')
+                          }
                           style={{
                             padding: '0.85rem 0.75rem',
                             borderRadius: 12,
@@ -1889,9 +1993,11 @@ export default function EmployeeAttendancePage() {
                             cursor: actionBusy ? 'wait' : 'pointer'
                           }}
                         >
-                          🍽️ مغادرة غداء
+                          {requireQrForLunchDepart ? '📷 مغادرة غداء (QR)' : '🍽️ مغادرة غداء'}
                           <div style={{ fontSize: '0.7rem', fontWeight: 600, opacity: 0.85 }}>
-                            بدون QR • {user.lunch_free_minutes} د مجانية
+                            {requireQrForLunchDepart
+                              ? `يتطلب مسح QR • ${user.lunch_free_minutes} د مجانية`
+                              : `بدون QR • ${user.lunch_free_minutes} د مجانية`}
                           </div>
                         </button>
                       </div>
@@ -1982,6 +2088,135 @@ export default function EmployeeAttendancePage() {
                     </div>
                   )}
                 </div>
+
+                {/* Employee Shift Notes Box */}
+                <form
+                  onSubmit={handleSaveShiftNote}
+                  style={{
+                    borderTop: '1px solid #e2e8f0',
+                    paddingTop: '0.9rem',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '0.5rem'
+                  }}
+                >
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: '0.4rem'
+                    }}
+                  >
+                    <label
+                      htmlFor="employee-shift-note-input"
+                      style={{ fontSize: '0.86rem', fontWeight: 800, color: '#152b47' }}
+                    >
+                      📝 ملاحظات الموظف حول دوامه
+                    </label>
+                    {noteSavedToast ? (
+                      <span
+                        style={{
+                          fontSize: '0.72rem',
+                          fontWeight: 800,
+                          color: '#047857',
+                          background: '#dcfce7',
+                          padding: '2px 8px',
+                          borderRadius: 999
+                        }}
+                      >
+                        ✅ تم الحفظ وإظهارها للإدارة
+                      </span>
+                    ) : savedShiftNote && shiftNote.trim() === savedShiftNote.trim() ? (
+                      <span
+                        style={{
+                          fontSize: '0.72rem',
+                          fontWeight: 700,
+                          color: '#0369a1',
+                          background: '#e0f2fe',
+                          padding: '2px 8px',
+                          borderRadius: 999
+                        }}
+                      >
+                        📌 محفوظة في كشف الدوام
+                      </span>
+                    ) : shiftNote.trim() !== savedShiftNote.trim() ? (
+                      <span
+                        style={{
+                          fontSize: '0.72rem',
+                          fontWeight: 700,
+                          color: '#b45309',
+                          background: '#fef3c7',
+                          padding: '2px 8px',
+                          borderRadius: 999
+                        }}
+                      >
+                        ✏️ غير محفوظة بعد
+                      </span>
+                    ) : null}
+                  </div>
+                  <textarea
+                    id="employee-shift-note-input"
+                    rows={2}
+                    maxLength={500}
+                    value={shiftNote}
+                    onChange={(e) => {
+                      noteDirtyRef.current = true;
+                      setShiftNote(e.target.value);
+                    }}
+                    placeholder="اكتب أي ملاحظة تخص دوامك اليوم (مثال: سبب التأخير، مهمة عمل خارجية، ملاحظة حول استراحة الغداء أو الخروج)..."
+                    style={{
+                      width: '100%',
+                      padding: '0.65rem 0.8rem',
+                      borderRadius: 10,
+                      border: '1.5px solid #cbd5e1',
+                      background: '#f8fafc',
+                      color: '#0f172a',
+                      fontSize: '0.86rem',
+                      lineHeight: 1.55,
+                      resize: 'vertical',
+                      fontFamily: 'inherit',
+                      outline: 'none'
+                    }}
+                  />
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '0.5rem',
+                      flexWrap: 'wrap'
+                    }}
+                  >
+                    <span style={{ fontSize: '0.72rem', color: '#64748b' }}>
+                      تظهر الملاحظة مباشرة للإدارة وفي كشف دوامك ({shiftNote.length}/500)
+                    </span>
+                    <button
+                      type="submit"
+                      disabled={noteSaving || shiftNote.trim() === savedShiftNote.trim()}
+                      style={{
+                        padding: '0.48rem 1rem',
+                        borderRadius: 10,
+                        border: 'none',
+                        background:
+                          noteSaving || shiftNote.trim() === savedShiftNote.trim()
+                            ? '#cbd5e1'
+                            : 'linear-gradient(135deg, #1e3a5f, #0284c7)',
+                        color:
+                          noteSaving || shiftNote.trim() === savedShiftNote.trim() ? '#64748b' : '#ffffff',
+                        fontSize: '0.82rem',
+                        fontWeight: 800,
+                        cursor:
+                          noteSaving || shiftNote.trim() === savedShiftNote.trim()
+                            ? 'not-allowed'
+                            : 'pointer'
+                      }}
+                    >
+                      {noteSaving ? 'جاري الحفظ...' : '💾 حفظ الملاحظة'}
+                    </button>
+                  </div>
+                </form>
               </div>
 
               {/* Employee Schedule & Settings Card */}
@@ -2156,12 +2391,13 @@ export default function EmployeeAttendancePage() {
                       <th style={{ padding: '0.75rem', textAlign: 'center' }}>مغادرات مخصومة</th>
                       <th style={{ padding: '0.75rem', textAlign: 'center' }}>صافي الدوام</th>
                       <th style={{ padding: '0.75rem', textAlign: 'center' }}>الحالة</th>
+                      <th style={{ padding: '0.75rem', textAlign: 'right' }}>ملاحظاتك</th>
                     </tr>
                   </thead>
                   <tbody>
                     {monthlyLogs.length === 0 ? (
                       <tr>
-                        <td colSpan={8} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                        <td colSpan={9} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
                           لا توجد حركات دوام مسجلة لهذا الشهر حتى الآن.
                         </td>
                       </tr>
@@ -2235,14 +2471,26 @@ export default function EmployeeAttendancePage() {
                                       : '#1e40af'
                               }}
                             >
-                              {log.status === 'completed'
-                                ? 'مكتمل'
-                                : log.status === 'on_break'
-                                  ? 'في مغادرة'
-                                  : 'نشط'}
-                            </span>
-                          </td>
-                        </tr>
+                                {log.status === 'completed'
+                                  ? 'مكتمل'
+                                  : log.status === 'on_break'
+                                    ? 'في مغادرة'
+                                    : 'نشط'}
+                              </span>
+                            </td>
+                            <td
+                              style={{
+                                padding: '0.7rem',
+                                textAlign: 'right',
+                                fontSize: '0.8rem',
+                                color: log.employee_notes ? '#1e293b' : '#94a3b8',
+                                maxWidth: 220,
+                                wordBreak: 'break-word'
+                              }}
+                            >
+                              {log.employee_notes || '—'}
+                            </td>
+                          </tr>
                         );
                       })
                     )}
@@ -2333,7 +2581,11 @@ export default function EmployeeAttendancePage() {
             <button
               type="button"
               disabled={actionBusy}
-              onClick={() => handleDepart('lunch', true)}
+              onClick={() =>
+                requireQrForLunchDepart
+                  ? processQrToken(pendingActiveQrToken, 'depart_lunch')
+                  : handleDepart('lunch', true)
+              }
               style={{
                 width: '100%',
                 padding: '0.85rem',
@@ -2346,7 +2598,8 @@ export default function EmployeeAttendancePage() {
                 cursor: 'pointer'
               }}
             >
-              🍽️ تسجيل مغادرة غداء ({user?.lunch_free_minutes ?? 30} دقيقة مجانية)
+              🍽️ تسجيل مغادرة غداء ({user?.lunch_free_minutes ?? 30} دقيقة مجانية
+              {requireQrForLunchDepart ? ' • عبر QR' : ''})
             </button>
 
             <button

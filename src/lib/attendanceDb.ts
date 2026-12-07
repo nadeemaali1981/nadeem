@@ -23,6 +23,7 @@ export interface AttendanceSettings {
   qr_token_ttl_seconds: number;
   lunch_free_minutes: number;
   early_checkin_grace_minutes: number;
+  require_qr_for_lunch_depart: boolean;
   auto_sync_to_erp_attendance: boolean;
   shop_name: string;
 }
@@ -33,6 +34,7 @@ export const DEFAULT_ATTENDANCE_SETTINGS: AttendanceSettings = {
   qr_token_ttl_seconds: 22,
   lunch_free_minutes: 30,
   early_checkin_grace_minutes: 0,
+  require_qr_for_lunch_depart: true,
   auto_sync_to_erp_attendance: true,
   shop_name: 'نديم للحسابات'
 };
@@ -64,6 +66,7 @@ export async function ensureAttendanceSchema(): Promise<void> {
       ALTER TABLE employee_attendance ADD COLUMN IF NOT EXISTS lunch_out TEXT DEFAULT '';
       ALTER TABLE employee_attendance ADD COLUMN IF NOT EXISTS lunch_in TEXT DEFAULT '';
       ALTER TABLE employee_attendance ADD COLUMN IF NOT EXISTS lunch_break_hours NUMERIC DEFAULT 0;
+      ALTER TABLE employee_attendance ADD COLUMN IF NOT EXISTS employee_notes TEXT DEFAULT '';
 
       UPDATE employees SET scheduled_arrival_time = '09:00'
       WHERE scheduled_arrival_time IS NULL OR scheduled_arrival_time = '';
@@ -101,10 +104,12 @@ export async function ensureAttendanceSchema(): Promise<void> {
         check_in_device_id TEXT DEFAULT '',
         check_out_device_id TEXT DEFAULT '',
         notes TEXT DEFAULT '',
+        employee_notes TEXT DEFAULT '',
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         UNIQUE(employee_id, work_date)
       );
+      ALTER TABLE attendance_logs ADD COLUMN IF NOT EXISTS employee_notes TEXT DEFAULT '';
       CREATE INDEX IF NOT EXISTS idx_attendance_logs_emp_date ON attendance_logs(employee_id, work_date DESC);
       CREATE INDEX IF NOT EXISTS idx_attendance_logs_status ON attendance_logs(employee_id, status);
 
@@ -118,10 +123,12 @@ export async function ensureAttendanceSchema(): Promise<void> {
         total_seconds INTEGER NOT NULL DEFAULT 0,
         free_seconds INTEGER NOT NULL DEFAULT 0,
         deductible_seconds INTEGER NOT NULL DEFAULT 0,
+        depart_device_id TEXT DEFAULT '',
         return_device_id TEXT DEFAULT '',
         notes TEXT DEFAULT '',
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
+      ALTER TABLE attendance_breaks ADD COLUMN IF NOT EXISTS depart_device_id TEXT DEFAULT '';
       CREATE INDEX IF NOT EXISTS idx_attendance_breaks_log ON attendance_breaks(attendance_log_id);
 
       CREATE TABLE IF NOT EXISTS early_checkin_requests (
@@ -178,6 +185,7 @@ export async function getAttendanceSettings(): Promise<AttendanceSettings> {
       qr_token_ttl_seconds: Math.min(25, Math.max(20, Number(parsed.qr_token_ttl_seconds) || 22)),
       lunch_free_minutes: Math.min(180, Math.max(0, Number(parsed.lunch_free_minutes ?? 30))),
       early_checkin_grace_minutes: Math.min(60, Math.max(0, Number(parsed.early_checkin_grace_minutes ?? 0))),
+      require_qr_for_lunch_depart: parsed.require_qr_for_lunch_depart !== false,
       auto_sync_to_erp_attendance: parsed.auto_sync_to_erp_attendance !== false,
       shop_name:
         companyNameFromSystem ||
@@ -216,6 +224,10 @@ export async function saveAttendanceSettings(input: Partial<AttendanceSettings>)
       input.early_checkin_grace_minutes !== undefined
         ? Math.min(60, Math.max(0, Math.round(Number(input.early_checkin_grace_minutes))))
         : current.early_checkin_grace_minutes,
+    require_qr_for_lunch_depart:
+      input.require_qr_for_lunch_depart !== undefined
+        ? Boolean(input.require_qr_for_lunch_depart)
+        : current.require_qr_for_lunch_depart,
     auto_sync_to_erp_attendance:
       input.auto_sync_to_erp_attendance !== undefined
         ? Boolean(input.auto_sync_to_erp_attendance)
@@ -442,6 +454,24 @@ async function getEffectiveScheduledArrival(
   return '09:00';
 }
 
+function mergeEmployeeNoteIntoErpNote(existingNote: string, qrNote: string, empNote: string): string {
+  const cleanEmp = String(empNote || '').trim();
+  const existing = String(existingNote || '').trim();
+  const shouldOverwrite =
+    !existing ||
+    existing.startsWith('QR') ||
+    existing.includes('عبر نظام QR') ||
+    existing.startsWith('ملاحظة الموظف:');
+
+  if (shouldOverwrite) {
+    return qrNote;
+  }
+
+  const adminBase = existing.replace(/\s*\|\s*ملاحظة الموظف:[\s\S]*$/, '').trim();
+  if (!cleanEmp) return adminBase;
+  return adminBase ? `${adminBase} | ملاحظة الموظف: ${cleanEmp}` : `ملاحظة الموظف: ${cleanEmp}`;
+}
+
 async function syncLogToErpAttendance(logId: number, queryClient?: { query: (sql: string, params?: any[]) => Promise<any> }) {
   const dbClient = queryClient || pool;
   const settings = await getAttendanceSettings();
@@ -519,6 +549,10 @@ async function syncLogToErpAttendance(logId: number, queryClient?: { query: (sql
   if (allBreaks.length > 1) {
     noteParts.push(`${allBreaks.length} مغادرات`);
   }
+  const empNote = String(log.employee_notes || '').trim();
+  if (empNote) {
+    noteParts.push(`ملاحظة الموظف: ${empNote}`);
+  }
   const qrNote = noteParts.join(' • ');
 
   // Fetch ALL existing rows for (employee_id, work_date) so duplicates can never hide QR data
@@ -544,9 +578,7 @@ async function syncLogToErpAttendance(logId: number, queryClient?: { query: (sql
       existingRes.rows
         .map((r: any) => String(r.scheduled_arrival_time || '').trim())
         .find((v: string) => /^\d{1,2}:\d{2}/.test(v)) || empDefaultArrival;
-    const existingNote = String(primaryRow.notes || '').trim();
-    const shouldOverwriteNote =
-      !existingNote || existingNote.startsWith('QR') || existingNote.includes('عبر نظام QR');
+    const finalNote = mergeEmployeeNoteIntoErpNote(String(primaryRow.notes || ''), qrNote, empNote);
 
     await dbClient.query(
       `UPDATE employee_attendance SET
@@ -562,8 +594,9 @@ async function syncLogToErpAttendance(logId: number, queryClient?: { query: (sql
         second_leave_hours = $10,
         lunch_break_hours = $11,
         final_work_hours = $12,
-        notes = $13
-       WHERE id = $14`,
+        notes = $13,
+        employee_notes = $14
+       WHERE id = $15`,
       [
         mergedSched,
         checkInStr,
@@ -577,7 +610,8 @@ async function syncLogToErpAttendance(logId: number, queryClient?: { query: (sql
         secondLeaveHours,
         lunchBreakHours,
         finalWorkHours,
-        shouldOverwriteNote ? qrNote : existingNote,
+        finalNote,
+        empNote,
         primaryRow.id
       ]
     );
@@ -593,8 +627,8 @@ async function syncLogToErpAttendance(logId: number, queryClient?: { query: (sql
       `INSERT INTO employee_attendance (
         employee_id, work_date, scheduled_arrival_time, check_in, break_out, break_in,
         lunch_out, lunch_in, check_out,
-        work_hours, first_leave_hours, second_leave_hours, lunch_break_hours, final_work_hours, notes
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+        work_hours, first_leave_hours, second_leave_hours, lunch_break_hours, final_work_hours, notes, employee_notes
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
       [
         log.employee_id,
         log.work_date,
@@ -610,7 +644,8 @@ async function syncLogToErpAttendance(logId: number, queryClient?: { query: (sql
         secondLeaveHours,
         lunchBreakHours,
         finalWorkHours,
-        qrNote
+        qrNote,
+        empNote
       ]
     );
   }
@@ -1142,6 +1177,7 @@ async function enrichLog(log: any, lunchAllowanceMinutes: number) {
 
   return {
     ...log,
+    employee_notes: String(log.employee_notes || ''),
     total_shift_seconds: Number(log.total_shift_seconds || 0),
     deductible_break_seconds: Number(log.deductible_break_seconds || closedDeductibleSec || 0),
     free_lunch_seconds: Number(log.free_lunch_seconds || usedFreeLunchSec || 0),
@@ -1264,11 +1300,25 @@ export async function getEmployeeAttendanceStatus(employeeId: number, monthParam
 
   const monthly_logs = monthLogsRes.rows.map((r) => ({
     ...r,
+    employee_notes: String(r.employee_notes || ''),
     total_shift_seconds: Number(r.total_shift_seconds || 0),
     deductible_break_seconds: Number(r.deductible_break_seconds || 0),
     free_lunch_seconds: Number(r.free_lunch_seconds || 0),
     net_work_seconds: Number(r.net_work_seconds || 0)
   }));
+
+  let todayEmployeeNote = String(
+    active_checkin_log?.employee_notes || completed_log?.employee_notes || ''
+  ).trim();
+  if (!todayEmployeeNote && !active_checkin_log && !completed_log) {
+    const preNoteRes = await pool.query(
+      `SELECT employee_notes FROM employee_attendance
+       WHERE employee_id = $1 AND work_date = $2 AND COALESCE(TRIM(employee_notes), '') <> ''
+       ORDER BY id ASC LIMIT 1`,
+      [employeeId, todayAmman]
+    );
+    todayEmployeeNote = String(preNoteRes.rows[0]?.employee_notes || early_checkin_request?.notes || '').trim();
+  }
 
   const monthly_summary = {
     month: targetMonth,
@@ -1282,6 +1332,8 @@ export async function getEmployeeAttendanceStatus(employeeId: number, monthParam
     success: true,
     serverTime: Date.now(),
     ammanDate: todayAmman,
+    require_qr_for_lunch_depart: settings.require_qr_for_lunch_depart,
+    today_employee_note: todayEmployeeNote,
     employee: {
       id: emp.id,
       employee_id: emp.employee_id,
@@ -1428,19 +1480,28 @@ export async function performAttendanceCheckIn(params: {
     );
     const earlyApprovalId = earlyReqRes.rows[0]?.id || null;
 
+    const preNoteRes = await client.query(
+      `SELECT employee_notes FROM employee_attendance
+       WHERE employee_id = $1 AND work_date = $2 AND COALESCE(TRIM(employee_notes), '') <> ''
+       ORDER BY id ASC LIMIT 1`,
+      [params.employeeId, todayAmman]
+    );
+    const preExistingEmpNote = String(preNoteRes.rows[0]?.employee_notes || '').trim();
+
     const upsertRes = await client.query(
       `INSERT INTO attendance_logs (
         employee_id, work_date, status, check_in_at,
         total_shift_seconds, deductible_break_seconds, free_lunch_seconds, net_work_seconds,
-        is_early_checkin, early_approval_id, check_in_device_id, updated_at
-      ) VALUES ($1, $2, 'active', NOW(), 0, 0, 0, 0, $3, $4, $5, NOW())
+        is_early_checkin, early_approval_id, check_in_device_id, employee_notes, updated_at
+      ) VALUES ($1, $2, 'active', NOW(), 0, 0, 0, 0, $3, $4, $5, $6, NOW())
       ON CONFLICT (employee_id, work_date) DO UPDATE SET
         status = CASE WHEN attendance_logs.status = 'completed' THEN 'completed' ELSE 'active' END,
         check_in_at = CASE WHEN attendance_logs.status = 'completed' THEN attendance_logs.check_in_at ELSE NOW() END,
         check_in_device_id = EXCLUDED.check_in_device_id,
+        employee_notes = COALESCE(NULLIF(attendance_logs.employee_notes, ''), EXCLUDED.employee_notes),
         updated_at = NOW()
       RETURNING *`,
-      [params.employeeId, todayAmman, Boolean(earlyApprovalId), earlyApprovalId, qr.deviceId]
+      [params.employeeId, todayAmman, Boolean(earlyApprovalId), earlyApprovalId, qr.deviceId, preExistingEmpNote]
     );
 
     const logRow = upsertRes.rows[0];
@@ -1500,8 +1561,25 @@ export async function performAttendanceAction(params: {
     return { success: false, status: 400, error: 'الإجراء المطلوب غير صالح' };
   }
 
+  const settings = await getAttendanceSettings();
+  const normalizedBreakType = params.breakType === 'lunch' ? 'lunch' : 'regular';
+  const requiresQr =
+    action === 'return' ||
+    action === 'check_out' ||
+    (action === 'depart' && normalizedBreakType === 'lunch' && settings.require_qr_for_lunch_depart);
+
   let verifiedDeviceId = '';
-  if (action === 'return' || action === 'check_out') {
+  if (requiresQr) {
+    if (!String(params.qrToken || '').trim()) {
+      return {
+        success: false,
+        status: 400,
+        error:
+          action === 'depart' && normalizedBreakType === 'lunch'
+            ? 'يتطلب الخروج لاستراحة الغداء مسح رمز QR من شاشة المحل أولاً'
+            : 'يرجى مسح رمز QR المتجدد من شاشة المحل أولاً'
+      };
+    }
     const qr = await verifyAndValidateQr(params.qrToken || '');
     if (!qr.valid) {
       return { success: false, status: 400, error: qr.error, expired: qr.expired };
@@ -1509,7 +1587,6 @@ export async function performAttendanceAction(params: {
     verifiedDeviceId = qr.deviceId;
   }
 
-  const settings = await getAttendanceSettings();
   const empRes = await pool.query(
     `SELECT id, name, lunch_free_minutes FROM employees WHERE id = $1`,
     [employeeId]
@@ -1559,12 +1636,12 @@ export async function performAttendanceAction(params: {
         return { success: false, status: 409, error: 'أنت في مغادرة مؤقتة بالفعل' };
       }
 
-      const breakType = params.breakType === 'lunch' ? 'lunch' : 'regular';
+      const breakType = normalizedBreakType;
       await client.query(
         `INSERT INTO attendance_breaks (
-          attendance_log_id, employee_id, break_type, departed_at, notes
-        ) VALUES ($1, $2, $3, NOW(), $4)`,
-        [activeLog.id, employeeId, breakType, String(params.notes || '').trim()]
+          attendance_log_id, employee_id, break_type, departed_at, depart_device_id, notes
+        ) VALUES ($1, $2, $3, NOW(), $4, $5)`,
+        [activeLog.id, employeeId, breakType, verifiedDeviceId, String(params.notes || '').trim()]
       );
 
       await client.query(
@@ -1574,7 +1651,9 @@ export async function performAttendanceAction(params: {
 
       message =
         breakType === 'lunch'
-          ? `تم تسجيل مغادرة غداء (مدة مجانية حتى ${lunchFreeMinutes} دقيقة)`
+          ? settings.require_qr_for_lunch_depart
+            ? `تم تسجيل مغادرة استراحة الغداء عبر QR (مدة مجانية حتى ${lunchFreeMinutes} دقيقة)`
+            : `تم تسجيل مغادرة غداء (مدة مجانية حتى ${lunchFreeMinutes} دقيقة)`
           : 'تم تسجيل مغادرة استراحة عادية وتم إيقاف عداد الدوام';
     } else if (action === 'return') {
       if (!openBreak) {
@@ -1746,6 +1825,136 @@ export async function performAttendanceAction(params: {
 }
 
 // ------------------------------------------------------------------
+// Employee Shift Note (POST /api/attendance/note)
+// ------------------------------------------------------------------
+export async function saveEmployeeAttendanceNote(params: {
+  employeeId: number;
+  note: string;
+  logId?: number;
+  workDate?: string;
+}) {
+  await ensureAttendanceSchema();
+  const cleanNote = String(params.note || '').trim().slice(0, 500);
+  const todayAmman = getAmmanDateString();
+  const requestedDate =
+    params.workDate && /^\d{4}-\d{2}-\d{2}$/.test(params.workDate.trim())
+      ? params.workDate.trim()
+      : '';
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    let targetLog: any = null;
+    if (params.logId && Number.isFinite(params.logId)) {
+      const r = await client.query(
+        `SELECT * FROM attendance_logs WHERE id = $1 AND employee_id = $2 FOR UPDATE`,
+        [params.logId, params.employeeId]
+      );
+      targetLog = r.rows[0] || null;
+    } else if (requestedDate) {
+      const r = await client.query(
+        `SELECT * FROM attendance_logs WHERE employee_id = $1 AND work_date = $2 LIMIT 1 FOR UPDATE`,
+        [params.employeeId, requestedDate]
+      );
+      targetLog = r.rows[0] || null;
+    } else {
+      const openR = await client.query(
+        `SELECT * FROM attendance_logs
+         WHERE employee_id = $1 AND status IN ('active', 'on_break')
+         ORDER BY check_in_at DESC LIMIT 1 FOR UPDATE`,
+        [params.employeeId]
+      );
+      targetLog = openR.rows[0] || null;
+      if (!targetLog) {
+        const todayR = await client.query(
+          `SELECT * FROM attendance_logs
+           WHERE employee_id = $1 AND work_date = $2
+           LIMIT 1 FOR UPDATE`,
+          [params.employeeId, todayAmman]
+        );
+        targetLog = todayR.rows[0] || null;
+      }
+    }
+
+    if (targetLog) {
+      await client.query(
+        `UPDATE attendance_logs
+         SET employee_notes = $1,
+             updated_at = NOW()
+         WHERE id = $2`,
+        [cleanNote, targetLog.id]
+      );
+      await syncLogToErpAttendance(targetLog.id, client);
+    } else {
+      const targetWorkDate = requestedDate || todayAmman;
+      const empRowRes = await client.query(
+        `SELECT COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time
+         FROM employees WHERE id = $1`,
+        [params.employeeId]
+      );
+      const empDefaultArrival = String(empRowRes.rows[0]?.scheduled_arrival_time || '09:00').trim();
+
+      const existingRes = await client.query(
+        `SELECT id, notes FROM employee_attendance
+         WHERE employee_id = $1 AND work_date = $2
+         ORDER BY id ASC LIMIT 1`,
+        [params.employeeId, targetWorkDate]
+      );
+      const primaryRow = existingRes.rows[0] || null;
+      const fallbackNoteText = cleanNote ? `ملاحظة الموظف: ${cleanNote}` : '';
+
+      if (primaryRow?.id) {
+        const mergedNote = mergeEmployeeNoteIntoErpNote(
+          String(primaryRow.notes || ''),
+          fallbackNoteText,
+          cleanNote
+        );
+        await client.query(
+          `UPDATE employee_attendance
+           SET notes = $1,
+               employee_notes = $2
+           WHERE id = $3`,
+          [mergedNote, cleanNote, primaryRow.id]
+        );
+      } else if (cleanNote) {
+        await client.query(
+          `INSERT INTO employee_attendance (
+            employee_id, work_date, scheduled_arrival_time, notes, employee_notes
+          ) VALUES ($1, $2, $3, $4, $5)`,
+          [params.employeeId, targetWorkDate, empDefaultArrival, fallbackNoteText, cleanNote]
+        );
+      }
+
+      await client.query(
+        `UPDATE early_checkin_requests
+         SET notes = $1
+         WHERE employee_id = $2 AND work_date = $3 AND status = 'pending'`,
+        [cleanNote, params.employeeId, targetWorkDate]
+      );
+    }
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  const fullStatus = await getEmployeeAttendanceStatus(params.employeeId);
+  return {
+    success: true,
+    status: 200,
+    note: cleanNote,
+    message: cleanNote
+      ? 'تم حفظ ملاحظتك حول الدوام وإظهارها للإدارة بنجاح'
+      : 'تم مسح الملاحظة بنجاح',
+    attendance: fullStatus
+  };
+}
+
+// ------------------------------------------------------------------
 // Owner Admin Panel: Overview, Early Check-In Decisions, Force Checkout
 // ------------------------------------------------------------------
 export async function getAttendanceAdminOverview() {
@@ -1822,6 +2031,7 @@ export async function getAttendanceAdminOverview() {
       }),
     today_logs: todayLogsRes.rows.map((l) => ({
       ...l,
+      employee_notes: String(l.employee_notes || ''),
       total_shift_seconds: Number(l.total_shift_seconds || 0),
       deductible_break_seconds: Number(l.deductible_break_seconds || 0),
       net_work_seconds: Number(l.net_work_seconds || 0)
@@ -1884,19 +2094,28 @@ export async function decideEarlyCheckInRequest(requestId: number, decision: 'ap
       return { success: false, status: 409, error: 'دوام الموظف لهذا اليوم مكتمل بالفعل ولا يمكن إعادة تفعيله' };
     }
 
+    const preNoteRes = await client.query(
+      `SELECT employee_notes FROM employee_attendance
+       WHERE employee_id = $1 AND work_date = $2 AND COALESCE(TRIM(employee_notes), '') <> ''
+       ORDER BY id ASC LIMIT 1`,
+      [req.employee_id, req.work_date]
+    );
+    const preExistingEmpNote = String(preNoteRes.rows[0]?.employee_notes || req.notes || '').trim();
+
     const upsertRes = await client.query(
       `INSERT INTO attendance_logs (
         employee_id, work_date, status, check_in_at,
         total_shift_seconds, deductible_break_seconds, free_lunch_seconds, net_work_seconds,
-        is_early_checkin, early_approval_id, check_in_device_id, updated_at
-      ) VALUES ($1, $2, 'active', NOW(), 0, 0, 0, 0, TRUE, $3, $4, NOW())
+        is_early_checkin, early_approval_id, check_in_device_id, employee_notes, updated_at
+      ) VALUES ($1, $2, 'active', NOW(), 0, 0, 0, 0, TRUE, $3, $4, $5, NOW())
       ON CONFLICT (employee_id, work_date) DO UPDATE SET
         status = CASE WHEN attendance_logs.status = 'completed' THEN 'completed' ELSE 'active' END,
         is_early_checkin = TRUE,
         early_approval_id = EXCLUDED.early_approval_id,
+        employee_notes = COALESCE(NULLIF(attendance_logs.employee_notes, ''), EXCLUDED.employee_notes),
         updated_at = NOW()
       RETURNING id`,
-      [req.employee_id, req.work_date, requestId, req.qr_device_id || '']
+      [req.employee_id, req.work_date, requestId, req.qr_device_id || '', preExistingEmpNote]
     );
     startedLogId = upsertRes.rows[0]?.id || null;
 
