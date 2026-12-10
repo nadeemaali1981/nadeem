@@ -74,31 +74,6 @@ app.delete('/api/settings/cash-movements/:id', async (c) => {
   return c.json(res);
 });
 
-// Perfume Opening Movements (رصيد وحركات العطور)
-app.get('/api/settings/perfume-movements', async (c) => {
-  const [movements, summary] = await Promise.all([
-    db.getPerfumeOpeningMovements(true),
-    db.getPerfumeOpeningSummary()
-  ]);
-  return c.json({ success: true, movements, summary });
-});
-
-app.post('/api/settings/perfume-movements', async (c) => {
-  try {
-    const body = await c.req.json();
-    const res = await db.addPerfumeOpeningMovement(body);
-    return c.json(res);
-  } catch (err) {
-    return c.json({ success: false, error: err.message }, 400);
-  }
-});
-
-app.delete('/api/settings/perfume-movements/:id', async (c) => {
-  const id = parseInt(c.req.param('id'), 10);
-  const res = await db.deletePerfumeOpeningMovement(id);
-  return c.json(res);
-});
-
 // Extra Revenue Opening Movements (رصيد وحركات إيرادات أخرى)
 app.get('/api/settings/extra-revenue-movements', async (c) => {
   const [movements, summary] = await Promise.all([

@@ -76,16 +76,9 @@ let state = {
     business_date: '',
     owner_hand_date: ''
   },
-  perfume: {
-    desc: '',
-    debit: 0,
-    credit: 0
-  },
   notes: '',
   priorUndepositedCash: 0,
   cashOpeningBalance: 0,
-  perfumeOpeningBalance: 0,
-  priorPerfumeSales: 0,
   extraRevOpeningBalance: 0,
   priorExtraRevenues: 0,
   items: {
@@ -93,7 +86,6 @@ let state = {
     employee_advances: [],
     supplier_payments: [],
     cash_purchases: [],
-    perfume_sales: [],
     daily_obligations: [],
     merchant_dispatches: [],
     employee_sales: [],
@@ -248,20 +240,6 @@ function setupEventListeners() {
       markUnsaved();
     });
   }
-
-  // Perfumes Inputs
-  ['perfume_desc', 'perfume_debit', 'perfume_credit'].forEach(id => {
-    const el = document.getElementById(id);
-    if (el) {
-      el.addEventListener('input', (e) => {
-        if (id === 'perfume_desc') state.perfume.desc = e.target.value;
-        if (id === 'perfume_debit') state.perfume.debit = parseMoney(e.target.value);
-        if (id === 'perfume_credit') state.perfume.credit = parseMoney(e.target.value);
-        recalculateAll();
-        markUnsaved();
-      });
-    }
-  });
 }
 
 function changeDay(delta) {
@@ -282,7 +260,7 @@ function setSheetLockedState(locked) {
 
   // الحقول التي يتم تفعيلها أو إيقافها
   const inputsToToggle = document.querySelectorAll(
-    '.sales-binding, .table-input, #notesTextarea, .deposit-date-binding, #perfume_desc, #perfume_debit, #perfume_credit'
+    '.sales-binding, .table-input, #notesTextarea, .deposit-date-binding'
   );
   inputsToToggle.forEach(input => {
     if (input.classList.contains('erp-locked-field')) return;
@@ -453,23 +431,15 @@ async function loadSheet(dateStr) {
     state.notes = data.notes || '';
     state.priorUndepositedCash = Number(data.prior_undeposited_cash || 0);
       state.cashOpeningBalance = Number(data.cash_opening_balance || 0);
-    state.perfumeOpeningBalance = Number(data.perfume_opening_balance || 0);
-    state.priorPerfumeSales = Number(data.prior_perfume_sales || 0);
     state.extraRevOpeningBalance = Number(data.extra_revenue_opening_balance || 0);
     state.priorExtraRevenues = Number(data.prior_extra_revenues || 0);
     state.cum_stats = data.cum_stats || { cum_sales: 0, cum_items: 0, year_sales: 0, year_items: 0 };
-    state.perfume = {
-      desc: data.perfume_desc || '',
-      debit: data.perfume_debit || 0,
-      credit: data.perfume_credit || 0
-    };
 
     state.items = {
       internal_expenses: (data.items && data.items.internal_expenses) || [],
       employee_advances: (data.items && data.items.employee_advances) || [],
       supplier_payments: (data.items && data.items.supplier_payments) || [],
       cash_purchases: (data.items && data.items.cash_purchases) || [],
-      perfume_sales: (data.items && data.items.perfume_sales) || [],
       merchant_dispatches: (data.items && data.items.merchant_dispatches) || [],
       employee_sales: (data.items && data.items.employee_sales) || [],
       extra_revenues: (data.items && data.items.extra_revenues) || [],
@@ -485,15 +455,6 @@ async function loadSheet(dateStr) {
       state.items.daily_notes = lines.map(line => {
         const cleaned = line.replace(/^#\d+[:\- ]\s*/, '');
         return { col1: cleaned, amount1: 0, amount2: 0 };
-      });
-    }
-
-    // If perfume_sales is empty but perfume data exists from legacy fields
-    if (state.items.perfume_sales.length === 0 && (state.perfume.desc || state.perfume.debit || state.perfume.credit)) {
-      state.items.perfume_sales.push({
-        col1: state.perfume.desc || '',
-        amount1: state.perfume.debit || 0,
-        amount2: state.perfume.credit || 0
       });
     }
 
@@ -537,7 +498,7 @@ async function loadSheet(dateStr) {
 function filterEmptyRows() {
   const allCategories = [
     'internal_expenses', 'employee_advances', 'supplier_payments',
-    'cash_purchases', 'perfume_sales', 'merchant_dispatches',
+    'cash_purchases', 'merchant_dispatches',
     'employee_sales', 'extra_revenues', 'revenue_expenses', 'daily_obligations', 'daily_notes', 'bank_deposits'
   ];
 
@@ -588,7 +549,6 @@ function renderUI() {
   renderEmployeeAdvancesTable();
   renderSupplierPaymentsTable();
   renderCashPurchasesTable();
-  renderPerfumeSalesTable();
   renderExtraRevenuesTable();
   renderEmployeeSalesTable();
   renderBankDepositsTable();
@@ -613,7 +573,6 @@ function syncDailyCardsCollapseState() {
     ['employeeAdvancesBody', 'employee_advances'],
     ['supplierPaymentsBody', 'supplier_payments'],
     ['cashPurchasesBody', 'cash_purchases'],
-    ['perfumeSalesBody', 'perfume_sales'],
     ['extraRevenuesBody', 'extra_revenues'],
     ['employeeSalesBody', 'employee_sales'],
     ['bankDepositsBody', 'bank_deposits'],
@@ -807,48 +766,6 @@ async function checkDepositSlipBadges() {
   }
 }
 window.checkDepositSlipBadges = checkDepositSlipBadges;
-
-// Render Perfume Sales Table (البيان، دائن، مدين)
-function renderPerfumeSalesTable() {
-  const tbody = document.getElementById('perfumeSalesBody');
-  if (!tbody) return;
-  tbody.innerHTML = '';
-
-  if (!state.items.perfume_sales || state.items.perfume_sales.length === 0) {
-    tbody.innerHTML = `
-      <tr class="empty-row-placeholder">
-        <td colspan="4">لا توجد بيانات مسجلة (<span onclick="addRow('perfume_sales')">+ أضف سطر</span>)</td>
-      </tr>
-    `;
-    return;
-  }
-
-  state.items.perfume_sales.forEach((row, idx) => {
-    const tr = document.createElement('tr');
-    tr.innerHTML = `
-      <td>
-        <input type="text" class="table-input" value="${escapeHtml(row.col1 || '')}" placeholder="البيان"
-               oninput="updateRowCol('perfume_sales', ${idx}, 'col1', this.value)">
-      </td>
-      <td style="width: 75px;">
-        <input type="text" inputmode="decimal" class="table-input num" value="${row.amount2 > 0 ? formatMoney(row.amount2) : ''}" placeholder="0:00"
-               oninput="updateRowAmount('perfume_sales', ${idx}, 'amount2', this.value)"
-               onblur="this.value = parseMoney(this.value) > 0 ? formatMoney(parseMoney(this.value)) : ''">
-      </td>
-      <td style="width: 75px;">
-        <input type="text" inputmode="decimal" class="table-input num" value="${row.amount1 > 0 ? formatMoney(row.amount1) : ''}" placeholder="0:00"
-               oninput="updateRowAmount('perfume_sales', ${idx}, 'amount1', this.value)"
-               onblur="this.value = parseMoney(this.value) > 0 ? formatMoney(parseMoney(this.value)) : ''">
-      </td>
-      <td style="width: 38px; text-align: center;">
-        <button type="button" class="btn-del-row" title="حذف السطر" onclick="deleteRow('perfume_sales', ${idx})">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18m-2 0v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6m3 0V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
-        </button>
-      </td>
-    `;
-    tbody.appendChild(tr);
-  });
-}
 
 // Render Internal Expenses Table (تصنيف المصروف، التصنيف الرئيسي، بيان المصروف من إعدادات المصاريف، القيمة)
 function getConfiguredExpenseRowsByType(typeLabel) {
@@ -2371,21 +2288,11 @@ function recalculateAll() {
     sumDispatchesTotal += (parseFloat(r.amount1) || 0) * (parseFloat(r.amount2) || 0);
   });
 
-  // Perfume Sales
-  let sumPerfumeDebit = sumCategory('perfume_sales', 'amount1');
-  let sumPerfumeCredit = sumCategory('perfume_sales', 'amount2');
-  if ((!state.items.perfume_sales || state.items.perfume_sales.length === 0) && (state.perfume.debit || state.perfume.credit)) {
-    sumPerfumeDebit = state.perfume.debit || 0;
-    sumPerfumeCredit = state.perfume.credit || 0;
-  }
-
   // Footers
   setText('sumInternalExpenses', formatMoney(sumInternalExpenses));
   setText('sumEmployeeAdvances', formatMoney(sumEmployeeAdvances));
   setText('sumSupplierPayments', formatMoney(sumSupplierPayments));
   setText('sumCashPurchases', formatMoney(sumCashPurchases));
-  setText('sumPerfumeDebit', formatMoney(sumPerfumeDebit));
-  setText('sumPerfumeCredit', formatMoney(sumPerfumeCredit));
   setText('sumExtraRevenues', formatMoney(sumExtraRevenues));
   setText('sumRevenueExpenses', formatMoney(sumRevenueExpenses));
   setText('sumMerchantDispatches', formatMoney(sumDispatchesTotal));
@@ -2400,14 +2307,6 @@ function recalculateAll() {
 
   setText('kpiEmployeeAdvances', formatMoney(sumEmployeeAdvances));
   setText('kpiSupplierPayments', formatMoney(sumSupplierPayments));
-
-  // Perfume Sales KPI (اليوم الحالي) - لا تتأثر بالمدين وتعرض مبيعات العطور (دائن) فقط
-  setText('kpiPerfumeSales', formatMoney(sumPerfumeCredit));
-  setText('kpiPerfumeSub', `دائن: ${formatMoney(sumPerfumeCredit)} | مدين: ${formatMoney(sumPerfumeDebit)}`);
-
-  // إجمالي العطور KPI (تراكمي لجميع دفاتر اليومية) - أي قيمة مدين تخصم من إجمالي العطور
-  const totalPerfumes = (state.priorPerfumeSales || 0) + (state.perfumeOpeningBalance || 0) + (sumPerfumeCredit - sumPerfumeDebit);
-  setText('kpiTotalPerfumeSales', formatMoney(totalPerfumes));
 
   // إيرادات أخرى KPI (اليوم الحالي + التراكمي مع الرصيد الافتتاحي في الإعدادات)
   setText('kpiExtraRevenues', formatMoney(sumExtraRevenues));
@@ -2450,7 +2349,7 @@ function recalculateAll() {
 
   const salesCash = state.sales.cash || 0;
   const salesDelivery = state.sales.delivery || 0;
-  const netCashRemaining = (salesCash + salesDelivery) - (sumCashInternalExpenses + sumCashEmployeeAdvances + sumCashSupplierPayments + sumCashFromPurchases + sumPerfumeCredit + sumExtraRevenues);
+  const netCashRemaining = (salesCash + salesDelivery) - (sumCashInternalExpenses + sumCashEmployeeAdvances + sumCashSupplierPayments + sumCashFromPurchases + sumExtraRevenues);
 
   setText('kpiNetCash', formatMoney(netCashRemaining));
   const kpiNetCard = document.getElementById('kpiNetCashCard');
@@ -2609,7 +2508,7 @@ async function saveSheet(isManual = true) {
   try {
     const allCategories = [
       'internal_expenses', 'employee_advances', 'supplier_payments',
-      'cash_purchases', 'perfume_sales', 'merchant_dispatches',
+      'cash_purchases', 'merchant_dispatches',
       'employee_sales', 'extra_revenues', 'revenue_expenses', 'daily_obligations', 'daily_notes', 'bank_deposits'
     ];
     const cleanedItems = {};
@@ -2652,9 +2551,6 @@ async function saveSheet(isManual = true) {
       deposit_business_date: '',
       deposit_owner_hand_date: '',
       notes: notesSummary || state.notes || '',
-      perfume_desc: state.perfume.desc,
-      perfume_debit: state.perfume.debit,
-      perfume_credit: state.perfume.credit,
       items: cleanedItems
     };
 
@@ -2669,14 +2565,8 @@ async function saveSheet(isManual = true) {
     if (savedData && savedData.prior_undeposited_cash !== undefined) {
       state.priorUndepositedCash = Number(savedData.prior_undeposited_cash || 0);
     }
-    if (savedData && savedData.prior_perfume_sales !== undefined) {
-      state.priorPerfumeSales = Number(savedData.prior_perfume_sales || 0);
-    }
     if (savedData && savedData.cash_opening_balance !== undefined) {
       state.cashOpeningBalance = Number(savedData.cash_opening_balance || 0);
-    }
-    if (savedData && savedData.perfume_opening_balance !== undefined) {
-      state.perfumeOpeningBalance = Number(savedData.perfume_opening_balance || 0);
     }
     if (savedData && savedData.prior_extra_revenues !== undefined) {
       state.priorExtraRevenues = Number(savedData.prior_extra_revenues || 0);
@@ -2771,13 +2661,11 @@ function clearCurrentSheetFields() {
   state.sales = { cash: 0, delivery: 0, visa: 0, ittihad: 0, ittihad_qr: 0, cliq: 0, other: 0, items_count: '' };
   state.deposits = { personal: 0, business: 0, owner_hand: 0, personal_date: '', business_date: '', owner_hand_date: '' };
   state.notes = '';
-  state.perfume = { desc: '', debit: 0, credit: 0 };
   state.items = {
     internal_expenses: [],
     employee_advances: [],
     supplier_payments: [],
     cash_purchases: [],
-    perfume_sales: [],
     merchant_dispatches: [],
     employee_sales: [],
     extra_revenues: [],
@@ -2958,7 +2846,6 @@ function showToast(msg) {
   (window as any).loadSheet = loadSheet;
   (window as any).filterEmptyRows = filterEmptyRows;
   (window as any).renderUI = renderUI;
-  (window as any).renderPerfumeSalesTable = renderPerfumeSalesTable;
   (window as any).renderSimpleTable = renderSimpleTable;
   (window as any).renderEmployeeSalesTable = renderEmployeeSalesTable;
   (window as any).renderMerchantDispatchesTable = renderMerchantDispatchesTable;
@@ -2975,10 +2862,6 @@ function showToast(msg) {
   (window as any).markUnsaved = markUnsaved;
   (window as any).saveSheet = saveSheet;
   (window as any).clearCurrentSheetFields = clearCurrentSheetFields;
-    (window as any).updatePerfumeOpeningBalanceInDaily = function(newBalance) {
-      state.perfumeOpeningBalance = Number(newBalance || 0);
-      recalculateAll();
-    };
     (window as any).updateCashOpeningBalanceInDaily = function(newBalance) {
       state.cashOpeningBalance = Number(newBalance || 0);
       recalculateAll();

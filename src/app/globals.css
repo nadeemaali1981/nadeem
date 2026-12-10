@@ -334,9 +334,6 @@ input, select, textarea, button {
 .kpi-card.advances .kpi-value { color: #8a4b14; }
 .kpi-card.payouts { border-right-color: #2b4570; }
 .kpi-card.purchases { border-right-color: #14534d; }
-.kpi-card.perfumes { border-right-color: #55325f; }
-.kpi-card.perfumes-total { border-right-color: #55325f; background: #f9f6fb; }
-.kpi-card.perfumes-total .kpi-value { color: #55325f; }
 .kpi-card.extra-rev { border-right-color: #165b46; }
 .kpi-card.extra-rev .kpi-value { color: #165b46; }
 .kpi-card.extra-rev-total { border-right-color: #047857; background: #f4fbf8; }
@@ -473,11 +470,11 @@ input, select, textarea, button {
   stroke: #ffffff !important;
 }
 
-.header-perfumes {
+.header-attendance {
   background: #55325f !important;
   border-bottom: 2px solid #3f2347 !important;
 }
-.header-perfumes .card-title, .header-perfumes .card-title svg {
+.header-attendance .card-title, .header-attendance .card-title svg {
   color: #ffffff !important;
   stroke: #ffffff !important;
 }
@@ -1738,7 +1735,7 @@ input, select, textarea, button {
   border-bottom: 2px solid #6b390d !important;
 }
 
-.module-view .card-header.header-perfumes {
+.module-view .card-header.header-attendance {
   background: #55325f !important;
   border-bottom: 2px solid #3f2347 !important;
 }
@@ -2272,7 +2269,6 @@ select[disabled].erp-locked-field {
 
 .module-view .kpi-card.purchases,
 .module-view .kpi-card.deposits,
-.module-view .kpi-card.perfumes,
 .module-view .kpi-card.mod-kpi-slate {
   border-right-color: #3b5998 !important;
 }

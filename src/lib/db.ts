@@ -261,9 +261,6 @@ async function initSchema() {
         deposit_business_date TEXT DEFAULT '',
         deposit_owner_hand_date TEXT DEFAULT '',
         notes TEXT,
-        perfume_desc TEXT,
-        perfume_debit REAL DEFAULT 0,
-        perfume_credit REAL DEFAULT 0,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
@@ -457,19 +454,6 @@ async function initSchema() {
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
       CREATE INDEX IF NOT EXISTS idx_emp_ss_hist_emp_date ON employee_social_security_history(employee_id, effective_date);
-
-      
-      
-      CREATE TABLE IF NOT EXISTS perfume_opening_movements (
-        id SERIAL PRIMARY KEY,
-        movement_date TEXT NOT NULL,
-        description TEXT NOT NULL DEFAULT '',
-        credit NUMERIC DEFAULT 0,
-        debit NUMERIC DEFAULT 0,
-        balance_after NUMERIC DEFAULT 0,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-      );
-      CREATE INDEX IF NOT EXISTS idx_perfume_movements_date ON perfume_opening_movements(movement_date);
 
       CREATE TABLE IF NOT EXISTS cash_opening_movements (
         id SERIAL PRIMARY KEY,
@@ -747,8 +731,8 @@ async function seedHistoricalSales(force = false) {
             sheet_date, day_name, sales_cash, sales_delivery, sales_visa,
             sales_ittihad, sales_ittihad_qr, sales_cliq, sales_other, sales_items_count,
             deposit_personal, deposit_business, deposit_personal_date, deposit_business_date,
-            notes, perfume_desc, perfume_debit, perfume_credit
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, '', '', '', '', 0, 0)
+            notes
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, '', '', '')
           ON CONFLICT (sheet_date) DO UPDATE SET
             sales_cash = EXCLUDED.sales_cash,
             sales_delivery = EXCLUDED.sales_delivery,
@@ -1420,33 +1404,6 @@ async function getDashboardSummary() {
 // ----------------------------------------------------
 // 7. Daily Journal Sheets (دفتر اليومية المطور)
 // ----------------------------------------------------
-async function getPriorPerfumeSales(sheetDate) {
-  await initSchema();
-  const row = await get(`
-    SELECT 
-      COALESCE(SUM(
-        CASE 
-          WHEN items.has_items = 1 THEN (items.credit_sum - items.debit_sum)
-          ELSE (COALESCE(s.perfume_credit, 0) - COALESCE(s.perfume_debit, 0))
-        END
-      ), 0) as total
-    FROM daily_sheets s
-    LEFT JOIN (
-      SELECT 
-        sheet_id, 
-        1 as has_items,
-        COALESCE(SUM(amount2), 0) as credit_sum,
-        COALESCE(SUM(amount1), 0) as debit_sum
-      FROM daily_sheet_items
-      WHERE category IN ('perfume_sale', 'perfume_sales')
-      GROUP BY sheet_id
-    ) items ON items.sheet_id = s.id
-    WHERE s.sheet_date < ?
-  `, [sheetDate]);
-
-  return Math.round(Number(row?.total || 0) * 100) / 100;
-}
-
 async function getPriorExtraRevenues(sheetDate) {
   await initSchema();
   const row = await get(`
@@ -1468,7 +1425,6 @@ async function getPriorUndepositedCash(sheetDate) {
         (COALESCE(s.sales_cash, 0) + COALESCE(s.sales_delivery, 0))
         - (
             COALESCE(item_agg.total_expenses, 0)
-            + CASE WHEN item_agg.perfume_credit > 0 THEN item_agg.perfume_credit ELSE COALESCE(s.perfume_credit, 0) END
             + COALESCE(item_agg.extra_rev, 0)
           )
         - (
@@ -1488,7 +1444,6 @@ async function getPriorUndepositedCash(sheetDate) {
           ELSE 0
         END), 0) as total_expenses,
         COALESCE(SUM(CASE WHEN category IN ('extra_revenue', 'extra_revenues') THEN amount1 ELSE 0 END), 0) as extra_rev,
-        COALESCE(SUM(CASE WHEN category IN ('perfume_sale', 'perfume_sales') THEN amount2 ELSE 0 END), 0) as perfume_credit,
         COALESCE(SUM(CASE WHEN category IN ('bank_deposit', 'bank_deposits') THEN amount1 ELSE 0 END), 0) as bank_deposits_total,
         COUNT(CASE WHEN category IN ('bank_deposit', 'bank_deposits') THEN 1 END) as bank_deposits_count
       FROM daily_sheet_items
@@ -1521,14 +1476,12 @@ async function getCumulativeStats(sheetDate) {
 
 async function getDailySheet(sheetDate) {
   await initSchema();
-  const [sheet, priorUndeposited, priorPerfume, priorExtraRev, cumStats, cashSummary, perfumeSummary, extraRevSummary] = await Promise.all([
+  const [sheet, priorUndeposited, priorExtraRev, cumStats, cashSummary, extraRevSummary] = await Promise.all([
     get('SELECT * FROM daily_sheets WHERE sheet_date = ?', [sheetDate]),
     getPriorUndepositedCash(sheetDate),
-    getPriorPerfumeSales(sheetDate),
     getPriorExtraRevenues(sheetDate),
     getCumulativeStats(sheetDate),
     getCashOpeningSummary(),
-    getPerfumeOpeningSummary(),
     getExtraRevenueOpeningSummary()
   ]);
 
@@ -1542,8 +1495,6 @@ async function getDailySheet(sheetDate) {
       day_name: dayName,
       prior_undeposited_cash: priorUndeposited,
       cash_opening_balance: Number(cashSummary?.net_balance || 0),
-      perfume_opening_balance: Number(perfumeSummary?.net_balance || 0),
-      prior_perfume_sales: priorPerfume,
       extra_revenue_opening_balance: Number(extraRevSummary?.net_balance || 0),
       prior_extra_revenues: priorExtraRev,
       cum_stats: cumStats,
@@ -1562,15 +1513,11 @@ async function getDailySheet(sheetDate) {
       deposit_business_date: '',
       deposit_owner_hand_date: '',
       notes: '',
-      perfume_desc: '',
-      perfume_debit: 0,
-      perfume_credit: 0,
       items: {
         internal_expenses: [],
         employee_advances: [],
         supplier_payments: [],
         cash_purchases: [],
-        perfume_sales: [],
         daily_obligations: [],
         merchant_dispatches: [],
         employee_sales: [],
@@ -1592,7 +1539,6 @@ async function getDailySheet(sheetDate) {
     employee_advances: [],
     supplier_payments: [],
     cash_purchases: [],
-    perfume_sales: [],
     daily_obligations: [],
     merchant_dispatches: [],
     employee_sales: [],
@@ -1608,7 +1554,6 @@ async function getDailySheet(sheetDate) {
     if (cat === 'employee_advance') cat = 'employee_advances';
     if (cat === 'supplier_payment') cat = 'supplier_payments';
     if (cat === 'cash_purchase') cat = 'cash_purchases';
-    if (cat === 'perfume_sale') cat = 'perfume_sales';
     if (cat === 'daily_obligation') cat = 'daily_obligations';
     if (cat === 'merchant_dispatch') cat = 'merchant_dispatches';
     if (cat === 'employee_sale') cat = 'employee_sales';
@@ -1666,8 +1611,6 @@ async function getDailySheet(sheetDate) {
     ...sheet,
     prior_undeposited_cash: priorUndeposited,
     cash_opening_balance: Number(cashSummary?.net_balance || 0),
-    perfume_opening_balance: Number(perfumeSummary?.net_balance || 0),
-    prior_perfume_sales: priorPerfume,
     extra_revenue_opening_balance: Number(extraRevSummary?.net_balance || 0),
     prior_extra_revenues: priorExtraRev,
     cum_stats: cumStats,
@@ -1701,9 +1644,6 @@ async function saveDailySheet(data) {
           deposit_business_date = ?,
           deposit_owner_hand_date = ?,
           notes = ?,
-          perfume_desc = ?,
-          perfume_debit = ?,
-          perfume_credit = ?,
           updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
       `, [
@@ -1723,9 +1663,6 @@ async function saveDailySheet(data) {
         data.deposit_business_date || '',
         data.deposit_owner_hand_date || '',
         data.notes || '',
-        data.perfume_desc || '',
-        Number(data.perfume_debit || 0),
-        Number(data.perfume_credit || 0),
         sheetId
       ]);
 
@@ -1737,8 +1674,8 @@ async function saveDailySheet(data) {
           sales_ittihad, sales_ittihad_qr, sales_cliq, sales_other, sales_items_count,
           deposit_personal, deposit_business, deposit_owner_hand,
           deposit_personal_date, deposit_business_date, deposit_owner_hand_date,
-          notes, perfume_desc, perfume_debit, perfume_credit
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          notes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `, [
         data.sheet_date,
         data.day_name || '',
@@ -1756,10 +1693,7 @@ async function saveDailySheet(data) {
         data.deposit_personal_date || '',
         data.deposit_business_date || '',
         data.deposit_owner_hand_date || '',
-        data.notes || '',
-        data.perfume_desc || '',
-        Number(data.perfume_debit || 0),
-        Number(data.perfume_credit || 0)
+        data.notes || ''
       ]);
       sheetId = res.lastInsertRowid;
     }
@@ -1769,7 +1703,6 @@ async function saveDailySheet(data) {
       'employee_advances',
       'supplier_payments',
       'cash_purchases',
-      'perfume_sales',
       'daily_obligations',
       'merchant_dispatches',
       'employee_sales',
@@ -1784,7 +1717,6 @@ async function saveDailySheet(data) {
       employee_advances: 'employee_advance',
       supplier_payments: 'supplier_payment',
       cash_purchases: 'cash_purchase',
-      perfume_sales: 'perfume_sale',
       daily_obligations: 'daily_obligation',
       merchant_dispatches: 'merchant_dispatch',
       employee_sales: 'employee_sale',
@@ -1965,20 +1897,12 @@ async function getSalesSummary() {
       COALESCE(SUM(sales_ittihad_qr), 0) as ittihad_qr,
       COALESCE(SUM(sales_cliq), 0) as cliq,
       COALESCE(SUM(sales_other), 0) as other,
-      COALESCE(SUM(sales_items_count), 0) as items_count,
-      COALESCE(SUM(perfume_credit), 0) as perfume_credit
+      COALESCE(SUM(sales_items_count), 0) as items_count
     FROM daily_sheets
   `);
 
-  const perfumeItems = await get(`
-    SELECT COALESCE(SUM(amount2), 0) as total_perfume
-    FROM daily_sheet_items
-    WHERE category = 'perfume_sale'
-  `);
-
-  const perfumeTotal = Math.max(Number(totals?.perfume_credit || 0), perfumeItems ? Number(perfumeItems.total_perfume || 0) : 0);
   const grandTotal = Number(totals?.cash || 0) + Number(totals?.delivery || 0) + Number(totals?.visa || 0) +
-    Number(totals?.ittihad || 0) + Number(totals?.ittihad_qr || 0) + Number(totals?.cliq || 0) + Number(totals?.other || 0) + perfumeTotal;
+    Number(totals?.ittihad || 0) + Number(totals?.ittihad_qr || 0) + Number(totals?.cliq || 0) + Number(totals?.other || 0);
 
   const history = await all(`
     SELECT
@@ -2022,7 +1946,6 @@ async function getSalesSummary() {
       ittihad_qr: Number(totals?.ittihad_qr || 0),
       cliq: Number(totals?.cliq || 0),
       other: Number(totals?.other || 0),
-      perfume: perfumeTotal,
       items_count: Number(totals?.items_count || 0),
       grand_total: grandTotal
     },
@@ -4376,7 +4299,6 @@ async function getProfitLossStatement() {
   const salesCliq = Number(sales.totals.cliq || 0);
   const salesOther = Number(sales.totals.other || 0);
   const salesChannels = salesCash + salesDelivery + salesVisa + salesIttihad + salesIttihadQr + salesCliq + salesOther;
-  const perfumeSales = Number(sales.totals.perfume_credit || 0);
   const extraRevenues = 0;
 
   // احتساب مجمل الربح على نسبة 40% وتكلفة البضاعة المباعة على نسبة 60%
@@ -4415,7 +4337,6 @@ async function getProfitLossStatement() {
     profit_margin_percent: netProfitMarginPercent,
     breakdown: {
       sales_channels: Math.round(salesChannels * 100) / 100,
-      perfumes: Math.round(perfumeSales * 100) / 100,
       extra_revenues: Math.round(extraRevenues * 100) / 100,
       cash_purchases: costOfGoods,
       actual_cash_purchases: Math.round(purchasesExp * 100) / 100,
@@ -4797,172 +4718,6 @@ async function deleteCashOpeningMovement(id) {
     await run('UPDATE cash_opening_movements SET balance_after = ? WHERE id = ?', [m.balance_after, m.id]);
   }
   const summary = await getCashOpeningSummary();
-  return { success: true, summary };
-}
-
-
-// ----------------------------------------------------
-// Perfume Opening Movements (رصيد وحركات العطور)
-// ----------------------------------------------------
-async function getPerfumeOpeningSummary() {
-  await initSchema();
-  const row = await get(`
-    SELECT
-      COALESCE(SUM(credit), 0) as total_credit,
-      COALESCE(SUM(debit), 0) as total_debit,
-      COALESCE(SUM(credit - debit), 0) as net_balance,
-      COUNT(*) as count
-    FROM perfume_opening_movements
-  `);
-  return {
-    total_credit: Math.round(Number(row?.total_credit || 0) * 100) / 100,
-    total_debit: Math.round(Number(row?.total_debit || 0) * 100) / 100,
-    net_balance: Math.round(Number(row?.net_balance || 0) * 100) / 100,
-    count: parseInt(row?.count || 0, 10)
-  };
-}
-
-async function getPerfumeOpeningMovements(includeDaily = true) {
-  await initSchema();
-  const directMovements = await all('SELECT * FROM perfume_opening_movements ORDER BY movement_date ASC, id ASC');
-  
-  let allMovements = directMovements.map(r => ({
-    id: r.id,
-    source: 'settings', // حركة إعدادات مباشرة
-    movement_date: r.movement_date,
-    description: r.description || '',
-    credit: Number(r.credit || 0),
-    debit: Number(r.debit || 0),
-    balance_after: 0,
-    created_at: r.created_at
-  }));
-
-  // إثبات حركات مبيعات العطور التي تتم في دفتر اليومية
-  if (includeDaily) {
-    try {
-      // 1. من بنود اليومية daily_sheet_items
-      const dailyItems = await all(`
-        SELECT 
-          i.id as item_id,
-          s.sheet_date,
-          COALESCE(i.col1, '') as desc,
-          COALESCE(i.amount2, 0) as credit_amount,
-          COALESCE(i.amount1, 0) as debit_amount,
-          i.created_at
-        FROM daily_sheet_items i
-        JOIN daily_sheets s ON s.id = i.sheet_id
-        WHERE i.category IN ('perfume_sale', 'perfume_sales')
-          AND (COALESCE(i.amount1, 0) > 0 OR COALESCE(i.amount2, 0) > 0)
-        ORDER BY s.sheet_date ASC, i.id ASC
-      `);
-
-      dailyItems.forEach(item => {
-        allMovements.push({
-          id: 'daily_' + item.item_id,
-          source: 'daily_sheet', // مبيعات دفتر اليومية
-          movement_date: item.sheet_date,
-          description: (item.desc ? item.desc : 'مبيعات عطور') + ' (يومية ' + item.sheet_date + ')',
-          credit: Number(item.credit_amount || 0),
-          debit: Number(item.debit_amount || 0),
-          balance_after: 0,
-          created_at: item.created_at
-        });
-      });
-
-      // 2. من جدول daily_sheets للأيام التي تم تسجيل perfume_credit / perfume_debit فيها مباشرة
-      const directSheets = await all(`
-        SELECT 
-          id,
-          sheet_date,
-          COALESCE(perfume_desc, '') as desc,
-          COALESCE(perfume_credit, 0) as credit_amount,
-          COALESCE(perfume_debit, 0) as debit_amount,
-          created_at
-        FROM daily_sheets
-        WHERE (COALESCE(perfume_credit, 0) > 0 OR COALESCE(perfume_debit, 0) > 0)
-          AND id NOT IN (
-            SELECT DISTINCT sheet_id FROM daily_sheet_items WHERE category IN ('perfume_sale', 'perfume_sales')
-          )
-        ORDER BY sheet_date ASC, id ASC
-      `);
-
-      directSheets.forEach(sheet => {
-        allMovements.push({
-          id: 'sheet_' + sheet.id,
-          source: 'daily_sheet',
-          movement_date: sheet.sheet_date,
-          description: (sheet.desc ? sheet.desc : 'مبيعات عطور مباشرة') + ' (يومية ' + sheet.sheet_date + ')',
-          credit: Number(sheet.credit_amount || 0),
-          debit: Number(sheet.debit_amount || 0),
-          balance_after: 0,
-          created_at: sheet.created_at
-        });
-      });
-    } catch (e) {
-      console.warn('Warning loading daily perfume items:', e.message);
-    }
-  }
-
-  // ترتيب زمني تصاعدي للحركات
-  allMovements.sort((a, b) => {
-    const cmp = (a.movement_date || '').localeCompare(b.movement_date || '');
-    if (cmp !== 0) return cmp;
-    return String(a.id).localeCompare(String(b.id));
-  });
-
-  // حساب الرصيد التراكمي بعد كل حركة
-  let running = 0;
-  return allMovements.map(m => {
-    running = Math.round((running + m.credit - m.debit) * 100) / 100;
-    return {
-      ...m,
-      balance_after: running
-    };
-  });
-}
-
-async function addPerfumeOpeningMovement(data) {
-  await initSchema();
-  const dateStr = data.date || data.movement_date || new Date().toISOString().split('T')[0];
-  let credit = Number(data.credit || 0);
-  let debit = Number(data.debit || 0);
-  const initialBal = Number(data.initial_balance || 0);
-  let desc = String(data.description || '').trim();
-
-  if (initialBal > 0 && credit === 0 && debit === 0) {
-    credit = initialBal;
-    if (!desc) desc = 'رصيد العطور الافتتاحي';
-  } else if (!desc) {
-    desc = credit > 0 ? 'إضافة رصيد عطور (دائن)' : 'خصم من رصيد العطور (مدين)';
-  }
-
-  const prevSummary = await getPerfumeOpeningSummary();
-  const newBalance = Math.round((prevSummary.net_balance + credit - debit) * 100) / 100;
-
-  const res = await run(
-    'INSERT INTO perfume_opening_movements (movement_date, description, credit, debit, balance_after) VALUES (?, ?, ?, ?, ?)',
-    [dateStr, desc, credit, debit, newBalance]
-  );
-
-  const summary = await getPerfumeOpeningSummary();
-  return {
-    success: true,
-    movement: {
-      id: res.lastInsertRowid,
-      movement_date: dateStr,
-      description: desc,
-      credit,
-      debit,
-      balance_after: newBalance
-    },
-    summary
-  };
-}
-
-async function deletePerfumeOpeningMovement(id) {
-  await initSchema();
-  await run('DELETE FROM perfume_opening_movements WHERE id = ?', [id]);
-  const summary = await getPerfumeOpeningSummary();
   return { success: true, summary };
 }
 
@@ -5693,7 +5448,6 @@ const db = {
   getDailySheetsHistory,
   getCumulativeStats,
   getPriorUndepositedCash,
-  getPriorPerfumeSales,
   clearAllDailySheets,
   getSalesSummary,
   getExpensesSummary,
@@ -5767,10 +5521,6 @@ const db = {
   getCashOpeningMovements,
   addCashOpeningMovement,
   deleteCashOpeningMovement,
-  getPerfumeOpeningSummary,
-  getPerfumeOpeningMovements,
-  addPerfumeOpeningMovement,
-  deletePerfumeOpeningMovement,
   getExtraRevenueOpeningSummary,
   getExtraRevenueOpeningMovements,
   addExtraRevenueOpeningMovement,
