@@ -1,5 +1,6 @@
 'use client';
 import React, { memo, useState, useEffect, useMemo, useCallback } from 'react';
+import { BRANCH_CHANGED_EVENT } from '@/lib/branchClient';
 
 type CheckSectionKey = 'suppliers' | 'obligations' | 'other';
 type CheckStatusKey = 'pending' | 'collected' | 'bounced';
@@ -264,6 +265,17 @@ function ChecksContent() {
     if (typeof window === 'undefined') return;
     (window as any).loadChecksTab = loadChecksData;
     loadChecksData();
+    const onBranchChanged = () => {
+      setPaymentModalCheckId(null);
+      setCheckModalOpen(false);
+      setEditingCheck(null);
+      setChecks([]);
+      loadChecksData();
+    };
+    window.addEventListener(BRANCH_CHANGED_EVENT, onBranchChanged);
+    return () => {
+      window.removeEventListener(BRANCH_CHANGED_EVENT, onBranchChanged);
+    };
   }, [loadChecksData]);
 
   // Combined bank dropdown choices: all banks from Banks page + "كمبيالة"

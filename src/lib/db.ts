@@ -7,6 +7,42 @@ export type { PayrollCalculationInput, PayrollCalculationResult } from "./payrol
 import { Pool } from 'pg';
 import fs from 'node:fs';
 import path from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+// Per-request multi-branch context (concurrency-safe via AsyncLocalStorage)
+const branchAsyncStorage = new AsyncLocalStorage<{ branchId: number | null; scope: 'branch' | 'all' }>();
+let cachedDefaultBranchId: number | null = null;
+
+function runWithBranchContext(branchId, scope, fn) {
+  const normalizedId = Number.isInteger(Number(branchId)) && Number(branchId) > 0 ? Number(branchId) : null;
+  const normalizedScope = scope === 'all' ? 'all' : 'branch';
+  return branchAsyncStorage.run({ branchId: normalizedId, scope: normalizedScope }, fn);
+}
+
+function getContextScope(explicitScope = null) {
+  if (explicitScope === 'all' || explicitScope === 'branch') return explicitScope;
+  return branchAsyncStorage.getStore()?.scope || 'branch';
+}
+
+async function getDefaultBranchId() {
+  if (cachedDefaultBranchId && cachedDefaultBranchId > 0) return cachedDefaultBranchId;
+  const row = await get('SELECT id FROM branches WHERE is_default = TRUE ORDER BY id ASC LIMIT 1')
+    || await get('SELECT id FROM branches WHERE is_active = TRUE ORDER BY id ASC LIMIT 1')
+    || await get('SELECT id FROM branches ORDER BY id ASC LIMIT 1');
+  if (row?.id) {
+    cachedDefaultBranchId = Number(row.id);
+    return cachedDefaultBranchId;
+  }
+  return 1;
+}
+
+async function resolveBranchId(explicitBranchId = null) {
+  const num = explicitBranchId !== null && explicitBranchId !== undefined && explicitBranchId !== ''
+    ? Number(explicitBranchId)
+    : Number(branchAsyncStorage.getStore()?.branchId || 0);
+  if (Number.isInteger(num) && num > 0) return num;
+  return await getDefaultBranchId();
+}
 
 // Load .env file if present
 try {
@@ -137,13 +173,53 @@ async function withTransaction(callback) {
 
 // Auto Initialize PostgreSQL Schema
 let schemaInitialized = false;
+let schemaInitPromise = null;
 async function initSchema() {
   if (schemaInitialized || process.env.SKIP_SCHEMA_INIT === '1') return;
+  if (schemaInitPromise) return schemaInitPromise;
+  schemaInitPromise = (async () => {
   try {
     await exec(`
-      CREATE TABLE IF NOT EXISTS accounts (
+      CREATE TABLE IF NOT EXISTS app_settings (
+        setting_key TEXT PRIMARY KEY,
+        setting_value TEXT NOT NULL,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS branches (
         id SERIAL PRIMARY KEY,
         code TEXT UNIQUE NOT NULL,
+        name TEXT NOT NULL,
+        phone TEXT DEFAULT '',
+        address TEXT DEFAULT '',
+        manager_name TEXT DEFAULT '',
+        notes TEXT DEFAULT '',
+        is_default BOOLEAN DEFAULT FALSE,
+        is_active BOOLEAN DEFAULT TRUE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS branch_transfers (
+        id SERIAL PRIMARY KEY,
+        transfer_code TEXT UNIQUE NOT NULL,
+        transfer_type TEXT NOT NULL DEFAULT 'balance',
+        from_branch_id INTEGER NOT NULL REFERENCES branches(id),
+        to_branch_id INTEGER NOT NULL REFERENCES branches(id),
+        entity_type TEXT DEFAULT '',
+        source_record_id INTEGER NULL,
+        target_record_id INTEGER NULL,
+        amount NUMERIC DEFAULT 0,
+        notes TEXT DEFAULT '',
+        status TEXT DEFAULT 'completed',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_branch_transfers_branches ON branch_transfers(from_branch_id, to_branch_id);
+
+      CREATE TABLE IF NOT EXISTS accounts (
+        id SERIAL PRIMARY KEY,
+        branch_id INTEGER REFERENCES branches(id),
+        code TEXT NOT NULL,
         name TEXT NOT NULL,
         type TEXT NOT NULL,
         nature TEXT NOT NULL,
@@ -155,6 +231,7 @@ async function initSchema() {
 
       CREATE TABLE IF NOT EXISTS contacts (
         id SERIAL PRIMARY KEY,
+        branch_id INTEGER REFERENCES branches(id),
         type TEXT NOT NULL,
         name TEXT NOT NULL,
         phone TEXT,
@@ -167,6 +244,7 @@ async function initSchema() {
 
       CREATE TABLE IF NOT EXISTS supplier_invoices (
         id SERIAL PRIMARY KEY,
+        branch_id INTEGER REFERENCES branches(id),
         supplier_id INTEGER,
         supplier_name TEXT NOT NULL,
         invoice_date TEXT NOT NULL,
@@ -182,7 +260,8 @@ async function initSchema() {
 
       CREATE TABLE IF NOT EXISTS journal_entries (
         id SERIAL PRIMARY KEY,
-        entry_number TEXT UNIQUE NOT NULL,
+        branch_id INTEGER REFERENCES branches(id),
+        entry_number TEXT NOT NULL,
         entry_date TEXT NOT NULL,
         description TEXT,
         reference_type TEXT,
@@ -203,7 +282,8 @@ async function initSchema() {
 
       CREATE TABLE IF NOT EXISTS invoices (
         id SERIAL PRIMARY KEY,
-        invoice_number TEXT UNIQUE NOT NULL,
+        branch_id INTEGER REFERENCES branches(id),
+        invoice_number TEXT NOT NULL,
         type TEXT NOT NULL,
         contact_id INTEGER REFERENCES contacts(id),
         contact_name TEXT NOT NULL,
@@ -230,7 +310,8 @@ async function initSchema() {
 
       CREATE TABLE IF NOT EXISTS vouchers (
         id SERIAL PRIMARY KEY,
-        voucher_number TEXT UNIQUE NOT NULL,
+        branch_id INTEGER REFERENCES branches(id),
+        voucher_number TEXT NOT NULL,
         type TEXT NOT NULL,
         voucher_date TEXT NOT NULL,
         amount REAL NOT NULL,
@@ -245,7 +326,8 @@ async function initSchema() {
 
       CREATE TABLE IF NOT EXISTS daily_sheets (
         id SERIAL PRIMARY KEY,
-        sheet_date TEXT UNIQUE NOT NULL,
+        branch_id INTEGER REFERENCES branches(id),
+        sheet_date TEXT NOT NULL,
         day_name TEXT,
         sales_cash REAL DEFAULT 0,
         sales_delivery REAL DEFAULT 0,
@@ -285,7 +367,8 @@ async function initSchema() {
 
       CREATE TABLE IF NOT EXISTS checks (
         id SERIAL PRIMARY KEY,
-        check_number TEXT UNIQUE NOT NULL,
+        branch_id INTEGER REFERENCES branches(id),
+        check_number TEXT NOT NULL,
         section TEXT NOT NULL DEFAULT 'suppliers',
         type TEXT NOT NULL DEFAULT 'outgoing',
         party_name TEXT NOT NULL,
@@ -311,6 +394,7 @@ async function initSchema() {
 
       CREATE TABLE IF NOT EXISTS partners (
         id SERIAL PRIMARY KEY,
+        branch_id INTEGER REFERENCES branches(id),
         name TEXT NOT NULL,
         share_percentage REAL DEFAULT 0,
         capital REAL DEFAULT 0,
@@ -322,6 +406,7 @@ async function initSchema() {
 
       CREATE TABLE IF NOT EXISTS investments (
         id SERIAL PRIMARY KEY,
+        branch_id INTEGER REFERENCES branches(id),
         title TEXT NOT NULL,
         category TEXT NOT NULL DEFAULT 'تطوير وتوسع',
         initial_amount REAL NOT NULL,
@@ -335,7 +420,8 @@ async function initSchema() {
 
       CREATE TABLE IF NOT EXISTS imports (
         id SERIAL PRIMARY KEY,
-        shipment_number TEXT UNIQUE NOT NULL,
+        branch_id INTEGER REFERENCES branches(id),
+        shipment_number TEXT NOT NULL,
         supplier_name TEXT NOT NULL,
         item_description TEXT NOT NULL,
         quantity REAL DEFAULT 1,
@@ -350,7 +436,8 @@ async function initSchema() {
 
       CREATE TABLE IF NOT EXISTS employees (
         id SERIAL PRIMARY KEY,
-        employee_id TEXT UNIQUE NOT NULL,
+        branch_id INTEGER REFERENCES branches(id),
+        employee_id TEXT NOT NULL,
         name TEXT NOT NULL,
         job_title TEXT DEFAULT 'موظف مبيعات',
         phone TEXT,
@@ -457,6 +544,7 @@ async function initSchema() {
 
       CREATE TABLE IF NOT EXISTS cash_opening_movements (
         id SERIAL PRIMARY KEY,
+        branch_id INTEGER REFERENCES branches(id),
         movement_date TEXT NOT NULL,
         description TEXT NOT NULL DEFAULT '',
         credit NUMERIC DEFAULT 0,
@@ -468,6 +556,7 @@ async function initSchema() {
 
       CREATE TABLE IF NOT EXISTS extra_revenue_opening_movements (
         id SERIAL PRIMARY KEY,
+        branch_id INTEGER REFERENCES branches(id),
         movement_date TEXT NOT NULL,
         description TEXT NOT NULL DEFAULT '',
         credit NUMERIC DEFAULT 0,
@@ -479,6 +568,7 @@ async function initSchema() {
 
       CREATE TABLE IF NOT EXISTS media_assets (
         id SERIAL PRIMARY KEY,
+        branch_id INTEGER REFERENCES branches(id),
         entity_type TEXT NOT NULL DEFAULT 'product',
         entity_id TEXT DEFAULT '',
         title TEXT DEFAULT '',
@@ -496,6 +586,7 @@ async function initSchema() {
 
       CREATE TABLE IF NOT EXISTS bank_accounts (
         id SERIAL PRIMARY KEY,
+        branch_id INTEGER REFERENCES branches(id),
         name TEXT NOT NULL,
         bank_name TEXT DEFAULT '',
         account_number TEXT DEFAULT '',
@@ -522,6 +613,7 @@ async function initSchema() {
 
       CREATE TABLE IF NOT EXISTS sold_items_movements (
         id SERIAL PRIMARY KEY,
+        branch_id INTEGER REFERENCES branches(id),
         movement_date TEXT NOT NULL,
         day_name TEXT DEFAULT '',
         opening_balance NUMERIC DEFAULT 0,
@@ -581,20 +673,169 @@ async function initSchema() {
       console.warn('PostgreSQL column migration note:', migErr.message);
     }
 
-    await seedDefaultAccounts();
-    await ensureDefaultBankAccounts();
-    await seedModuleData();
-    await seedHistoricalSales();
+    // Multi-Branch Migration: ensure default branch exists, add branch_id to all tables,
+    // backfill NULL rows safely without losing any data, and upgrade single-column UNIQUE constraints to composite (branch_id, col).
+    const defaultBranchId = await ensureDefaultBranchAndMigrate();
+    cachedDefaultBranchId = defaultBranchId;
+
+    await seedDefaultAccounts(defaultBranchId);
+    await ensureDefaultBankAccounts(defaultBranchId);
+    await seedModuleData(defaultBranchId);
+    await seedHistoricalSales(false, defaultBranchId);
     schemaInitialized = true;
-    console.log('✅ [Supabase PostgreSQL] All tables and schemas initialized successfully!');
+    console.log(`✅ [Supabase PostgreSQL] Multi-Branch schema initialized (default branch #${defaultBranchId})!`);
   } catch (err) {
+    schemaInitPromise = null;
     console.error('❌ [Supabase PostgreSQL] Schema initialization error:', err);
   }
+  })();
+  return schemaInitPromise;
 }
 
-// Seed default Chart of Accounts if empty
-async function seedDefaultAccounts() {
-  const row = await get('SELECT COUNT(*) as count FROM accounts');
+const BRANCH_SCOPED_TABLES = [
+  'accounts',
+  'contacts',
+  'supplier_invoices',
+  'journal_entries',
+  'invoices',
+  'vouchers',
+  'daily_sheets',
+  'checks',
+  'partners',
+  'investments',
+  'imports',
+  'employees',
+  'cash_opening_movements',
+  'extra_revenue_opening_movements',
+  'media_assets',
+  'bank_accounts',
+  'sold_items_movements'
+];
+
+async function ensureDefaultBranchAndMigrate() {
+  let defaultBranch = await get('SELECT * FROM branches WHERE is_default = TRUE ORDER BY id ASC LIMIT 1');
+  if (!defaultBranch) {
+    const anyBranch = await get('SELECT * FROM branches ORDER BY id ASC LIMIT 1');
+    if (anyBranch) {
+      await run('UPDATE branches SET is_default = TRUE, is_active = TRUE WHERE id = ?', [anyBranch.id]);
+      defaultBranch = { ...anyBranch, is_default: true, is_active: true };
+    } else {
+      // Derive initial default branch name from existing company_system_settings or attendance_qr_settings
+      let initialName = 'نديم للحسابات';
+      try {
+        const compRow = await get("SELECT setting_value FROM app_settings WHERE setting_key = 'company_system_settings'");
+        if (compRow?.setting_value) {
+          const parsed = JSON.parse(compRow.setting_value);
+          if (parsed?.company_name && String(parsed.company_name).trim()) {
+            initialName = String(parsed.company_name).trim();
+          }
+        } else {
+          const attRow = await get("SELECT setting_value FROM app_settings WHERE setting_key = 'attendance_qr_settings'");
+          if (attRow?.setting_value) {
+            const parsed = JSON.parse(attRow.setting_value);
+            if (parsed?.shop_name && String(parsed.shop_name).trim()) {
+              initialName = String(parsed.shop_name).trim();
+            }
+          }
+        }
+      } catch {}
+
+      const ins = await run(
+        `INSERT INTO branches (code, name, phone, address, manager_name, notes, is_default, is_active)
+         VALUES ('BR-001', ?, '', '', '', 'الفرع الرئيسي الافتراضي (مرتبط تلقائياً بجميع البيانات السابقة)', TRUE, TRUE)`,
+        [initialName]
+      );
+      defaultBranch = await get('SELECT * FROM branches WHERE id = ?', [ins.lastInsertRowid]);
+    }
+  }
+
+  const defId = Number(defaultBranch.id);
+
+  // Add branch_id column, backfill NULLs to default branch, and add index for every branch-scoped table
+  for (const tbl of BRANCH_SCOPED_TABLES) {
+    try {
+      await exec(`
+        ALTER TABLE ${tbl} ADD COLUMN IF NOT EXISTS branch_id INTEGER REFERENCES branches(id);
+        UPDATE ${tbl} SET branch_id = ${defId} WHERE branch_id IS NULL;
+        CREATE INDEX IF NOT EXISTS idx_${tbl}_branch_id ON ${tbl}(branch_id);
+      `);
+    } catch (e) {
+      console.warn(`Branch migration note for ${tbl}:`, e.message);
+    }
+  }
+
+  // Upgrade single-column UNIQUE constraints to composite (branch_id, col) so every branch has independent numbering & dates
+  const compositeUniques = [
+    { table: 'accounts', col: 'code', name: 'uq_accounts_branch_code' },
+    { table: 'journal_entries', col: 'entry_number', name: 'uq_journal_entries_branch_num' },
+    { table: 'invoices', col: 'invoice_number', name: 'uq_invoices_branch_num' },
+    { table: 'vouchers', col: 'voucher_number', name: 'uq_vouchers_branch_num' },
+    { table: 'daily_sheets', col: 'sheet_date', name: 'uq_daily_sheets_branch_date' },
+    { table: 'checks', col: 'check_number', name: 'uq_checks_branch_num' },
+    { table: 'imports', col: 'shipment_number', name: 'uq_imports_branch_num' },
+    { table: 'employees', col: 'employee_id', name: 'uq_employees_branch_empid' }
+  ];
+
+  for (const uq of compositeUniques) {
+    try {
+      await exec(`
+        DO $$
+        DECLARE
+          con_rec RECORD;
+          idx_rec RECORD;
+        BEGIN
+          -- Drop any single-column UNIQUE constraint on (${uq.col})
+          FOR con_rec IN
+            SELECT c.conname
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE t.relname = '${uq.table}'
+              AND n.nspname = current_schema()
+              AND c.contype = 'u'
+              AND array_length(c.conkey, 1) = 1
+              AND (SELECT a.attname FROM pg_attribute a WHERE a.attrelid = t.oid AND a.attnum = c.conkey[1]) = '${uq.col}'
+          LOOP
+            EXECUTE format('ALTER TABLE %I DROP CONSTRAINT IF EXISTS %I', '${uq.table}', con_rec.conname);
+          END LOOP;
+
+          -- Drop any standalone single-column UNIQUE index on (${uq.col})
+          FOR idx_rec IN
+            SELECT i.relname AS idxname
+            FROM pg_index ix
+            JOIN pg_class t ON t.oid = ix.indrelid
+            JOIN pg_class i ON i.oid = ix.indexrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE t.relname = '${uq.table}'
+              AND n.nspname = current_schema()
+              AND ix.indisunique = TRUE
+              AND ix.indisprimary = FALSE
+              AND ix.indnkeyatts = 1
+              AND (SELECT a.attname FROM pg_attribute a WHERE a.attrelid = t.oid AND a.attnum = ix.indkey[0]) = '${uq.col}'
+          LOOP
+            EXECUTE format('DROP INDEX IF EXISTS %I', idx_rec.idxname);
+          END LOOP;
+
+          -- Ensure composite UNIQUE constraint (branch_id, ${uq.col}) exists
+          IF NOT EXISTS (
+            SELECT 1 FROM pg_constraint WHERE conname = '${uq.name}'
+          ) THEN
+            EXECUTE 'ALTER TABLE ${uq.table} ADD CONSTRAINT ${uq.name} UNIQUE (branch_id, ${uq.col})';
+          END IF;
+        END $$;
+      `);
+    } catch (uqErr) {
+      console.warn(`Composite unique migration note for ${uq.table}(branch_id, ${uq.col}):`, uqErr.message);
+    }
+  }
+
+  return defId;
+}
+
+// Seed default Chart of Accounts for a specific branch if empty
+async function seedDefaultAccounts(explicitBranchId = null) {
+  const branchId = await resolveBranchId(explicitBranchId);
+  const row = await get('SELECT COUNT(*) as count FROM accounts WHERE branch_id = ?', [branchId]);
   if (row && parseInt(row.count, 10) > 0) return;
 
   const defaultAccounts = [
@@ -637,77 +878,71 @@ async function seedDefaultAccounts() {
 
   for (const acc of defaultAccounts) {
     await run(
-      'INSERT INTO accounts (code, name, type, nature, parent_code, is_system) VALUES (?, ?, ?, ?, ?, ?)',
-      [acc.code, acc.name, acc.type, acc.nature, acc.parent_code, acc.is_system]
+      'INSERT INTO accounts (branch_id, code, name, type, nature, parent_code, is_system) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (branch_id, code) DO NOTHING',
+      [branchId, acc.code, acc.name, acc.type, acc.nature, acc.parent_code, acc.is_system]
     );
   }
-
-  await run(
-    'INSERT INTO contacts (type, name, phone, email, tax_number, address) VALUES (?, ?, ?, ?, ?, ?)',
-    ['customer', 'شركة الأفق للتجارة', '0501234567', 'info@alofooq.sa', '300123456700003', 'الرياض، المملكة العربية السعودية']
-  );
-  await run(
-    'INSERT INTO contacts (type, name, phone, email, tax_number, address) VALUES (?, ?, ?, ?, ?, ?)',
-    ['supplier', 'شركة التوريدات العالمية', '0112233445', 'supply@global.com', '310555666700003', 'الدمام، المملكة العربية السعودية']
-  );
 }
 
-async function seedModuleData() {
+async function seedModuleData(explicitBranchId = null) {
   if (process.env.SEED_SAMPLE_DATA !== '1') return;
-  const checkCount = await get('SELECT COUNT(*) as count FROM checks');
+  const branchId = await resolveBranchId(explicitBranchId);
+  const checkCount = await get('SELECT COUNT(*) as count FROM checks WHERE branch_id = ?', [branchId]);
   if (checkCount && parseInt(checkCount.count, 10) === 0) {
     await run(`
-      INSERT INTO checks (check_number, type, party_name, bank_name, due_date, amount, status, notes)
+      INSERT INTO checks (branch_id, check_number, type, party_name, bank_name, due_date, amount, status, notes)
       VALUES 
-      ('CHK-9901', 'incoming', 'شركة الأفق للتجارة', 'بنك الرياض', '2026-11-25', 1850, 'pending', 'دفعة من فاتورة المبيعات رقم INV-0001'),
-      ('CHK-1022', 'outgoing', 'شركة التوريدات العالمية', 'البنك الأهلي', '2026-12-05', 1200, 'pending', 'دفعة مشتريات مواد خام')
-    `);
+      (?, 'CHK-9901', 'incoming', 'شركة الأفق للتجارة', 'بنك الرياض', '2026-11-25', 1850, 'pending', 'دفعة من فاتورة المبيعات رقم INV-0001'),
+      (?, 'CHK-1022', 'outgoing', 'شركة التوريدات العالمية', 'البنك الأهلي', '2026-12-05', 1200, 'pending', 'دفعة مشتريات مواد خام')
+    `, [branchId, branchId]);
   }
 
-  const partnerCount = await get('SELECT COUNT(*) as count FROM partners');
+  const partnerCount = await get('SELECT COUNT(*) as count FROM partners WHERE branch_id = ?', [branchId]);
   if (partnerCount && parseInt(partnerCount.count, 10) === 0) {
     await run(`
-      INSERT INTO partners (name, share_percentage, capital, drawings, phone, notes)
+      INSERT INTO partners (branch_id, name, share_percentage, capital, drawings, phone, notes)
       VALUES 
-      ('نديم علي (الشريك المؤسس)', 60, 30000, 2500, '0500000001', 'الإدارة والتنفيذ'),
-      ('سامر عبد الله (شريك ممول)', 40, 20000, 1000, '0500000002', 'شريك ممول صامت')
-    `);
+      (?, 'نديم علي (الشريك المؤسس)', 60, 30000, 2500, '0500000001', 'الإدارة والتنفيذ'),
+      (?, 'سامر عبد الله (شريك ممول)', 40, 20000, 1000, '0500000002', 'شريك ممول صامت')
+    `, [branchId, branchId]);
   }
 
-  const investCount = await get('SELECT COUNT(*) as count FROM investments');
+  const investCount = await get('SELECT COUNT(*) as count FROM investments WHERE branch_id = ?', [branchId]);
   if (investCount && parseInt(investCount.count, 10) === 0) {
     await run(`
-      INSERT INTO investments (title, category, initial_amount, current_value, returns, start_date, status, notes)
+      INSERT INTO investments (branch_id, title, category, initial_amount, current_value, returns, start_date, status, notes)
       VALUES 
-      ('توسعة وتجهيز الفرع الجديد', 'توسع أعمال وتجهيزات', 15000, 18500, 3500, '2026-06-01', 'active', 'تجهيزات ديكور وبضاعة أولية')
-    `);
+      (?, 'توسعة وتجهيز الفرع الجديد', 'توسع أعمال وتجهيزات', 15000, 18500, 3500, '2026-06-01', 'active', 'تجهيزات ديكور وبضاعة أولية')
+    `, [branchId]);
   }
 
-  const importCount = await get('SELECT COUNT(*) as count FROM imports');
+  const importCount = await get('SELECT COUNT(*) as count FROM imports WHERE branch_id = ?', [branchId]);
   if (importCount && parseInt(importCount.count, 10) === 0) {
     await run(`
-      INSERT INTO imports (shipment_number, supplier_name, item_description, quantity, goods_cost, shipping_customs_cost, total_cost, arrival_date, status, notes)
+      INSERT INTO imports (branch_id, shipment_number, supplier_name, item_description, quantity, goods_cost, shipping_customs_cost, total_cost, arrival_date, status, notes)
       VALUES 
-      ('SHP-2026-08', 'شركة العطور الفرنسية Parfums Paris', 'زيوت عطرية وزجاجات فاخرة', 250, 4200, 650, 4850, '2026-11-28', 'customs', 'في مرحلة التخليص الجمركي')
-    `);
+      (?, 'SHP-2026-08', 'شركة العطور الفرنسية Parfums Paris', 'زيوت عطرية وزجاجات فاخرة', 250, 4200, 650, 4850, '2026-11-28', 'customs', 'في مرحلة التخليص الجمركي')
+    `, [branchId]);
   }
 
-  const empCount = await get('SELECT COUNT(*) as count FROM employees');
+  const empCount = await get('SELECT COUNT(*) as count FROM employees WHERE branch_id = ?', [branchId]);
   if (empCount && parseInt(empCount.count, 10) === 0) {
     await run(`
-      INSERT INTO employees (employee_id, name, job_title, phone, salary, hire_date, notes)
+      INSERT INTO employees (branch_id, employee_id, name, job_title, phone, salary, hire_date, notes)
       VALUES 
-      ('EMP-001', 'أحمد سامي', 'مسؤول مبيعات', '0781112233', 450, '2026-01-15', 'دوام كامل'),
-      ('EMP-002', 'عمر خالد', 'كاشير ومبيعات', '0782223344', 400, '2026-03-01', 'دوام كامل')
-    `);
+      (?, 'EMP-001', 'أحمد سامي', 'مسؤول مبيعات', '0781112233', 450, '2026-01-15', 'دوام كامل'),
+      (?, 'EMP-002', 'عمر خالد', 'كاشير ومبيعات', '0782223344', 400, '2026-03-01', 'دوام كامل')
+    `, [branchId, branchId]);
   }
 }
 
-async function seedHistoricalSales(force = false) {
+async function seedHistoricalSales(force = false, explicitBranchId = null) {
   try {
     if (!force) {
       return { success: true, message: 'التلقائي متوقف للحفاظ على تصفير البيانات إلا عند الطلب الصريح' };
     }
+    await initSchema();
+    const branchId = await resolveBranchId(explicitBranchId);
     let records = null;
     try {
       records = historicalData;
@@ -722,18 +957,18 @@ async function seedHistoricalSales(force = false) {
       return { success: false, message: 'ملف البيانات التاريخية غير موجود' };
     }
 
-    console.log(`⚡ [Supabase] Seeding ${records.length} historical daily sheets...`);
+    console.log(`⚡ [Supabase] Seeding ${records.length} historical daily sheets into branch #${branchId}...`);
 
     await withTransaction(async (tx) => {
       for (const r of records) {
         await tx.run(`
           INSERT INTO daily_sheets (
-            sheet_date, day_name, sales_cash, sales_delivery, sales_visa,
+            branch_id, sheet_date, day_name, sales_cash, sales_delivery, sales_visa,
             sales_ittihad, sales_ittihad_qr, sales_cliq, sales_other, sales_items_count,
             deposit_personal, deposit_business, deposit_personal_date, deposit_business_date,
             notes
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, '', '', '')
-          ON CONFLICT (sheet_date) DO UPDATE SET
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, '', '', '')
+          ON CONFLICT (branch_id, sheet_date) DO UPDATE SET
             sales_cash = EXCLUDED.sales_cash,
             sales_delivery = EXCLUDED.sales_delivery,
             sales_visa = EXCLUDED.sales_visa,
@@ -743,6 +978,7 @@ async function seedHistoricalSales(force = false) {
             sales_other = EXCLUDED.sales_other,
             sales_items_count = EXCLUDED.sales_items_count
         `, [
+          branchId,
           r.sheet_date,
           r.day_name,
           r.sales_cash,
@@ -756,21 +992,302 @@ async function seedHistoricalSales(force = false) {
         ]);
       }
     });
-    console.log('✅ [Supabase] Historical sales seeded successfully into Cloud Database!');
-    return { success: true, count: records.length, message: 'تم إدخال كافة بيانات السنة بنجاح في Supabase!' };
+    console.log(`✅ [Supabase] Historical sales seeded successfully into branch #${branchId}!`);
+    return { success: true, count: records.length, branch_id: branchId, message: 'تم إدخال كافة بيانات السنة بنجاح في الفرع النشط!' };
   } catch (err) {
     console.warn('Warning seeding historical sales to Supabase:', err.message);
     return { success: false, error: err.message };
   }
 }
 
-// Helpers
-async function generateNextNumber(prefix, table, column) {
-  const row = await get(`SELECT ${column} FROM ${table} WHERE ${column} LIKE ? ORDER BY id DESC LIMIT 1`, [`${prefix}%`]);
-  if (!row) return `${prefix}-0001`;
-  const currentNum = parseInt((row[column] || '').split('-')[1] || '0', 10);
-  const nextNum = (currentNum + 1).toString().padStart(4, '0');
-  return `${prefix}-${nextNum}`;
+// Collision-safe unique code helpers (Branch-Scoped & Future Cross-Branch Transfer Ready)
+async function resolveUniqueCodeInBranch(table, column, candidate, explicitBranchId = null, prefix = 'REC', queryExecutor = null) {
+  const branchId = await resolveBranchId(explicitBranchId);
+  const qGet = queryExecutor ? queryExecutor.get : get;
+  const cleanCandidate = String(candidate || '').trim();
+  if (cleanCandidate) {
+    const exists = await qGet(`SELECT id FROM ${table} WHERE branch_id = ? AND ${column} = ? LIMIT 1`, [branchId, cleanCandidate]);
+    if (!exists) return cleanCandidate;
+    // Collision detected (e.g. during a cross-branch transfer): append deterministic suffix
+    for (let attempt = 1; attempt <= 999; attempt++) {
+      const suffixed = `${cleanCandidate}-B${branchId}-${attempt}`;
+      const taken = await qGet(`SELECT id FROM ${table} WHERE branch_id = ? AND ${column} = ? LIMIT 1`, [branchId, suffixed]);
+      if (!taken) return suffixed;
+    }
+  }
+  return await generateNextNumber(prefix, table, column, branchId, queryExecutor);
+}
+
+async function generateNextNumber(prefix, table, column, explicitBranchId = null, queryExecutor = null) {
+  const branchId = await resolveBranchId(explicitBranchId);
+  const qAll = queryExecutor ? queryExecutor.all : all;
+  const rows = await qAll(`SELECT ${column} FROM ${table} WHERE branch_id = ? AND ${column} LIKE ?`, [branchId, `${prefix}-%`]);
+  let maxNum = 0;
+  const existingSet = new Set();
+  for (const r of (rows || [])) {
+    const val = String(r[column] || '').trim();
+    existingSet.add(val);
+    const m = val.match(new RegExp(`^${prefix}-(\\d+)$`));
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (n > maxNum) maxNum = n;
+    }
+  }
+  let nextNum = maxNum + 1;
+  while (existingSet.has(`${prefix}-${String(nextNum).padStart(4, '0')}`)) {
+    nextNum += 1;
+  }
+  return `${prefix}-${String(nextNum).padStart(4, '0')}`;
+}
+
+// ----------------------------------------------------
+// 0. Branches Management (إدارة الفروع)
+// ----------------------------------------------------
+async function generateNextBranchCode() {
+  const rows = await all('SELECT code FROM branches');
+  let maxNum = 0;
+  const used = new Set();
+  for (const r of (rows || [])) {
+    const c = String(r.code || '').trim().toUpperCase();
+    used.add(c);
+    const m = c.match(/^BR-(\d+)$/);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (n > maxNum) maxNum = n;
+    }
+  }
+  let next = maxNum + 1;
+  while (used.has(`BR-${String(next).padStart(3, '0')}`)) next++;
+  return `BR-${String(next).padStart(3, '0')}`;
+}
+
+async function getBranches(includeInactive = true) {
+  await initSchema();
+  const whereClause = includeInactive ? '' : 'WHERE b.is_active = TRUE';
+  const rows = await all(`
+    SELECT
+      b.*,
+      (SELECT COUNT(*) FROM daily_sheets ds WHERE ds.branch_id = b.id) AS daily_sheets_count,
+      (SELECT COUNT(*) FROM employees e WHERE e.branch_id = b.id) AS employees_count,
+      (SELECT COUNT(*) FROM bank_accounts ba WHERE ba.branch_id = b.id) AS banks_count,
+      (SELECT COUNT(*) FROM checks ch WHERE ch.branch_id = b.id) AS checks_count,
+      (SELECT COUNT(*) FROM contacts ct WHERE ct.branch_id = b.id AND ct.type = 'supplier') AS suppliers_count
+    FROM branches b
+    ${whereClause}
+    ORDER BY b.is_default DESC, b.is_active DESC, b.id ASC
+  `);
+  return (rows || []).map(b => ({
+    id: Number(b.id),
+    code: String(b.code || ''),
+    name: String(b.name || ''),
+    phone: String(b.phone || ''),
+    address: String(b.address || ''),
+    manager_name: String(b.manager_name || ''),
+    notes: String(b.notes || ''),
+    is_default: Boolean(b.is_default),
+    is_active: b.is_active !== false,
+    created_at: b.created_at,
+    updated_at: b.updated_at,
+    stats: {
+      daily_sheets: Number(b.daily_sheets_count || 0),
+      employees: Number(b.employees_count || 0),
+      banks: Number(b.banks_count || 0),
+      checks: Number(b.checks_count || 0),
+      suppliers: Number(b.suppliers_count || 0)
+    }
+  }));
+}
+
+async function getBranchById(id) {
+  await initSchema();
+  const numId = Number(id);
+  if (!Number.isInteger(numId) || numId <= 0) return null;
+  const b = await get('SELECT * FROM branches WHERE id = ?', [numId]);
+  if (!b) return null;
+  return {
+    id: Number(b.id),
+    code: String(b.code || ''),
+    name: String(b.name || ''),
+    phone: String(b.phone || ''),
+    address: String(b.address || ''),
+    manager_name: String(b.manager_name || ''),
+    notes: String(b.notes || ''),
+    is_default: Boolean(b.is_default),
+    is_active: b.is_active !== false,
+    created_at: b.created_at,
+    updated_at: b.updated_at
+  };
+}
+
+async function createBranch(data = {}) {
+  await initSchema();
+  const name = String(data.name || '').trim();
+  if (!name) throw new Error('يرجى إدخال اسم الفرع');
+
+  const duplicateName = await get('SELECT id FROM branches WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) LIMIT 1', [name]);
+  if (duplicateName) {
+    throw new Error(`يوجد فرع آخر مسجل بنفس الاسم "${name}"، يرجى اختيار اسم مختلف`);
+  }
+
+  let code = String(data.code || '').trim().toUpperCase();
+  if (!code) {
+    code = await generateNextBranchCode();
+  } else {
+    const dupCode = await get('SELECT id FROM branches WHERE UPPER(TRIM(code)) = ? LIMIT 1', [code]);
+    if (dupCode) throw new Error(`رمز الفرع "${code}" مستخدم مسبقاً`);
+  }
+
+  const phone = String(data.phone || '').trim();
+  const address = String(data.address || '').trim();
+  const managerName = String(data.manager_name || '').trim();
+  const notes = String(data.notes || '').trim();
+  const makeDefault = Boolean(data.is_default);
+
+  const res = await run(
+    `INSERT INTO branches (code, name, phone, address, manager_name, notes, is_default, is_active, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, TRUE, CURRENT_TIMESTAMP)`,
+    [code, name, phone, address, managerName, notes, makeDefault]
+  );
+  const newBranchId = Number(res.lastInsertRowid);
+
+  if (makeDefault) {
+    await run('UPDATE branches SET is_default = FALSE WHERE id <> ?', [newBranchId]);
+    cachedDefaultBranchId = newBranchId;
+  }
+
+  // Provision independent default chart of accounts, default bank accounts, and copy expense categories template
+  await seedDefaultAccounts(newBranchId);
+  await ensureDefaultBankAccounts(newBranchId);
+  try {
+    const defaultExpDefs = await getExpenseDefinitions(await getDefaultBranchId());
+    await saveExpenseDefinitions({
+      operational: Array.isArray(defaultExpDefs?.operational) ? defaultExpDefs.operational : [],
+      fixed: Array.isArray(defaultExpDefs?.fixed) ? defaultExpDefs.fixed : [],
+      paymentChannels: Array.isArray(defaultExpDefs?.paymentChannels) ? defaultExpDefs.paymentChannels : [],
+      employees: [],
+      suppliers: []
+    }, newBranchId);
+  } catch (e) {
+    console.warn('Branch default expense definitions note:', e.message);
+  }
+
+  return await getBranchById(newBranchId);
+}
+
+async function updateBranch(id, data = {}) {
+  await initSchema();
+  const branchId = Number(id);
+  const existing = await get('SELECT * FROM branches WHERE id = ?', [branchId]);
+  if (!existing) throw new Error('الفرع غير موجود');
+
+  const name = data.name !== undefined ? String(data.name).trim() : String(existing.name || '');
+  if (!name) throw new Error('اسم الفرع لا يمكن أن يكون فارغاً');
+
+  const dupName = await get('SELECT id FROM branches WHERE LOWER(TRIM(name)) = LOWER(TRIM(?)) AND id <> ? LIMIT 1', [name, branchId]);
+  if (dupName) {
+    throw new Error(`يوجد فرع آخر مسجل بنفس الاسم "${name}"`);
+  }
+
+  const code = data.code !== undefined && String(data.code).trim()
+    ? String(data.code).trim().toUpperCase()
+    : String(existing.code || '');
+  const dupCode = await get('SELECT id FROM branches WHERE UPPER(TRIM(code)) = ? AND id <> ? LIMIT 1', [code, branchId]);
+  if (dupCode) throw new Error(`رمز الفرع "${code}" مستخدم مسبقاً`);
+
+  const phone = data.phone !== undefined ? String(data.phone).trim() : String(existing.phone || '');
+  const address = data.address !== undefined ? String(data.address).trim() : String(existing.address || '');
+  const managerName = data.manager_name !== undefined ? String(data.manager_name).trim() : String(existing.manager_name || '');
+  const notes = data.notes !== undefined ? String(data.notes).trim() : String(existing.notes || '');
+
+  let isDefault = data.is_default !== undefined ? Boolean(data.is_default) : Boolean(existing.is_default);
+  let isActive = data.is_active !== undefined ? Boolean(data.is_active) : (existing.is_active !== false);
+
+  if (existing.is_default && !isDefault) {
+    throw new Error('لا يمكن إلغاء صفة الفرع الافتراضي مباشرة — قم بتعيين فرع آخر كافتراضي أولاً');
+  }
+  if (isDefault) {
+    isActive = true;
+  }
+  if (!isActive) {
+    const activeOthers = await get('SELECT COUNT(*) as cnt FROM branches WHERE is_active = TRUE AND id <> ?', [branchId]);
+    if (!activeOthers || Number(activeOthers.cnt || 0) === 0) {
+      throw new Error('لا يمكن تعطيل الفرع النشط الوحيد في النظام');
+    }
+  }
+
+  await run(
+    `UPDATE branches
+     SET code = ?, name = ?, phone = ?, address = ?, manager_name = ?, notes = ?,
+         is_default = ?, is_active = ?, updated_at = CURRENT_TIMESTAMP
+     WHERE id = ?`,
+    [code, name, phone, address, managerName, notes, isDefault, isActive, branchId]
+  );
+
+  if (isDefault) {
+    await run('UPDATE branches SET is_default = FALSE WHERE id <> ?', [branchId]);
+    cachedDefaultBranchId = branchId;
+  }
+
+  return await getBranchById(branchId);
+}
+
+async function toggleBranchStatus(id, isActive) {
+  return await updateBranch(id, { is_active: Boolean(isActive) });
+}
+
+async function deleteBranch(id, { force = false } = {}) {
+  await initSchema();
+  const branchId = Number(id);
+  const existing = await get('SELECT * FROM branches WHERE id = ?', [branchId]);
+  if (!existing) throw new Error('الفرع غير موجود');
+  if (existing.is_default) {
+    throw new Error('لا يمكن حذف الفرع الافتراضي (الرئيسي). يمكنك تعديل اسمه أو تعيين فرع آخر كافتراضي أولاً.');
+  }
+
+  // Count operational records before deleting
+  const counts = await get(`
+    SELECT
+      (SELECT COUNT(*) FROM daily_sheets WHERE branch_id = ?) AS daily_sheets,
+      (SELECT COUNT(*) FROM employees WHERE branch_id = ?) AS employees,
+      (SELECT COUNT(*) FROM checks WHERE branch_id = ?) AS checks,
+      (SELECT COUNT(*) FROM supplier_invoices WHERE branch_id = ?) AS supplier_invoices,
+      (SELECT COUNT(*) FROM bank_transactions bt JOIN bank_accounts ba ON ba.id = bt.account_id WHERE ba.branch_id = ?) AS bank_tx,
+      (SELECT COUNT(*) FROM cash_opening_movements WHERE branch_id = ?) AS cash_mv,
+      (SELECT COUNT(*) FROM extra_revenue_opening_movements WHERE branch_id = ?) AS extra_mv,
+      (SELECT COUNT(*) FROM sold_items_movements WHERE branch_id = ?) AS sold_mv,
+      (SELECT COUNT(*) FROM journal_entries WHERE branch_id = ?) AS journals,
+      (SELECT COUNT(*) FROM invoices WHERE branch_id = ?) AS invoices,
+      (SELECT COUNT(*) FROM vouchers WHERE branch_id = ?) AS vouchers,
+      (SELECT COUNT(*) FROM partners WHERE branch_id = ?) AS partners,
+      (SELECT COUNT(*) FROM investments WHERE branch_id = ?) AS investments,
+      (SELECT COUNT(*) FROM imports WHERE branch_id = ?) AS imports
+  `, Array(14).fill(branchId));
+
+  const totalDataRecords = Object.values(counts || {}).reduce((acc, v) => acc + Number(v || 0), 0);
+  if (totalDataRecords > 0 && !force) {
+    throw new Error(
+      `لا يمكن حذف الفرع "${existing.name}" مباشرة لاحتوائه على ${totalDataRecords} سجل/حركة مالية أو إدارية. يُنصح بـ "تعطيل الفرع" للحفاظ على البيانات والتقارير، أو تأكيد الحذف النهائي.`
+    );
+  }
+
+  await withTransaction(async (tx) => {
+    await tx.run('DELETE FROM check_payments WHERE check_id IN (SELECT id FROM checks WHERE branch_id = ?)', [branchId]);
+    await tx.run('DELETE FROM daily_sheet_items WHERE sheet_id IN (SELECT id FROM daily_sheets WHERE branch_id = ?)', [branchId]);
+    await tx.run('DELETE FROM invoice_items WHERE invoice_id IN (SELECT id FROM invoices WHERE branch_id = ?)', [branchId]);
+    await tx.run('DELETE FROM journal_entry_lines WHERE entry_id IN (SELECT id FROM journal_entries WHERE branch_id = ?)', [branchId]);
+    await tx.run('DELETE FROM bank_transactions WHERE account_id IN (SELECT id FROM bank_accounts WHERE branch_id = ?)', [branchId]);
+    for (const tbl of ['vouchers', 'invoices', 'journal_entries', 'supplier_invoices', 'contacts', 'daily_sheets', 'checks', 'partners', 'investments', 'imports', 'employees', 'cash_opening_movements', 'extra_revenue_opening_movements', 'media_assets', 'bank_accounts', 'sold_items_movements', 'accounts']) {
+      await tx.run(`DELETE FROM ${tbl} WHERE branch_id = ?`, [branchId]);
+    }
+    try {
+      await tx.run('DELETE FROM terminal_devices WHERE branch_id = ?', [branchId]);
+    } catch {}
+    await tx.run('DELETE FROM branch_transfers WHERE from_branch_id = ? OR to_branch_id = ?', [branchId, branchId]);
+    await tx.run('DELETE FROM app_settings WHERE setting_key LIKE ?', [`%:branch:${branchId}`]);
+    await tx.run('DELETE FROM branches WHERE id = ?', [branchId]);
+  });
+
+  return { success: true, deleted_id: branchId, message: `تم حذف الفرع "${existing.name}" بنجاح` };
 }
 
 // ----------------------------------------------------
@@ -778,14 +1295,18 @@ async function generateNextNumber(prefix, table, column) {
 // ----------------------------------------------------
 async function getAccounts() {
   await initSchema();
-  const accounts = await all('SELECT * FROM accounts ORDER BY code ASC');
+  const branchId = await resolveBranchId();
+  await seedDefaultAccounts(branchId);
+  const accounts = await all('SELECT * FROM accounts WHERE branch_id = ? ORDER BY code ASC', [branchId]);
   const balances = await all(`
-    SELECT account_id,
-           SUM(debit) as total_debit,
-           SUM(credit) as total_credit
-    FROM journal_entry_lines
-    GROUP BY account_id
-  `);
+    SELECT l.account_id,
+           SUM(l.debit) as total_debit,
+           SUM(l.credit) as total_credit
+    FROM journal_entry_lines l
+    JOIN journal_entries j ON j.id = l.entry_id
+    WHERE j.branch_id = ?
+    GROUP BY l.account_id
+  `, [branchId]);
 
   const balanceMap = {};
   for (const b of balances) {
@@ -809,11 +1330,12 @@ async function getAccounts() {
 
 async function createAccount(data) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const res = await run(
-    'INSERT INTO accounts (code, name, type, nature, parent_code, description, is_system) VALUES (?, ?, ?, ?, ?, ?, 0)',
-    [data.code, data.name, data.type, data.nature, data.parent_code || null, data.description || '']
+    'INSERT INTO accounts (branch_id, code, name, type, nature, parent_code, description, is_system) VALUES (?, ?, ?, ?, ?, ?, ?, 0)',
+    [branchId, data.code, data.name, data.type, data.nature, data.parent_code || null, data.description || '']
   );
-  return { id: res.lastInsertRowid, ...data };
+  return { id: res.lastInsertRowid, branch_id: branchId, ...data };
 }
 
 // ----------------------------------------------------
@@ -821,6 +1343,7 @@ async function createAccount(data) {
 // ----------------------------------------------------
 async function createJournalEntry(data) {
   await initSchema();
+  const branchId = await resolveBranchId();
   let totalDebit = 0;
   let totalCredit = 0;
 
@@ -839,12 +1362,15 @@ async function createJournalEntry(data) {
     throw new Error('يجب أن تكون قيمة القيد أكبر من صفر');
   }
 
-  const entryNumber = data.entry_number || await generateNextNumber('JV', 'journal_entries', 'entry_number');
+  const entryNumber = data.entry_number
+    ? await resolveUniqueCodeInBranch('journal_entries', 'entry_number', data.entry_number, branchId, 'JV')
+    : await generateNextNumber('JV', 'journal_entries', 'entry_number', branchId);
 
   return await withTransaction(async (tx) => {
     const entryRes = await tx.run(
-      'INSERT INTO journal_entries (entry_number, entry_date, description, reference_type, reference_id) VALUES (?, ?, ?, ?, ?)',
+      'INSERT INTO journal_entries (branch_id, entry_number, entry_date, description, reference_type, reference_id) VALUES (?, ?, ?, ?, ?, ?)',
       [
+        branchId,
         entryNumber,
         data.entry_date || new Date().toISOString().split('T')[0],
         data.description || '',
@@ -855,8 +1381,8 @@ async function createJournalEntry(data) {
     const entryId = entryRes.lastInsertRowid;
 
     for (const line of data.lines) {
-      const acc = await tx.get('SELECT code, name FROM accounts WHERE id = ?', [line.account_id]);
-      if (!acc) throw new Error(`الحساب غير موجود: ${line.account_id}`);
+      const acc = await tx.get('SELECT code, name FROM accounts WHERE id = ? AND branch_id = ?', [line.account_id, branchId]);
+      if (!acc) throw new Error(`الحساب غير موجود في هذا الفرع: ${line.account_id}`);
 
       await tx.run(
         'INSERT INTO journal_entry_lines (entry_id, account_id, account_code, account_name, description, debit, credit) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -872,19 +1398,21 @@ async function createJournalEntry(data) {
       );
     }
 
-    return { id: entryId, entry_number: entryNumber };
+    return { id: entryId, branch_id: branchId, entry_number: entryNumber };
   });
 }
 
 async function getJournalEntries(limit = 100) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const entries = await all(`
     SELECT j.*,
            (SELECT SUM(debit) FROM journal_entry_lines WHERE entry_id = j.id) as total_amount
     FROM journal_entries j
+    WHERE j.branch_id = ?
     ORDER BY j.entry_date DESC, j.id DESC
     LIMIT ?
-  `, [limit]);
+  `, [branchId, limit]);
 
   for (const entry of entries) {
     entry.lines = await all('SELECT * FROM journal_entry_lines WHERE entry_id = ? ORDER BY id ASC', [entry.id]);
@@ -897,8 +1425,11 @@ async function getJournalEntries(limit = 100) {
 // ----------------------------------------------------
 async function createInvoice(data) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const prefix = data.type === 'sales' ? 'INV' : 'BILL';
-  const invoiceNumber = data.invoice_number || await generateNextNumber(prefix, 'invoices', 'invoice_number');
+  const invoiceNumber = data.invoice_number
+    ? await resolveUniqueCodeInBranch('invoices', 'invoice_number', data.invoice_number, branchId, prefix)
+    : await generateNextNumber(prefix, 'invoices', 'invoice_number', branchId);
 
   let subtotal = 0;
   let taxAmount = 0;
@@ -932,8 +1463,9 @@ async function createInvoice(data) {
 
   return await withTransaction(async (tx) => {
     const invRes = await tx.run(
-      'INSERT INTO invoices (invoice_number, type, contact_id, contact_name, invoice_date, payment_method, subtotal, tax_amount, total_amount, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO invoices (branch_id, invoice_number, type, contact_id, contact_name, invoice_date, payment_method, subtotal, tax_amount, total_amount, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
+        branchId,
         invoiceNumber,
         data.type,
         data.contact_id || null,
@@ -956,23 +1488,24 @@ async function createInvoice(data) {
     }
 
     // Auto journal entry
-    const cashAcc = await tx.get("SELECT id, code, name FROM accounts WHERE code = '1101'");
-    const bankAcc = await tx.get("SELECT id, code, name FROM accounts WHERE code = '1102'");
-    const custAcc = await tx.get("SELECT id, code, name FROM accounts WHERE code = '1103'");
-    const suppAcc = await tx.get("SELECT id, code, name FROM accounts WHERE code = '2101'");
-    const salesAcc = await tx.get("SELECT id, code, name FROM accounts WHERE code = '4101'");
-    const purchaseAcc = await tx.get("SELECT id, code, name FROM accounts WHERE code = '5101'");
-    const vatOutputAcc = await tx.get("SELECT id, code, name FROM accounts WHERE code = '2102'");
-    const vatInputAcc = await tx.get("SELECT id, code, name FROM accounts WHERE code = '1104'");
+    const cashAcc = await tx.get("SELECT id, code, name FROM accounts WHERE code = '1101' AND branch_id = ?", [branchId]);
+    const bankAcc = await tx.get("SELECT id, code, name FROM accounts WHERE code = '1102' AND branch_id = ?", [branchId]);
+    const custAcc = await tx.get("SELECT id, code, name FROM accounts WHERE code = '1103' AND branch_id = ?", [branchId]);
+    const suppAcc = await tx.get("SELECT id, code, name FROM accounts WHERE code = '2101' AND branch_id = ?", [branchId]);
+    const salesAcc = await tx.get("SELECT id, code, name FROM accounts WHERE code = '4101' AND branch_id = ?", [branchId]);
+    const purchaseAcc = await tx.get("SELECT id, code, name FROM accounts WHERE code = '5101' AND branch_id = ?", [branchId]);
+    const vatOutputAcc = await tx.get("SELECT id, code, name FROM accounts WHERE code = '2102' AND branch_id = ?", [branchId]);
+    const vatInputAcc = await tx.get("SELECT id, code, name FROM accounts WHERE code = '1104' AND branch_id = ?", [branchId]);
 
-    const entryNumber = await generateNextNumber('JV', 'journal_entries', 'entry_number');
+    const entryNumber = await generateNextNumber('JV', 'journal_entries', 'entry_number', branchId, tx);
     const entryDesc = data.type === 'sales'
       ? `فاتورة مبيعات رقم ${invoiceNumber} - ${data.contact_name || 'عميل نقدي'}`
       : `فاتورة مشتريات رقم ${invoiceNumber} - ${data.contact_name || 'مورد عام'}`;
 
     const entryRes = await tx.run(
-      'INSERT INTO journal_entries (entry_number, entry_date, description, reference_type, reference_id) VALUES (?, ?, ?, ?, ?)',
+      'INSERT INTO journal_entries (branch_id, entry_number, entry_date, description, reference_type, reference_id) VALUES (?, ?, ?, ?, ?, ?)',
       [
+        branchId,
         entryNumber,
         data.invoice_date || new Date().toISOString().split('T')[0],
         entryDesc,
@@ -1012,13 +1545,14 @@ async function createInvoice(data) {
         [entryId, creditTargetAcc.id, creditTargetAcc.code, creditTargetAcc.name, entryDesc, 0, totalAmount]);
     }
 
-    return { id: invoiceId, invoice_number: invoiceNumber, journal_entry_id: entryId };
+    return { id: invoiceId, branch_id: branchId, invoice_number: invoiceNumber, journal_entry_id: entryId };
   });
 }
 
 async function getInvoices(type = 'sales', limit = 100) {
   await initSchema();
-  const invoices = await all('SELECT * FROM invoices WHERE type = ? ORDER BY invoice_date DESC, id DESC LIMIT ?', [type, limit]);
+  const branchId = await resolveBranchId();
+  const invoices = await all('SELECT * FROM invoices WHERE branch_id = ? AND type = ? ORDER BY invoice_date DESC, id DESC LIMIT ?', [branchId, type, limit]);
   for (const inv of invoices) {
     inv.items = await all('SELECT * FROM invoice_items WHERE invoice_id = ?', [inv.id]);
   }
@@ -1030,23 +1564,27 @@ async function getInvoices(type = 'sales', limit = 100) {
 // ----------------------------------------------------
 async function createVoucher(data) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const prefix = data.type === 'receipt' ? 'RV' : 'PV';
-  const voucherNumber = data.voucher_number || await generateNextNumber(prefix, 'vouchers', 'voucher_number');
+  const voucherNumber = data.voucher_number
+    ? await resolveUniqueCodeInBranch('vouchers', 'voucher_number', data.voucher_number, branchId, prefix)
+    : await generateNextNumber(prefix, 'vouchers', 'voucher_number', branchId);
   const amount = Number(data.amount);
 
   if (amount <= 0) throw new Error('مبلغ السند يجب أن يكون أكبر من صفر');
 
-  const targetAcc = await get('SELECT id, code, name FROM accounts WHERE id = ?', [data.target_account_id]);
-  if (!targetAcc) throw new Error('الحساب المستهدف غير موجود');
+  const targetAcc = await get('SELECT id, code, name FROM accounts WHERE id = ? AND branch_id = ?', [data.target_account_id, branchId]);
+  if (!targetAcc) throw new Error('الحساب المستهدف غير موجود في هذا الفرع');
 
-  const cashAcc = await get("SELECT id, code, name FROM accounts WHERE code = '1101'");
-  const bankAcc = await get("SELECT id, code, name FROM accounts WHERE code = '1102'");
+  const cashAcc = await get("SELECT id, code, name FROM accounts WHERE code = '1101' AND branch_id = ?", [branchId]);
+  const bankAcc = await get("SELECT id, code, name FROM accounts WHERE code = '1102' AND branch_id = ?", [branchId]);
   const sourceAcc = data.payment_method === 'bank' ? bankAcc : cashAcc;
 
   return await withTransaction(async (tx) => {
     const vRes = await tx.run(
-      'INSERT INTO vouchers (voucher_number, type, voucher_date, amount, payment_method, contact_id, contact_name, target_account_id, description) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO vouchers (branch_id, voucher_number, type, voucher_date, amount, payment_method, contact_id, contact_name, target_account_id, description) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
+        branchId,
         voucherNumber,
         data.type,
         data.voucher_date || new Date().toISOString().split('T')[0],
@@ -1060,12 +1598,13 @@ async function createVoucher(data) {
     );
     const voucherId = vRes.lastInsertRowid;
 
-    const entryNumber = await generateNextNumber('JV', 'journal_entries', 'entry_number');
+    const entryNumber = await generateNextNumber('JV', 'journal_entries', 'entry_number', branchId, tx);
     const entryDesc = `${data.type === 'receipt' ? 'سند قبض' : 'سند صرف'} رقم ${voucherNumber} - ${data.description || ''}`;
 
     const entryRes = await tx.run(
-      'INSERT INTO journal_entries (entry_number, entry_date, description, reference_type, reference_id) VALUES (?, ?, ?, ?, ?)',
+      'INSERT INTO journal_entries (branch_id, entry_number, entry_date, description, reference_type, reference_id) VALUES (?, ?, ?, ?, ?, ?)',
       [
+        branchId,
         entryNumber,
         data.voucher_date || new Date().toISOString().split('T')[0],
         entryDesc,
@@ -1089,20 +1628,21 @@ async function createVoucher(data) {
         [entryId, sourceAcc.id, sourceAcc.code, sourceAcc.name, entryDesc, 0, amount]);
     }
 
-    return { id: voucherId, voucher_number: voucherNumber, journal_entry_id: entryId };
+    return { id: voucherId, branch_id: branchId, voucher_number: voucherNumber, journal_entry_id: entryId };
   });
 }
 
 async function getVouchers(type = 'receipt', limit = 100) {
   await initSchema();
+  const branchId = await resolveBranchId();
   return await all(`
     SELECT v.*, a.name as target_account_name, a.code as target_account_code
     FROM vouchers v
     JOIN accounts a ON a.id = v.target_account_id
-    WHERE v.type = ?
+    WHERE v.branch_id = ? AND v.type = ?
     ORDER BY v.voucher_date DESC, v.id DESC
     LIMIT ?
-  `, [type, limit]);
+  `, [branchId, type, limit]);
 }
 
 // ----------------------------------------------------
@@ -1110,20 +1650,22 @@ async function getVouchers(type = 'receipt', limit = 100) {
 // ----------------------------------------------------
 async function getContacts(type = null) {
   await initSchema();
+  const branchId = await resolveBranchId();
   if (type) {
-    return await all('SELECT * FROM contacts WHERE type = ? ORDER BY name ASC', [type]);
+    return await all('SELECT * FROM contacts WHERE branch_id = ? AND type = ? ORDER BY name ASC', [branchId, type]);
   }
-  return await all('SELECT * FROM contacts ORDER BY name ASC');
+  return await all('SELECT * FROM contacts WHERE branch_id = ? ORDER BY name ASC', [branchId]);
 }
 
 async function createContact(data) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const opening_balance = Number(data.opening_balance || 0);
   const res = await run(
-    'INSERT INTO contacts (type, name, phone, email, tax_number, address, opening_balance) VALUES (?, ?, ?, ?, ?, ?, ?)',
-    [data.type, data.name, data.phone || '', data.email || '', data.tax_number || '', data.address || '', opening_balance]
+    'INSERT INTO contacts (branch_id, type, name, phone, email, tax_number, address, opening_balance) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    [branchId, data.type, data.name, data.phone || '', data.email || '', data.tax_number || '', data.address || '', opening_balance]
   );
-  return { id: res.lastInsertRowid, ...data, opening_balance };
+  return { id: res.lastInsertRowid, branch_id: branchId, ...data, opening_balance };
 }
 
 // ----------------------------------------------------
@@ -1131,14 +1673,17 @@ async function createContact(data) {
 // ----------------------------------------------------
 async function getTrialBalance() {
   await initSchema();
-  const accounts = await all('SELECT * FROM accounts ORDER BY code ASC');
+  const branchId = await resolveBranchId();
+  const accounts = await all('SELECT * FROM accounts WHERE branch_id = ? ORDER BY code ASC', [branchId]);
   const balances = await all(`
-    SELECT account_id,
-           SUM(debit) as total_debit,
-           SUM(credit) as total_credit
-    FROM journal_entry_lines
-    GROUP BY account_id
-  `);
+    SELECT l.account_id,
+           SUM(l.debit) as total_debit,
+           SUM(l.credit) as total_credit
+    FROM journal_entry_lines l
+    JOIN journal_entries j ON j.id = l.entry_id
+    WHERE j.branch_id = ?
+    GROUP BY l.account_id
+  `, [branchId]);
 
   const balanceMap = {};
   for (const b of balances) {
@@ -1189,16 +1734,17 @@ async function getTrialBalance() {
 
 async function getGeneralLedger(accountId, startDate = null, endDate = null) {
   await initSchema();
-  const account = await get('SELECT * FROM accounts WHERE id = ?', [accountId]);
-  if (!account) throw new Error('الحساب غير موجود');
+  const branchId = await resolveBranchId();
+  const account = await get('SELECT * FROM accounts WHERE id = ? AND branch_id = ?', [accountId, branchId]);
+  if (!account) throw new Error('الحساب غير موجود في هذا الفرع');
 
   let query = `
     SELECT l.*, j.entry_number, j.entry_date, j.description as entry_desc
     FROM journal_entry_lines l
     JOIN journal_entries j ON j.id = l.entry_id
-    WHERE l.account_id = ?
+    WHERE l.account_id = ? AND j.branch_id = ?
   `;
-  const params = [accountId];
+  const params = [accountId, branchId];
 
   if (startDate) {
     query += ' AND j.entry_date >= ?';
@@ -1235,14 +1781,17 @@ async function getGeneralLedger(accountId, startDate = null, endDate = null) {
 
 async function getIncomeStatement() {
   await initSchema();
-  const accounts = await all("SELECT * FROM accounts WHERE type IN ('revenue', 'expense') ORDER BY code ASC");
+  const branchId = await resolveBranchId();
+  const accounts = await all("SELECT * FROM accounts WHERE branch_id = ? AND type IN ('revenue', 'expense') ORDER BY code ASC", [branchId]);
   const balances = await all(`
-    SELECT account_id,
-           SUM(debit) as total_debit,
-           SUM(credit) as total_credit
-    FROM journal_entry_lines
-    GROUP BY account_id
-  `);
+    SELECT l.account_id,
+           SUM(l.debit) as total_debit,
+           SUM(l.credit) as total_credit
+    FROM journal_entry_lines l
+    JOIN journal_entries j ON j.id = l.entry_id
+    WHERE j.branch_id = ?
+    GROUP BY l.account_id
+  `, [branchId]);
 
   const balanceMap = {};
   for (const b of balances) {
@@ -1282,14 +1831,17 @@ async function getIncomeStatement() {
 
 async function getBalanceSheet() {
   await initSchema();
-  const accounts = await all("SELECT * FROM accounts WHERE type IN ('asset', 'liability', 'equity') ORDER BY code ASC");
+  const branchId = await resolveBranchId();
+  const accounts = await all("SELECT * FROM accounts WHERE branch_id = ? AND type IN ('asset', 'liability', 'equity') ORDER BY code ASC", [branchId]);
   const balances = await all(`
-    SELECT account_id,
-           SUM(debit) as total_debit,
-           SUM(credit) as total_credit
-    FROM journal_entry_lines
-    GROUP BY account_id
-  `);
+    SELECT l.account_id,
+           SUM(l.debit) as total_debit,
+           SUM(l.credit) as total_credit
+    FROM journal_entry_lines l
+    JOIN journal_entries j ON j.id = l.entry_id
+    WHERE j.branch_id = ?
+    GROUP BY l.account_id
+  `, [branchId]);
 
   const balanceMap = {};
   for (const b of balances) {
@@ -1350,42 +1902,55 @@ async function getBalanceSheet() {
 
 async function getDashboardSummary() {
   await initSchema();
+  const branchId = await resolveBranchId();
   const inc = await getIncomeStatement();
   const bal = await getBalanceSheet();
 
-  const cashAcc = await get("SELECT id FROM accounts WHERE code = '1101'");
+  const cashAcc = await get("SELECT id FROM accounts WHERE code = '1101' AND branch_id = ?", [branchId]);
   let cashBalance = 0;
   if (cashAcc) {
     const b = await get(`
-      SELECT SUM(debit) - SUM(credit) as net FROM journal_entry_lines WHERE account_id = ?
-    `, [cashAcc.id]);
+      SELECT SUM(l.debit) - SUM(l.credit) as net
+      FROM journal_entry_lines l
+      JOIN journal_entries j ON j.id = l.entry_id
+      WHERE l.account_id = ? AND j.branch_id = ?
+    `, [cashAcc.id, branchId]);
     cashBalance = Number(b?.net || 0);
   }
 
-  const bankAcc = await get("SELECT id FROM accounts WHERE code = '1102'");
+  const bankAcc = await get("SELECT id FROM accounts WHERE code = '1102' AND branch_id = ?", [branchId]);
   let bankBalance = 0;
   if (bankAcc) {
     const b = await get(`
-      SELECT SUM(debit) - SUM(credit) as net FROM journal_entry_lines WHERE account_id = ?
-    `, [bankAcc.id]);
+      SELECT SUM(l.debit) - SUM(l.credit) as net
+      FROM journal_entry_lines l
+      JOIN journal_entries j ON j.id = l.entry_id
+      WHERE l.account_id = ? AND j.branch_id = ?
+    `, [bankAcc.id, branchId]);
     bankBalance = Number(b?.net || 0);
   }
 
-  const custAcc = await get("SELECT id FROM accounts WHERE code = '1103'");
+  const custAcc = await get("SELECT id FROM accounts WHERE code = '1103' AND branch_id = ?", [branchId]);
   let receivablesBalance = 0;
   if (custAcc) {
     const b = await get(`
-      SELECT SUM(debit) - SUM(credit) as net FROM journal_entry_lines WHERE account_id = ?
-    `, [custAcc.id]);
+      SELECT SUM(l.debit) - SUM(l.credit) as net
+      FROM journal_entry_lines l
+      JOIN journal_entries j ON j.id = l.entry_id
+      WHERE l.account_id = ? AND j.branch_id = ?
+    `, [custAcc.id, branchId]);
     receivablesBalance = Number(b?.net || 0);
   }
 
-  const suppAcc = await get("SELECT id FROM accounts WHERE code = '2101'");
+  const suppAcc = await get("SELECT id FROM accounts WHERE code = '2101' AND branch_id = ?", [branchId]);
   let payablesBalance = 0;
   if (suppAcc) {
     const b = await get(`
-      SELECT SUM(credit) - SUM(debit) as net FROM journal_entry_lines WHERE account_id = ?
-    `, [suppAcc.id]);
+      SELECT SUM(l.credit) - SUM(l.debit) as net
+      FROM journal_entry_lines l
+      JOIN journal_entries j ON j.id = l.entry_id
+      WHERE l.account_id = ? AND j.branch_id = ?
+    `, [suppAcc.id, branchId]);
     payablesBalance = Number(b?.net || 0);
   }
 
@@ -1406,19 +1971,22 @@ async function getDashboardSummary() {
 // ----------------------------------------------------
 async function getPriorExtraRevenues(sheetDate) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const row = await get(`
     SELECT COALESCE(SUM(COALESCE(i.amount1, 0)), 0) as total
     FROM daily_sheet_items i
     JOIN daily_sheets s ON s.id = i.sheet_id
-    WHERE i.category IN ('extra_revenue', 'extra_revenues')
+    WHERE s.branch_id = ?
+      AND i.category IN ('extra_revenue', 'extra_revenues')
       AND s.sheet_date < ?
-  `, [sheetDate]);
+  `, [branchId, sheetDate]);
 
   return Math.round(Number(row?.total || 0) * 100) / 100;
 }
 
 async function getPriorUndepositedCash(sheetDate) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const row = await get(`
     SELECT 
       COALESCE(SUM(
@@ -1449,14 +2017,15 @@ async function getPriorUndepositedCash(sheetDate) {
       FROM daily_sheet_items
       GROUP BY sheet_id
     ) item_agg ON item_agg.sheet_id = s.id
-    WHERE s.sheet_date < ?
-  `, [sheetDate]);
+    WHERE s.branch_id = ? AND s.sheet_date < ?
+  `, [branchId, sheetDate]);
 
   return Math.round(Number(row?.total_undeposited || 0) * 100) / 100;
 }
 
 async function getCumulativeStats(sheetDate) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const row = await get(`
     SELECT
       COALESCE(SUM(CASE WHEN sheet_date <= ? THEN (sales_cash + sales_delivery + sales_visa + sales_ittihad + sales_ittihad_qr + sales_cliq + COALESCE(sales_other, 0)) ELSE 0 END), 0) as cum_sales,
@@ -1464,7 +2033,8 @@ async function getCumulativeStats(sheetDate) {
       COALESCE(SUM(sales_cash + sales_delivery + sales_visa + sales_ittihad + sales_ittihad_qr + sales_cliq + COALESCE(sales_other, 0)), 0) as year_sales,
       COALESCE(SUM(sales_items_count), 0) as year_items
     FROM daily_sheets
-  `, [sheetDate, sheetDate]);
+    WHERE branch_id = ?
+  `, [sheetDate, sheetDate, branchId]);
 
   return {
     cum_sales: Math.round(Number(row?.cum_sales || 0) * 100) / 100,
@@ -1476,8 +2046,9 @@ async function getCumulativeStats(sheetDate) {
 
 async function getDailySheet(sheetDate) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const [sheet, priorUndeposited, priorExtraRev, cumStats, cashSummary, extraRevSummary] = await Promise.all([
-    get('SELECT * FROM daily_sheets WHERE sheet_date = ?', [sheetDate]),
+    get('SELECT * FROM daily_sheets WHERE branch_id = ? AND sheet_date = ?', [branchId, sheetDate]),
     getPriorUndepositedCash(sheetDate),
     getPriorExtraRevenues(sheetDate),
     getCumulativeStats(sheetDate),
@@ -1491,6 +2062,7 @@ async function getDailySheet(sheetDate) {
     const dayName = isNaN(dateObj.getDay()) ? '' : dayNames[dateObj.getDay()];
 
     return {
+      branch_id: branchId,
       sheet_date: sheetDate,
       day_name: dayName,
       prior_undeposited_cash: priorUndeposited,
@@ -1531,7 +2103,7 @@ async function getDailySheet(sheetDate) {
 
   const [items, bankAccounts] = await Promise.all([
     all('SELECT * FROM daily_sheet_items WHERE sheet_id = ? ORDER BY id ASC', [sheet.id]),
-    all('SELECT id, name, linked_deposit_field FROM bank_accounts ORDER BY id ASC')
+    all('SELECT id, name, linked_deposit_field FROM bank_accounts WHERE branch_id = ? ORDER BY id ASC', [branchId])
   ]);
 
   const categorizedItems = {
@@ -1620,8 +2192,9 @@ async function getDailySheet(sheetDate) {
 
 async function saveDailySheet(data) {
   await initSchema();
+  const branchId = await resolveBranchId();
   return await withTransaction(async (tx) => {
-    let sheet = await tx.get('SELECT id FROM daily_sheets WHERE sheet_date = ?', [data.sheet_date]);
+    let sheet = await tx.get('SELECT id FROM daily_sheets WHERE branch_id = ? AND sheet_date = ?', [branchId, data.sheet_date]);
     let sheetId;
 
     if (sheet) {
@@ -1645,7 +2218,7 @@ async function saveDailySheet(data) {
           deposit_owner_hand_date = ?,
           notes = ?,
           updated_at = CURRENT_TIMESTAMP
-        WHERE id = ?
+        WHERE id = ? AND branch_id = ?
       `, [
         data.day_name || '',
         Number(data.sales_cash || 0),
@@ -1663,20 +2236,22 @@ async function saveDailySheet(data) {
         data.deposit_business_date || '',
         data.deposit_owner_hand_date || '',
         data.notes || '',
-        sheetId
+        sheetId,
+        branchId
       ]);
 
       await tx.run("DELETE FROM daily_sheet_items WHERE sheet_id = ? AND category NOT IN ('fixed_expense', 'fixed_expenses')", [sheetId]);
     } else {
       const res = await tx.run(`
         INSERT INTO daily_sheets (
-          sheet_date, day_name, sales_cash, sales_delivery, sales_visa,
+          branch_id, sheet_date, day_name, sales_cash, sales_delivery, sales_visa,
           sales_ittihad, sales_ittihad_qr, sales_cliq, sales_other, sales_items_count,
           deposit_personal, deposit_business, deposit_owner_hand,
           deposit_personal_date, deposit_business_date, deposit_owner_hand_date,
           notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `, [
+        branchId,
         data.sheet_date,
         data.day_name || '',
         Number(data.sales_cash || 0),
@@ -1773,7 +2348,7 @@ async function saveDailySheet(data) {
             ) {
               const targetCheckId = parseInt(String(col3 || ''), 10);
               if (Number.isInteger(targetCheckId) && targetCheckId > 0) {
-                const targetCheck = await tx.get('SELECT id FROM checks WHERE id = ?', [targetCheckId]);
+                const targetCheck = await tx.get('SELECT id FROM checks WHERE id = ? AND branch_id = ?', [targetCheckId, branchId]);
                 if (targetCheck) {
                   const payAmt = roundSupplierMoney(amount1);
                   const noteLabel = `دفعة من دفتر اليومية (${data.sheet_date}${data.day_name ? ' - ' + data.day_name : ''})${col1 ? ' — ' + String(col1).trim() : ''}`;
@@ -1823,6 +2398,7 @@ async function saveDailySheet(data) {
 
 async function getDailySheetsHistory(limit = 500) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const sheets = await all(`
     SELECT s.*,
       COALESCE(bd.bank_deposits_total, 0) as bank_deposits_total,
@@ -1834,9 +2410,10 @@ async function getDailySheetsHistory(limit = 500) {
       WHERE category IN ('bank_deposit', 'bank_deposits')
       GROUP BY sheet_id
     ) bd ON bd.sheet_id = s.id
+    WHERE s.branch_id = ?
     ORDER BY s.sheet_date DESC
     LIMIT ?
-  `, [limit]);
+  `, [branchId, limit]);
   return sheets.map(s => {
     const totalSales = Number(s.sales_cash || 0) + Number(s.sales_delivery || 0) +
       Number(s.sales_visa || 0) + Number(s.sales_ittihad || 0) +
@@ -1846,6 +2423,7 @@ async function getDailySheetsHistory(limit = 500) {
       : Number(s.deposit_personal || 0) + Number(s.deposit_business || 0) + Number(s.deposit_owner_hand || 0);
     return {
       id: s.id,
+      branch_id: s.branch_id,
       sheet_date: s.sheet_date,
       day_name: s.day_name,
       total_sales: Math.round(totalSales * 100) / 100,
@@ -1860,15 +2438,17 @@ async function getDailySheetsHistory(limit = 500) {
 
 async function clearAllDailySheets() {
   await initSchema();
+  const branchId = await resolveBranchId();
   return await withTransaction(async (tx) => {
     const linkedPayRows = await tx.all(
-      'SELECT check_id, COALESCE(SUM(amount), 0) as total_amt FROM check_payments WHERE daily_sheet_id IS NOT NULL GROUP BY check_id'
+      'SELECT check_id, COALESCE(SUM(amount), 0) as total_amt FROM check_payments WHERE daily_sheet_id IN (SELECT id FROM daily_sheets WHERE branch_id = ?) GROUP BY check_id',
+      [branchId]
     );
     if (linkedPayRows.length > 0) {
-      await tx.run('DELETE FROM check_payments WHERE daily_sheet_id IS NOT NULL');
+      await tx.run('DELETE FROM check_payments WHERE daily_sheet_id IN (SELECT id FROM daily_sheets WHERE branch_id = ?)', [branchId]);
       for (const row of linkedPayRows) {
         const cid = Number(row.check_id);
-        const chk = await tx.get('SELECT id, amount, paid_amount, status FROM checks WHERE id = ?', [cid]);
+        const chk = await tx.get('SELECT id, amount, paid_amount, status FROM checks WHERE id = ? AND branch_id = ?', [cid, branchId]);
         if (!chk) continue;
         const nextPaid = Math.max(0, roundSupplierMoney(Number(chk.paid_amount || 0) - Number(row.total_amt || 0)));
         const nextStatus = (nextPaid < roundSupplierMoney(chk.amount) && normalizeCheckStatus(chk.status) === 'collected')
@@ -1877,36 +2457,60 @@ async function clearAllDailySheets() {
         await tx.run('UPDATE checks SET paid_amount = ?, status = ? WHERE id = ?', [nextPaid, nextStatus, cid]);
       }
     }
-    await tx.run('DELETE FROM daily_sheet_items');
-    await tx.run('DELETE FROM daily_sheets');
-    return { success: true, message: 'تم تصفير جميع دفاتر اليومية بنجاح' };
+    await tx.run('DELETE FROM daily_sheet_items WHERE sheet_id IN (SELECT id FROM daily_sheets WHERE branch_id = ?)', [branchId]);
+    await tx.run('DELETE FROM daily_sheets WHERE branch_id = ?', [branchId]);
+    return { success: true, branch_id: branchId, message: 'تم تصفير جميع دفاتر اليومية للفرع النشط بنجاح' };
   });
 }
 
 // ----------------------------------------------------
 // 8. Modules (المبيعات، المصاريف، الموردون، الموظفون...)
 // ----------------------------------------------------
-async function getSalesSummary() {
+async function getSalesSummary(options = {}) {
   await initSchema();
-  const totals = await get(`
-    SELECT
-      COALESCE(SUM(sales_cash), 0) as cash,
-      COALESCE(SUM(sales_delivery), 0) as delivery,
-      COALESCE(SUM(sales_visa), 0) as visa,
-      COALESCE(SUM(sales_ittihad), 0) as ittihad,
-      COALESCE(SUM(sales_ittihad_qr), 0) as ittihad_qr,
-      COALESCE(SUM(sales_cliq), 0) as cliq,
-      COALESCE(SUM(sales_other), 0) as other,
-      COALESCE(SUM(sales_items_count), 0) as items_count
-    FROM daily_sheets
-  `);
+  const scope = getContextScope(options?.scope);
+  const isAll = scope === 'all';
+  const branchId = isAll ? null : await resolveBranchId(options?.branchId);
+
+  const totals = isAll
+    ? await get(`
+        SELECT
+          COALESCE(SUM(sales_cash), 0) as cash,
+          COALESCE(SUM(sales_delivery), 0) as delivery,
+          COALESCE(SUM(sales_visa), 0) as visa,
+          COALESCE(SUM(sales_ittihad), 0) as ittihad,
+          COALESCE(SUM(sales_ittihad_qr), 0) as ittihad_qr,
+          COALESCE(SUM(sales_cliq), 0) as cliq,
+          COALESCE(SUM(sales_other), 0) as other,
+          COALESCE(SUM(sales_items_count), 0) as items_count
+        FROM daily_sheets
+      `)
+    : await get(`
+        SELECT
+          COALESCE(SUM(sales_cash), 0) as cash,
+          COALESCE(SUM(sales_delivery), 0) as delivery,
+          COALESCE(SUM(sales_visa), 0) as visa,
+          COALESCE(SUM(sales_ittihad), 0) as ittihad,
+          COALESCE(SUM(sales_ittihad_qr), 0) as ittihad_qr,
+          COALESCE(SUM(sales_cliq), 0) as cliq,
+          COALESCE(SUM(sales_other), 0) as other,
+          COALESCE(SUM(sales_items_count), 0) as items_count
+        FROM daily_sheets
+        WHERE branch_id = ?
+      `, [branchId]);
 
   const grandTotal = Number(totals?.cash || 0) + Number(totals?.delivery || 0) + Number(totals?.visa || 0) +
     Number(totals?.ittihad || 0) + Number(totals?.ittihad_qr || 0) + Number(totals?.cliq || 0) + Number(totals?.other || 0);
 
+  const historyWhereBranch = isAll ? '' : 's.branch_id = ? AND';
+  const historyParams = isAll ? [] : [branchId];
+
   const history = await all(`
     SELECT
       s.id,
+      s.branch_id,
+      COALESCE(b.name, '') as branch_name,
+      COALESCE(b.code, '') as branch_code,
       s.sheet_date,
       s.day_name,
       COALESCE(s.sales_cash, 0) as sales_cash,
@@ -1924,7 +2528,8 @@ async function getSalesSummary() {
         WHERE sheet_id = s.id AND category = 'daily_note'
       ), '') as notes
     FROM daily_sheets s
-    WHERE (
+    LEFT JOIN branches b ON b.id = s.branch_id
+    WHERE ${historyWhereBranch} (
       COALESCE(s.sales_cash, 0) > 0
       OR COALESCE(s.sales_delivery, 0) > 0
       OR COALESCE(s.sales_visa, 0) > 0
@@ -1934,10 +2539,68 @@ async function getSalesSummary() {
       OR COALESCE(s.sales_other, 0) > 0
       OR COALESCE(s.sales_items_count, 0) > 0
     )
-    ORDER BY s.sheet_date ASC
-  `);
+    ORDER BY s.sheet_date ASC, s.branch_id ASC
+  `, historyParams);
+
+  let branchesComparison = [];
+  if (isAll) {
+    const compRows = await all(`
+      SELECT
+        b.id as branch_id,
+        b.code as branch_code,
+        b.name as branch_name,
+        b.is_active,
+        b.is_default,
+        COUNT(CASE WHEN (
+          COALESCE(s.sales_cash, 0) > 0 OR COALESCE(s.sales_delivery, 0) > 0 OR COALESCE(s.sales_visa, 0) > 0
+          OR COALESCE(s.sales_ittihad, 0) > 0 OR COALESCE(s.sales_ittihad_qr, 0) > 0 OR COALESCE(s.sales_cliq, 0) > 0
+          OR COALESCE(s.sales_other, 0) > 0 OR COALESCE(s.sales_items_count, 0) > 0
+        ) THEN 1 END) as days_count,
+        COALESCE(SUM(s.sales_cash), 0) as cash,
+        COALESCE(SUM(s.sales_delivery), 0) as delivery,
+        COALESCE(SUM(s.sales_visa), 0) as visa,
+        COALESCE(SUM(s.sales_ittihad), 0) as ittihad,
+        COALESCE(SUM(s.sales_ittihad_qr), 0) as ittihad_qr,
+        COALESCE(SUM(s.sales_cliq), 0) as cliq,
+        COALESCE(SUM(s.sales_other), 0) as other,
+        COALESCE(SUM(s.sales_items_count), 0) as items_count
+      FROM branches b
+      LEFT JOIN daily_sheets s ON s.branch_id = b.id
+      GROUP BY b.id, b.code, b.name, b.is_active, b.is_default
+      ORDER BY b.is_default DESC, b.id ASC
+    `);
+    branchesComparison = (compRows || []).map(r => {
+      const cash = Math.round(Number(r.cash || 0) * 100) / 100;
+      const delivery = Math.round(Number(r.delivery || 0) * 100) / 100;
+      const visa = Math.round(Number(r.visa || 0) * 100) / 100;
+      const ittihad = Math.round(Number(r.ittihad || 0) * 100) / 100;
+      const ittihad_qr = Math.round(Number(r.ittihad_qr || 0) * 100) / 100;
+      const cliq = Math.round(Number(r.cliq || 0) * 100) / 100;
+      const other = Math.round(Number(r.other || 0) * 100) / 100;
+      const total = Math.round((cash + delivery + visa + ittihad + ittihad_qr + cliq + other) * 100) / 100;
+      return {
+        branch_id: Number(r.branch_id),
+        branch_code: r.branch_code || '',
+        branch_name: r.branch_name || '',
+        is_active: r.is_active !== false,
+        is_default: Boolean(r.is_default),
+        days_count: Number(r.days_count || 0),
+        cash,
+        delivery,
+        visa,
+        ittihad,
+        ittihad_qr,
+        cliq,
+        other,
+        items_count: Number(r.items_count || 0),
+        grand_total: total
+      };
+    });
+  }
 
   return {
+    scope: isAll ? 'all' : 'branch',
+    branch_id: branchId,
     totals: {
       cash: Number(totals?.cash || 0),
       delivery: Number(totals?.delivery || 0),
@@ -1949,15 +2612,23 @@ async function getSalesSummary() {
       items_count: Number(totals?.items_count || 0),
       grand_total: grandTotal
     },
-    history
+    history,
+    branches_comparison: branchesComparison
   };
 }
 
-async function getExpensesSummary() {
+async function getExpensesSummary(options = {}) {
   await initSchema();
+  const scope = getContextScope(options?.scope);
+  const isAll = scope === 'all';
+  const branchId = isAll ? null : await resolveBranchId(options?.branchId);
+
   const rows = await all(`
     SELECT 
       i.id,
+      s.branch_id,
+      COALESCE(b.name, '') as branch_name,
+      COALESCE(b.code, '') as branch_code,
       s.sheet_date,
       s.day_name,
       i.category,
@@ -1969,7 +2640,8 @@ async function getExpensesSummary() {
       i.col2 as note
     FROM daily_sheet_items i
     JOIN daily_sheets s ON s.id = i.sheet_id
-    WHERE i.category IN ('internal_expense', 'internal_expenses', 'employee_advance', 'employee_advances', 'operational_expense', 'fixed_expense', 'fixed_expenses')
+    LEFT JOIN branches b ON b.id = s.branch_id
+    WHERE ${isAll ? '' : 's.branch_id = ? AND'} i.category IN ('internal_expense', 'internal_expenses', 'employee_advance', 'employee_advances', 'operational_expense', 'fixed_expense', 'fixed_expenses')
       AND COALESCE(i.amount1, 0) > 0
     ORDER BY
       s.sheet_date ASC,
@@ -1979,7 +2651,7 @@ async function getExpensesSummary() {
         ELSE 3
       END ASC,
       i.id ASC
-  `);
+  `, isAll ? [] : [branchId]);
 
   let totalOperational = 0;
   let totalFixed = 0;
@@ -2009,11 +2681,22 @@ async function getExpensesSummary() {
 
   // الترحيل التلقائي من صفحة البنوك (حركات المدين المطابقة لبنود المصاريف التشغيلية أو الثابتة)
   try {
-    const expenseDefs = await getExpenseDefinitions();
+    const defsCache = new Map();
+    const getDefsForBranch = async (bId) => {
+      const k = Number(bId || 0);
+      if (!defsCache.has(k)) {
+        defsCache.set(k, await getExpenseDefinitions(k || null));
+      }
+      return defsCache.get(k);
+    };
+
     const bankDebits = await all(`
       SELECT
         bt.id,
         bt.account_id,
+        ba.branch_id,
+        COALESCE(b.name, '') as branch_name,
+        COALESCE(b.code, '') as branch_code,
         ba.name as account_name,
         bt.tx_date,
         bt.day_name,
@@ -2023,13 +2706,15 @@ async function getExpensesSummary() {
         bt.linked_expense_category
       FROM bank_transactions bt
       JOIN bank_accounts ba ON ba.id = bt.account_id
-      WHERE COALESCE(bt.debit, 0) > 0
+      LEFT JOIN branches b ON b.id = ba.branch_id
+      WHERE ${isAll ? '' : 'ba.branch_id = ? AND'} COALESCE(bt.debit, 0) > 0
       ORDER BY bt.tx_date ASC, bt.id ASC
-    `);
+    `, isAll ? [] : [branchId]);
 
     for (const bt of bankDebits) {
       const amt = Number(bt.debit || 0);
       if (!(amt > 0)) continue;
+      const expenseDefs = await getDefsForBranch(bt.branch_id);
       const match = matchBankDebitToExpense(
         bt.debit_description || '',
         expenseDefs,
@@ -2041,6 +2726,9 @@ async function getExpensesSummary() {
       const isFixed = match.expense_type === 'fixed';
       const expRow = {
         id: 'bank_' + bt.id,
+        branch_id: bt.branch_id,
+        branch_name: bt.branch_name || '',
+        branch_code: bt.branch_code || '',
         bank_tx_id: bt.id,
         bank_account_id: bt.account_id,
         source_origin: 'bank',
@@ -2074,11 +2762,48 @@ async function getExpensesSummary() {
     console.warn('Warning merging bank debit expenses:', bankExpErr.message);
   }
 
+  let branchesComparison = [];
+  if (isAll) {
+    const allBranches = await getBranches(true);
+    const map = new Map();
+    for (const b of allBranches) {
+      map.set(Number(b.id), {
+        branch_id: Number(b.id),
+        branch_code: b.code,
+        branch_name: b.name,
+        is_active: b.is_active,
+        is_default: b.is_default,
+        operational_expenses: 0,
+        fixed_expenses: 0,
+        grand_total: 0,
+        count: 0
+      });
+    }
+    for (const item of rows) {
+      const bid = Number(item.branch_id || 0);
+      if (!map.has(bid)) continue;
+      const entry = map.get(bid);
+      const amt = Number(item.amount || 0);
+      if (item.expense_type === 'fixed') entry.fixed_expenses += amt;
+      else entry.operational_expenses += amt;
+      entry.grand_total += amt;
+      entry.count += 1;
+    }
+    branchesComparison = Array.from(map.values()).map(e => ({
+      ...e,
+      operational_expenses: Math.round(e.operational_expenses * 100) / 100,
+      fixed_expenses: Math.round(e.fixed_expenses * 100) / 100,
+      grand_total: Math.round(e.grand_total * 100) / 100
+    }));
+  }
+
   const opRounded = Math.round(totalOperational * 100) / 100;
   const fixRounded = Math.round(totalFixed * 100) / 100;
   const grandRounded = Math.round((totalOperational + totalFixed) * 100) / 100;
 
   return {
+    scope: isAll ? 'all' : 'branch',
+    branch_id: branchId,
     grand_total: grandRounded,
     categories: {
       operational_expenses: opRounded,
@@ -2093,12 +2818,14 @@ async function getExpensesSummary() {
     },
     operational_items: operationalItems,
     fixed_items: fixedItems,
-    items: rows
+    items: rows,
+    branches_comparison: branchesComparison
   };
 }
 
 async function createExpenseRecord(data) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const sheetDate = data.sheet_date || new Date().toISOString().split('T')[0];
   const expType = data.expense_type === 'fixed' ? 'fixed_expense' : 'internal_expense';
   const description = (data.description || '').trim();
@@ -2110,7 +2837,7 @@ async function createExpenseRecord(data) {
   }
 
   return await withTransaction(async (tx) => {
-    let sheet = await tx.get('SELECT id FROM daily_sheets WHERE sheet_date = ?', [sheetDate]);
+    let sheet = await tx.get('SELECT id FROM daily_sheets WHERE branch_id = ? AND sheet_date = ?', [branchId, sheetDate]);
     let sheetId;
     if (sheet) {
       sheetId = sheet.id;
@@ -2119,8 +2846,8 @@ async function createExpenseRecord(data) {
       const dayNames = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
       const dayName = isNaN(dateObj.getDay()) ? '' : dayNames[dateObj.getDay()];
       const ins = await tx.run(
-        'INSERT INTO daily_sheets (sheet_date, day_name) VALUES (?, ?)',
-        [sheetDate, dayName]
+        'INSERT INTO daily_sheets (branch_id, sheet_date, day_name) VALUES (?, ?, ?)',
+        [branchId, sheetDate, dayName]
       );
       sheetId = ins.lastInsertRowid;
     }
@@ -2129,13 +2856,17 @@ async function createExpenseRecord(data) {
       'INSERT INTO daily_sheet_items (sheet_id, category, col1, col2, amount1) VALUES (?, ?, ?, ?, ?)',
       [sheetId, expType, description, note, amount]
     );
-    return { id: res.lastInsertRowid, sheet_date: sheetDate, category: expType, description, amount, note };
+    return { id: res.lastInsertRowid, branch_id: branchId, sheet_date: sheetDate, category: expType, description, amount, note };
   });
 }
 
 async function deleteExpenseRecord(id) {
   await initSchema();
-  await run('DELETE FROM daily_sheet_items WHERE id = ?', [Number(id)]);
+  const branchId = await resolveBranchId();
+  await run(
+    'DELETE FROM daily_sheet_items WHERE id = ? AND sheet_id IN (SELECT id FROM daily_sheets WHERE branch_id = ?)',
+    [Number(id), branchId]
+  );
   return { deleted: true, id: Number(id) };
 }
 
@@ -2150,9 +2881,10 @@ function normalizeSupplierKey(name) {
 
 async function getSuppliersList() {
   await initSchema();
+  const branchId = await resolveBranchId();
   const [contacts, allInvoices, allPayments] = await Promise.all([
-    all("SELECT * FROM contacts WHERE type = 'supplier' ORDER BY name ASC"),
-    all("SELECT * FROM supplier_invoices ORDER BY invoice_date ASC, id ASC"),
+    all("SELECT * FROM contacts WHERE branch_id = ? AND type = 'supplier' ORDER BY name ASC", [branchId]),
+    all("SELECT * FROM supplier_invoices WHERE branch_id = ? ORDER BY invoice_date ASC, id ASC", [branchId]),
     all(`
       SELECT
         i.id as payment_id,
@@ -2163,11 +2895,12 @@ async function getSuppliersList() {
         s.day_name
       FROM daily_sheet_items i
       JOIN daily_sheets s ON s.id = i.sheet_id
-      WHERE i.category IN ('supplier_payment', 'supplier_payments')
+      WHERE s.branch_id = ?
+        AND i.category IN ('supplier_payment', 'supplier_payments')
         AND COALESCE(i.col2, '') IN ('', 'invoices')
         AND COALESCE(i.amount1, 0) > 0
       ORDER BY s.sheet_date ASC, i.id ASC
-    `)
+    `, [branchId])
   ]);
 
   const byKey = new Map();
@@ -2301,13 +3034,14 @@ async function getSuppliersList() {
 
 async function createSupplier(data) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const name = String(data?.name || '').trim();
   if (!name) throw new Error('اسم المورد مطلوب');
   const opening_balance = roundSupplierMoney(data?.opening_balance || 0);
-  const existing = await get("SELECT * FROM contacts WHERE type = 'supplier' AND LOWER(TRIM(name)) = LOWER(?)", [name]);
+  const existing = await get("SELECT * FROM contacts WHERE branch_id = ? AND type = 'supplier' AND LOWER(TRIM(name)) = LOWER(?)", [branchId, name]);
   if (existing) {
     if (data?.opening_balance !== undefined) {
-      await run('UPDATE contacts SET opening_balance = ? WHERE id = ? AND type = ?', [opening_balance, existing.id, 'supplier']);
+      await run('UPDATE contacts SET opening_balance = ? WHERE id = ? AND branch_id = ? AND type = ?', [opening_balance, existing.id, branchId, 'supplier']);
     }
     return { ...existing, opening_balance };
   }
@@ -2316,34 +3050,35 @@ async function createSupplier(data) {
 
 async function updateSupplier(id, data) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const numericId = Number(id);
   if (!Number.isInteger(numericId) || numericId <= 0) {
     throw new Error('معرف المورد غير صالح');
   }
-  const existing = await get("SELECT * FROM contacts WHERE id = ? AND type = 'supplier'", [numericId]);
+  const existing = await get("SELECT * FROM contacts WHERE id = ? AND branch_id = ? AND type = 'supplier'", [numericId, branchId]);
   if (!existing) {
-    throw new Error('المورد غير موجود');
+    throw new Error('المورد غير موجود في هذا الفرع');
   }
 
   if (data.opening_balance !== undefined) {
     await run(
-      'UPDATE contacts SET opening_balance = ? WHERE id = ? AND type = ?',
-      [roundSupplierMoney(data.opening_balance), numericId, 'supplier']
+      'UPDATE contacts SET opening_balance = ? WHERE id = ? AND branch_id = ? AND type = ?',
+      [roundSupplierMoney(data.opening_balance), numericId, branchId, 'supplier']
     );
   }
   if (data.name) {
     const newName = String(data.name).trim();
     if (!newName) throw new Error('اسم المورد مطلوب');
     const oldName = String(existing.name || '').trim();
-    await run('UPDATE contacts SET name = ? WHERE id = ? AND type = ?', [newName, numericId, 'supplier']);
+    await run('UPDATE contacts SET name = ? WHERE id = ? AND branch_id = ? AND type = ?', [newName, numericId, branchId, 'supplier']);
     if (oldName && oldName !== newName) {
       await run(
-        'UPDATE supplier_invoices SET supplier_name = ? WHERE supplier_id = ? OR TRIM(LOWER(supplier_name)) = TRIM(LOWER(?))',
-        [newName, numericId, oldName]
+        'UPDATE supplier_invoices SET supplier_name = ? WHERE branch_id = ? AND (supplier_id = ? OR TRIM(LOWER(supplier_name)) = TRIM(LOWER(?)))',
+        [newName, branchId, numericId, oldName]
       );
       await run(
-        "UPDATE daily_sheet_items SET col1 = ? WHERE category IN ('supplier_payment', 'supplier_payments') AND TRIM(LOWER(col1)) = TRIM(LOWER(?))",
-        [newName, oldName]
+        "UPDATE daily_sheet_items SET col1 = ? WHERE sheet_id IN (SELECT id FROM daily_sheets WHERE branch_id = ?) AND category IN ('supplier_payment', 'supplier_payments') AND TRIM(LOWER(col1)) = TRIM(LOWER(?))",
+        [newName, branchId, oldName]
       );
     }
   }
@@ -2356,16 +3091,17 @@ async function updateSupplier(id, data) {
 // ----------------------------------------------------
 async function getSupplierStatement(id, name) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const parsedId = parseInt(id, 10);
   const validId = Number.isInteger(parsedId) && parsedId > 0 ? parsedId : null;
   const cleanName = String(name || '').trim();
 
   let contact = null;
   if (validId) {
-    contact = await get("SELECT * FROM contacts WHERE id = ? AND type = 'supplier'", [validId]);
+    contact = await get("SELECT * FROM contacts WHERE id = ? AND branch_id = ? AND type = 'supplier'", [validId, branchId]);
   }
   if (!contact && cleanName) {
-    contact = await get("SELECT * FROM contacts WHERE TRIM(LOWER(name)) = TRIM(LOWER(?)) AND type = 'supplier'", [cleanName]);
+    contact = await get("SELECT * FROM contacts WHERE branch_id = ? AND TRIM(LOWER(name)) = TRIM(LOWER(?)) AND type = 'supplier'", [branchId, cleanName]);
   }
   if (!contact && cleanName) {
     contact = await createSupplier({ name: cleanName });
@@ -2375,22 +3111,22 @@ async function getSupplierStatement(id, name) {
   const supplierName = String(contact?.name || cleanName || '').trim();
   const openingBalance = roundSupplierMoney(contact?.opening_balance || 0);
 
-  // Invoices & manual entries (match by valid supplier_id OR case/space-insensitive supplier_name)
+  // Invoices & manual entries (match by valid supplier_id OR case/space-insensitive supplier_name within active branch)
   let invoices = [];
   if (supplierId && supplierName) {
     invoices = await all(
-      "SELECT * FROM supplier_invoices WHERE (supplier_id = ? OR TRIM(LOWER(supplier_name)) = TRIM(LOWER(?))) ORDER BY invoice_date ASC, id ASC",
-      [supplierId, supplierName]
+      "SELECT * FROM supplier_invoices WHERE branch_id = ? AND (supplier_id = ? OR TRIM(LOWER(supplier_name)) = TRIM(LOWER(?))) ORDER BY invoice_date ASC, id ASC",
+      [branchId, supplierId, supplierName]
     );
   } else if (supplierId) {
     invoices = await all(
-      "SELECT * FROM supplier_invoices WHERE supplier_id = ? ORDER BY invoice_date ASC, id ASC",
-      [supplierId]
+      "SELECT * FROM supplier_invoices WHERE branch_id = ? AND supplier_id = ? ORDER BY invoice_date ASC, id ASC",
+      [branchId, supplierId]
     );
   } else if (supplierName) {
     invoices = await all(
-      "SELECT * FROM supplier_invoices WHERE TRIM(LOWER(supplier_name)) = TRIM(LOWER(?)) ORDER BY invoice_date ASC, id ASC",
-      [supplierName]
+      "SELECT * FROM supplier_invoices WHERE branch_id = ? AND TRIM(LOWER(supplier_name)) = TRIM(LOWER(?)) ORDER BY invoice_date ASC, id ASC",
+      [branchId, supplierName]
     );
   }
 
@@ -2405,12 +3141,13 @@ async function getSupplierStatement(id, name) {
       s.day_name
     FROM daily_sheet_items i
     JOIN daily_sheets s ON s.id = i.sheet_id
-    WHERE i.category IN ('supplier_payment', 'supplier_payments')
+    WHERE s.branch_id = ?
+      AND i.category IN ('supplier_payment', 'supplier_payments')
       AND TRIM(LOWER(i.col1)) = TRIM(LOWER(?))
       AND COALESCE(i.col2, '') IN ('', 'invoices')
       AND COALESCE(i.amount1, 0) > 0
     ORDER BY s.sheet_date ASC, i.id ASC
-  `, [supplierName]) : [];
+  `, [branchId, supplierName]) : [];
 
   const transactions = [];
 
@@ -2508,7 +3245,7 @@ async function getSupplierStatement(id, name) {
   const netBalance = roundSupplierMoney(openingBalance + totalInvoices - totalDiscounts - totalReturns - totalPaid);
 
   // Fetch matching Checks & Promissory Notes (الشيكات والكمبيالات) for this supplier
-  const allChecksRows = supplierName ? await all("SELECT * FROM checks ORDER BY due_date ASC, id ASC") : [];
+  const allChecksRows = supplierName ? await all("SELECT * FROM checks WHERE branch_id = ? ORDER BY due_date ASC, id ASC", [branchId]) : [];
   const supplierInstruments = [];
   let instrTotalAmount = 0;
   let instrTotalPaid = 0;
@@ -2569,6 +3306,7 @@ async function getSupplierStatement(id, name) {
 
 async function createSupplierInvoice(data) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const parsedId = data?.supplier_id !== undefined && data?.supplier_id !== '' ? parseInt(data.supplier_id, 10) : NaN;
   let supplierId = Number.isInteger(parsedId) && parsedId > 0 ? parsedId : null;
   let supplierName = String(data?.supplier_name || '').trim();
@@ -2576,10 +3314,10 @@ async function createSupplierInvoice(data) {
   // Resolve supplier contact so supplier_id & supplier_name are always synced
   let contact = null;
   if (supplierId) {
-    contact = await get("SELECT * FROM contacts WHERE id = ? AND type = 'supplier'", [supplierId]);
+    contact = await get("SELECT * FROM contacts WHERE id = ? AND branch_id = ? AND type = 'supplier'", [supplierId, branchId]);
   }
   if (!contact && supplierName) {
-    contact = await get("SELECT * FROM contacts WHERE TRIM(LOWER(name)) = TRIM(LOWER(?)) AND type = 'supplier'", [supplierName]);
+    contact = await get("SELECT * FROM contacts WHERE branch_id = ? AND TRIM(LOWER(name)) = TRIM(LOWER(?)) AND type = 'supplier'", [branchId, supplierName]);
   }
   if (!contact && supplierName) {
     contact = await createSupplier({ name: supplierName });
@@ -2612,12 +3350,13 @@ async function createSupplierInvoice(data) {
   }
 
   const res = await run(
-    `INSERT INTO supplier_invoices (supplier_id, supplier_name, invoice_date, invoice_number, invoice_amount, discount_amount, return_amount, paid_amount, notes)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [supplierId, supplierName, invoiceDate, invoiceNumber, invoiceAmount, discountAmount, returnAmount, paidAmount, notes]
+    `INSERT INTO supplier_invoices (branch_id, supplier_id, supplier_name, invoice_date, invoice_number, invoice_amount, discount_amount, return_amount, paid_amount, notes)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [branchId, supplierId, supplierName, invoiceDate, invoiceNumber, invoiceAmount, discountAmount, returnAmount, paidAmount, notes]
   );
   return {
     id: res.lastInsertRowid,
+    branch_id: branchId,
     supplier_id: supplierId,
     supplier_name: supplierName,
     invoice_date: invoiceDate,
@@ -2632,11 +3371,12 @@ async function createSupplierInvoice(data) {
 
 async function deleteSupplierInvoice(id) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const numericId = parseInt(id, 10);
   if (!Number.isInteger(numericId) || numericId <= 0) {
     throw new Error('معرف الفاتورة غير صالح');
   }
-  await run("DELETE FROM supplier_invoices WHERE id = ?", [numericId]);
+  await run("DELETE FROM supplier_invoices WHERE id = ? AND branch_id = ?", [numericId, branchId]);
   return { success: true };
 }
 
@@ -2667,6 +3407,7 @@ function namesMatchArabic(nameA, nameB) {
 
 async function getSupplierPaymentTargets(supplierName) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const cleanName = String(supplierName || '').trim();
   if (!cleanName) {
     throw new Error('يرجى تحديد اسم المورد');
@@ -2674,22 +3415,24 @@ async function getSupplierPaymentTargets(supplierName) {
   const targetNorm = normalizeArabicMatchKey(cleanName);
 
   // 1. Invoices account summary (read-only lookup without creating unwanted contacts)
-  const contacts = await all("SELECT * FROM contacts WHERE type = 'supplier'");
+  const contacts = await all("SELECT * FROM contacts WHERE branch_id = ? AND type = 'supplier'", [branchId]);
   const contact = contacts.find(c => normalizeArabicMatchKey(c.name) === targetNorm) || null;
   const supplierId = contact?.id ? Number(contact.id) : null;
   const canonicalName = String(contact?.name || cleanName).trim();
   const openingBalance = roundSupplierMoney(contact?.opening_balance || 0);
 
   const [allInvoices, allDailyPayments, allChecks] = await Promise.all([
-    all("SELECT * FROM supplier_invoices ORDER BY invoice_date ASC, id ASC"),
+    all("SELECT * FROM supplier_invoices WHERE branch_id = ? ORDER BY invoice_date ASC, id ASC", [branchId]),
     all(`
       SELECT i.col1 as supplier_name, i.col2 as target_type, i.amount1 as amount
       FROM daily_sheet_items i
-      WHERE i.category IN ('supplier_payment', 'supplier_payments')
+      JOIN daily_sheets s ON s.id = i.sheet_id
+      WHERE s.branch_id = ?
+        AND i.category IN ('supplier_payment', 'supplier_payments')
         AND COALESCE(i.col2, '') IN ('', 'invoices')
         AND COALESCE(i.amount1, 0) > 0
-    `),
-    all("SELECT * FROM checks ORDER BY due_date ASC, id ASC")
+    `, [branchId]),
+    all("SELECT * FROM checks WHERE branch_id = ? ORDER BY due_date ASC, id ASC", [branchId])
   ]);
 
   let totalInvoices = 0;
@@ -2786,38 +3529,39 @@ async function getSupplierPaymentTargets(supplierName) {
 
 async function deleteSupplier(id, supplierName = '') {
   await initSchema();
+  const branchId = await resolveBranchId();
   const parsedId = parseInt(id, 10);
   const validId = Number.isInteger(parsedId) && parsedId > 0 ? parsedId : null;
   const cleanName = String(supplierName || '').trim();
 
   if (validId) {
-    const contact = await get("SELECT * FROM contacts WHERE id = ? AND type = 'supplier'", [validId]);
+    const contact = await get("SELECT * FROM contacts WHERE id = ? AND branch_id = ? AND type = 'supplier'", [validId, branchId]);
     if (contact) {
       const trimmed = String(contact.name || '').trim();
       if (trimmed) {
         await run(
-          "DELETE FROM supplier_invoices WHERE supplier_id = ? OR TRIM(LOWER(supplier_name)) = TRIM(LOWER(?))",
-          [validId, trimmed]
+          "DELETE FROM supplier_invoices WHERE branch_id = ? AND (supplier_id = ? OR TRIM(LOWER(supplier_name)) = TRIM(LOWER(?)))",
+          [branchId, validId, trimmed]
         );
         await run(
-          "DELETE FROM daily_sheet_items WHERE category IN ('supplier_payment', 'supplier_payments') AND TRIM(LOWER(col1)) = TRIM(LOWER(?))",
-          [trimmed]
+          "DELETE FROM daily_sheet_items WHERE sheet_id IN (SELECT id FROM daily_sheets WHERE branch_id = ?) AND category IN ('supplier_payment', 'supplier_payments') AND TRIM(LOWER(col1)) = TRIM(LOWER(?))",
+          [branchId, trimmed]
         );
       } else {
-        await run("DELETE FROM supplier_invoices WHERE supplier_id = ?", [validId]);
+        await run("DELETE FROM supplier_invoices WHERE branch_id = ? AND supplier_id = ?", [branchId, validId]);
       }
-      await run("DELETE FROM contacts WHERE id = ? AND type = 'supplier'", [validId]);
+      await run("DELETE FROM contacts WHERE id = ? AND branch_id = ? AND type = 'supplier'", [validId, branchId]);
       return { success: true };
     }
   }
 
   if (cleanName) {
-    await run("DELETE FROM supplier_invoices WHERE TRIM(LOWER(supplier_name)) = TRIM(LOWER(?))", [cleanName]);
+    await run("DELETE FROM supplier_invoices WHERE branch_id = ? AND TRIM(LOWER(supplier_name)) = TRIM(LOWER(?))", [branchId, cleanName]);
     await run(
-      "DELETE FROM daily_sheet_items WHERE category IN ('supplier_payment', 'supplier_payments') AND TRIM(LOWER(col1)) = TRIM(LOWER(?))",
-      [cleanName]
+      "DELETE FROM daily_sheet_items WHERE sheet_id IN (SELECT id FROM daily_sheets WHERE branch_id = ?) AND category IN ('supplier_payment', 'supplier_payments') AND TRIM(LOWER(col1)) = TRIM(LOWER(?))",
+      [branchId, cleanName]
     );
-    await run("DELETE FROM contacts WHERE type = 'supplier' AND TRIM(LOWER(name)) = TRIM(LOWER(?))", [cleanName]);
+    await run("DELETE FROM contacts WHERE branch_id = ? AND type = 'supplier' AND TRIM(LOWER(name)) = TRIM(LOWER(?))", [branchId, cleanName]);
     return { success: true };
   }
 
@@ -2826,8 +3570,15 @@ async function deleteSupplier(id, supplierName = '') {
 
 async function getEmployeesList() {
   await initSchema();
-  const emps = await all('SELECT * FROM employees ORDER BY id ASC');
-  const fileCountsRows = await all('SELECT employee_id, COUNT(*) as cnt FROM employee_files GROUP BY employee_id');
+  const branchId = await resolveBranchId();
+  const emps = await all('SELECT * FROM employees WHERE branch_id = ? ORDER BY id ASC', [branchId]);
+  const fileCountsRows = await all(`
+    SELECT ef.employee_id, COUNT(*) as cnt
+    FROM employee_files ef
+    JOIN employees e ON e.id = ef.employee_id
+    WHERE e.branch_id = ?
+    GROUP BY ef.employee_id
+  `, [branchId]);
   const fileCountsMap = new Map();
   (fileCountsRows || []).forEach(r => {
     fileCountsMap.set(Number(r.employee_id), Number(r.cnt || 0));
@@ -2838,14 +3589,16 @@ async function getEmployeesList() {
     const adv = await get(`
       SELECT SUM(i.amount1) as total_adv
       FROM daily_sheet_items i
-      WHERE i.category IN ('employee_advance', 'employee_advances') AND (i.col1 = ? OR i.col1 LIKE ?)
-    `, [e.name, `%${e.name}%`]);
+      JOIN daily_sheets s ON s.id = i.sheet_id
+      WHERE s.branch_id = ? AND i.category IN ('employee_advance', 'employee_advances') AND (i.col1 = ? OR i.col1 LIKE ?)
+    `, [branchId, e.name, `%${e.name}%`]);
 
     const sales = await get(`
       SELECT SUM(i.amount1) as total_sales
       FROM daily_sheet_items i
-      WHERE i.category IN ('employee_sale', 'employee_sales') AND (i.col1 = ? OR (i.col2 != '' AND i.col2 = ?))
-    `, [e.name, e.employee_id || '']);
+      JOIN daily_sheets s ON s.id = i.sheet_id
+      WHERE s.branch_id = ? AND i.category IN ('employee_sale', 'employee_sales') AND (i.col1 = ? OR (i.col2 != '' AND i.col2 = ?))
+    `, [branchId, e.name, e.employee_id || '']);
 
     const totalAdv = Number(adv?.total_adv || 0);
     const totalSales = Number(sales?.total_sales || 0);
@@ -2870,7 +3623,8 @@ async function getEmployeesList() {
 
 async function getAllEmployeeTransactions() {
   await initSchema();
-  const emps = await all('SELECT id, employee_id, name FROM employees ORDER BY id ASC');
+  const branchId = await resolveBranchId();
+  const emps = await all('SELECT id, employee_id, name FROM employees WHERE branch_id = ? ORDER BY id ASC', [branchId]);
   const empList = Array.isArray(emps) ? emps : [];
 
   const matchEmployee = (rawName, rawCode, isAdvance) => {
@@ -2895,10 +3649,11 @@ async function getAllEmployeeTransactions() {
     SELECT i.id, s.sheet_date as date, i.category, i.col1, i.col2, i.col3, i.col4, i.amount1 as amount
     FROM daily_sheet_items i
     JOIN daily_sheets s ON s.id = i.sheet_id
-    WHERE i.category IN ('employee_advance', 'employee_advances', 'employee_sale', 'employee_sales')
+    WHERE s.branch_id = ?
+      AND i.category IN ('employee_advance', 'employee_advances', 'employee_sale', 'employee_sales')
       AND COALESCE(i.amount1, 0) > 0
     ORDER BY s.sheet_date DESC, i.id DESC
-  `);
+  `, [branchId]);
 
   return (rows || []).map(r => {
     const isAdvance = r.category === 'employee_advance' || r.category === 'employee_advances';
@@ -3600,15 +4355,20 @@ async function deleteEmployeeFile(fileId) {
   return { success: true };
 }
 
-async function getNextEmployeeNumber() {
+async function getNextEmployeeNumber(explicitBranchId = null) {
   await initSchema();
-  const rows = await all('SELECT employee_id FROM employees');
+  const branchId = await resolveBranchId(explicitBranchId);
+  const rows = await all('SELECT employee_id FROM employees WHERE branch_id = ?', [branchId]);
   return computeNextEmployeeNumber((rows || []).map((r) => r?.employee_id));
 }
 
 async function createEmployee(data) {
   await initSchema();
-  const nextId = (data.employee_id && String(data.employee_id).trim()) || await getNextEmployeeNumber();
+  const branchId = await resolveBranchId();
+  const requestedId = data.employee_id && String(data.employee_id).trim();
+  const nextId = requestedId
+    ? await resolveUniqueCodeInBranch('employees', 'employee_id', requestedId, branchId, 'EMP')
+    : await getNextEmployeeNumber(branchId);
   const hireDate = data.current_year_start_date || data.hire_date || new Date().toISOString().split('T')[0];
   const currentYearDate = data.current_year_start_date || hireDate;
   const officialHireDate = data.official_hire_date || '';
@@ -3627,13 +4387,14 @@ async function createEmployee(data) {
 
   const res = await run(
     `INSERT INTO employees (
-      employee_id, name, job_title, phone, salary, extra_allowance,
+      branch_id, employee_id, name, job_title, phone, salary, extra_allowance,
       hire_date, current_year_start_date, official_hire_date,
       daily_working_hours, monthly_working_hours, home_address, emergency_phone, employment_status,
       termination_date, social_security_status,
       overtime_purpose_hours, social_security_salary, notes
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
+      branchId,
       nextId,
       String(data.name || '').trim(),
       data.job_title || 'موظف مبيعات',
@@ -3657,6 +4418,7 @@ async function createEmployee(data) {
   );
   return {
     id: res.lastInsertRowid,
+    branch_id: branchId,
     employee_id: nextId,
     ...data,
     name: String(data.name || '').trim(),
@@ -3786,9 +4548,10 @@ async function updateEmployee(id, data) {
   );
 
   if (existing.name && newName && existing.name !== newName) {
+    const empBranchId = Number(existing.branch_id || (await resolveBranchId()));
     await run(
-      "UPDATE daily_sheet_items SET col1 = ? WHERE col1 = ? AND category IN ('employee_advance', 'employee_advances', 'employee_sale', 'employee_sales')",
-      [newName, existing.name]
+      "UPDATE daily_sheet_items SET col1 = ? WHERE sheet_id IN (SELECT id FROM daily_sheets WHERE branch_id = ?) AND col1 = ? AND category IN ('employee_advance', 'employee_advances', 'employee_sale', 'employee_sales')",
+      [newName, empBranchId, existing.name]
     );
   }
 
@@ -3821,12 +4584,13 @@ async function updateEmployee(id, data) {
 
 async function getEmployeeStatement(empId, empName) {
   await initSchema();
+  const branchId = await resolveBranchId();
   let emp = null;
   if (empId) {
-    emp = await get('SELECT * FROM employees WHERE id = ?', [Number(empId)]);
+    emp = await get('SELECT * FROM employees WHERE id = ? AND branch_id = ?', [Number(empId), branchId]);
   }
   if (!emp && empName) {
-    emp = await get('SELECT * FROM employees WHERE name = ?', [empName]);
+    emp = await get('SELECT * FROM employees WHERE name = ? AND branch_id = ?', [empName, branchId]);
   }
   if (!emp) {
     return { employee: null, statement: { kpis: {}, transactions: [] } };
@@ -3836,17 +4600,17 @@ async function getEmployeeStatement(empId, empName) {
     SELECT i.id, s.sheet_date as date, i.col1, i.col2, i.amount1 as amount
     FROM daily_sheet_items i
     JOIN daily_sheets s ON s.id = i.sheet_id
-    WHERE i.category IN ('employee_advance', 'employee_advances') AND (i.col1 = ? OR i.col1 LIKE ?)
+    WHERE s.branch_id = ? AND i.category IN ('employee_advance', 'employee_advances') AND (i.col1 = ? OR i.col1 LIKE ?)
     ORDER BY s.sheet_date ASC, i.id ASC
-  `, [emp.name, `%${emp.name}%`]);
+  `, [branchId, emp.name, `%${emp.name}%`]);
 
   const salesRows = await all(`
     SELECT i.id, s.sheet_date as date, i.col1, i.col2, i.col3, i.amount1 as amount
     FROM daily_sheet_items i
     JOIN daily_sheets s ON s.id = i.sheet_id
-    WHERE i.category IN ('employee_sale', 'employee_sales') AND (i.col1 = ? OR (i.col2 != '' AND i.col2 = ?))
+    WHERE s.branch_id = ? AND i.category IN ('employee_sale', 'employee_sales') AND (i.col1 = ? OR (i.col2 != '' AND i.col2 = ?))
     ORDER BY s.sheet_date ASC, i.id ASC
-  `, [emp.name, emp.employee_id || '']);
+  `, [branchId, emp.name, emp.employee_id || '']);
 
   let totalSales = 0;
   let totalAdvances = 0;
@@ -3918,7 +4682,8 @@ async function deleteEmployee(id) {
 
 async function getReceivablesSummary() {
   await initSchema();
-  const contacts = await all("SELECT * FROM contacts WHERE type = 'customer' ORDER BY name ASC");
+  const branchId = await resolveBranchId();
+  const contacts = await all("SELECT * FROM contacts WHERE branch_id = ? AND type = 'customer' ORDER BY name ASC", [branchId]);
   return contacts.map(c => ({
     id: c.id,
     name: c.name,
@@ -3979,9 +4744,10 @@ function formatCheckRow(row, paymentsMap = {}) {
 
 async function getChecksList() {
   await initSchema();
+  const branchId = await resolveBranchId();
   const [rows, payments] = await Promise.all([
-    all('SELECT * FROM checks ORDER BY due_date ASC, id ASC'),
-    all('SELECT * FROM check_payments ORDER BY payment_date ASC, id ASC')
+    all('SELECT * FROM checks WHERE branch_id = ? ORDER BY due_date ASC, id ASC', [branchId]),
+    all('SELECT cp.* FROM check_payments cp JOIN checks c ON c.id = cp.check_id WHERE c.branch_id = ? ORDER BY cp.payment_date ASC, cp.id ASC', [branchId])
   ]);
 
   const paymentsMap = {};
@@ -3999,7 +4765,8 @@ async function getChecksList() {
 
 async function createCheck(data) {
   await initSchema();
-  const chkNum = String(data.check_number || '').trim() || await generateNextNumber('CHK', 'checks', 'check_number');
+  const branchId = await resolveBranchId();
+  const chkNum = String(data.check_number || '').trim() || await generateNextNumber('CHK', 'checks', 'check_number', branchId);
   const section = normalizeCheckSection(data.section);
   const status = normalizeCheckStatus(data.status);
   const partyName = String(data.party_name || '').trim();
@@ -4016,8 +4783,9 @@ async function createCheck(data) {
 
   try {
     const res = await run(
-      'INSERT INTO checks (check_number, section, type, party_name, bank_name, due_date, day_name, amount, paid_amount, status, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      'INSERT INTO checks (branch_id, check_number, section, type, party_name, bank_name, due_date, day_name, amount, paid_amount, status, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [
+        branchId,
         chkNum,
         section,
         data.type || 'outgoing',
@@ -4054,8 +4822,9 @@ async function createCheck(data) {
 
 async function updateCheck(id, data) {
   await initSchema();
-  const existing = await get('SELECT * FROM checks WHERE id = ?', [Number(id)]);
-  if (!existing) throw new Error('الشيك غير موجود');
+  const branchId = await resolveBranchId();
+  const existing = await get('SELECT * FROM checks WHERE id = ? AND branch_id = ?', [Number(id), branchId]);
+  if (!existing) throw new Error('الشيك غير موجود في هذا الفرع');
 
   const chkNum = String(data.check_number !== undefined ? data.check_number : existing.check_number).trim();
   const section = normalizeCheckSection(data.section !== undefined ? data.section : existing.section);
@@ -4127,9 +4896,10 @@ async function updateCheck(id, data) {
 
 async function addCheckPayment(checkId, data) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const cid = Number(checkId);
-  const check = await get('SELECT * FROM checks WHERE id = ?', [cid]);
-  if (!check) throw new Error('الشيك غير موجود');
+  const check = await get('SELECT * FROM checks WHERE id = ? AND branch_id = ?', [cid, branchId]);
+  if (!check) throw new Error('الشيك غير موجود في هذا الفرع');
 
   const payAmount = Math.round((Number(data.amount || 0)) * 100) / 100;
   if (!(payAmount > 0)) throw new Error('يرجى إدخال قيمة دفعة أكبر من صفر');
@@ -4161,9 +4931,10 @@ async function addCheckPayment(checkId, data) {
 
 async function deleteCheckPayment(paymentId) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const pid = Number(paymentId);
-  const payment = await get('SELECT * FROM check_payments WHERE id = ?', [pid]);
-  if (!payment) throw new Error('الدفعة غير موجودة');
+  const payment = await get('SELECT cp.* FROM check_payments cp JOIN checks c ON c.id = cp.check_id WHERE cp.id = ? AND c.branch_id = ?', [pid, branchId]);
+  if (!payment) throw new Error('الدفعة غير موجودة في هذا الفرع');
 
   const cid = Number(payment.check_id);
   const check = await get('SELECT * FROM checks WHERE id = ?', [cid]);
@@ -4184,26 +4955,31 @@ async function deleteCheckPayment(paymentId) {
 
 async function updateCheckStatus(id, status) {
   await initSchema();
-  await run('UPDATE checks SET status = ? WHERE id = ?', [normalizeCheckStatus(status), Number(id)]);
+  const branchId = await resolveBranchId();
+  await run('UPDATE checks SET status = ? WHERE id = ? AND branch_id = ?', [normalizeCheckStatus(status), Number(id), branchId]);
   return { success: true };
 }
 
 async function deleteCheck(id) {
   await initSchema();
-  await run('DELETE FROM checks WHERE id = ?', [Number(id)]);
+  const branchId = await resolveBranchId();
+  await run('DELETE FROM checks WHERE id = ? AND branch_id = ?', [Number(id), branchId]);
   return { success: true };
 }
 
 async function getPartnersList() {
   await initSchema();
-  return await all('SELECT * FROM partners ORDER BY id ASC');
+  const branchId = await resolveBranchId();
+  return await all('SELECT * FROM partners WHERE branch_id = ? ORDER BY id ASC', [branchId]);
 }
 
 async function createPartner(data) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const res = await run(
-    'INSERT INTO partners (name, share_percentage, capital, drawings, phone, notes) VALUES (?, ?, ?, ?, ?, ?)',
+    'INSERT INTO partners (branch_id, name, share_percentage, capital, drawings, phone, notes) VALUES (?, ?, ?, ?, ?, ?, ?)',
     [
+      branchId,
       data.name,
       Number(data.share_percentage || 0),
       Number(data.capital || 0),
@@ -4212,25 +4988,29 @@ async function createPartner(data) {
       data.notes || ''
     ]
   );
-  return { id: res.lastInsertRowid, ...data };
+  return { id: res.lastInsertRowid, branch_id: branchId, ...data };
 }
 
 async function deletePartner(id) {
   await initSchema();
-  await run('DELETE FROM partners WHERE id = ?', [id]);
+  const branchId = await resolveBranchId();
+  await run('DELETE FROM partners WHERE id = ? AND branch_id = ?', [id, branchId]);
   return { success: true };
 }
 
 async function getInvestmentsList() {
   await initSchema();
-  return await all('SELECT * FROM investments ORDER BY id ASC');
+  const branchId = await resolveBranchId();
+  return await all('SELECT * FROM investments WHERE branch_id = ? ORDER BY id ASC', [branchId]);
 }
 
 async function createInvestment(data) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const res = await run(
-    'INSERT INTO investments (title, category, initial_amount, current_value, returns, start_date, status, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    'INSERT INTO investments (branch_id, title, category, initial_amount, current_value, returns, start_date, status, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
     [
+      branchId,
       data.title,
       data.category || 'تطوير وتوسع',
       Number(data.initial_amount || 0),
@@ -4241,30 +5021,36 @@ async function createInvestment(data) {
       data.notes || ''
     ]
   );
-  return { id: res.lastInsertRowid, ...data };
+  return { id: res.lastInsertRowid, branch_id: branchId, ...data };
 }
 
 async function deleteInvestment(id) {
   await initSchema();
-  await run('DELETE FROM investments WHERE id = ?', [id]);
+  const branchId = await resolveBranchId();
+  await run('DELETE FROM investments WHERE id = ? AND branch_id = ?', [id, branchId]);
   return { success: true };
 }
 
 async function getImportsList() {
   await initSchema();
-  return await all('SELECT * FROM imports ORDER BY id ASC');
+  const branchId = await resolveBranchId();
+  return await all('SELECT * FROM imports WHERE branch_id = ? ORDER BY id ASC', [branchId]);
 }
 
 async function createImport(data) {
   await initSchema();
-  const shpNum = data.shipment_number || await generateNextNumber('SHP', 'imports', 'shipment_number');
+  const branchId = await resolveBranchId();
+  const shpNum = data.shipment_number
+    ? await resolveUniqueCodeInBranch('imports', 'shipment_number', data.shipment_number, branchId, 'SHP')
+    : await generateNextNumber('SHP', 'imports', 'shipment_number', branchId);
   const goodsCost = Number(data.goods_cost || 0);
   const shipCost = Number(data.shipping_customs_cost || 0);
   const totalCost = Number(data.total_cost || (goodsCost + shipCost));
 
   const res = await run(
-    'INSERT INTO imports (shipment_number, supplier_name, item_description, quantity, goods_cost, shipping_customs_cost, total_cost, arrival_date, status, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    'INSERT INTO imports (branch_id, shipment_number, supplier_name, item_description, quantity, goods_cost, shipping_customs_cost, total_cost, arrival_date, status, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     [
+      branchId,
       shpNum,
       data.supplier_name,
       data.item_description || '',
@@ -4277,19 +5063,106 @@ async function createImport(data) {
       data.notes || ''
     ]
   );
-  return { id: res.lastInsertRowid, shipment_number: shpNum, ...data };
+  return { id: res.lastInsertRowid, branch_id: branchId, shipment_number: shpNum, ...data };
 }
 
 async function deleteImport(id) {
   await initSchema();
-  await run('DELETE FROM imports WHERE id = ?', [id]);
+  const branchId = await resolveBranchId();
+  await run('DELETE FROM imports WHERE id = ? AND branch_id = ?', [id, branchId]);
   return { success: true };
 }
 
-async function getProfitLossStatement() {
+async function getProfitLossStatement(options = {}) {
   await initSchema();
-  const sales = await getSalesSummary();
+  const scope = getContextScope(options?.scope);
+
+  if (scope === 'all') {
+    const branches = await getBranches(true);
+    const branchesComparison = [];
+    let totalRevenues = 0;
+    let totalSalesChannels = 0;
+    let totalExtraRevenues = 0;
+    let totalCostOfGoods = 0;
+    let totalGrossProfit = 0;
+    let totalInternalExp = 0;
+    let totalFixedExp = 0;
+    let totalEmployeeExp = 0;
+    let totalOtherExp = 0;
+    let totalOperatingExp = 0;
+    let totalNetProfit = 0;
+    let totalItemsCount = 0;
+
+    for (const b of branches) {
+      const pl = await runWithBranchContext(b.id, 'branch', () => getProfitLossStatement({ scope: 'branch', branchId: b.id }));
+      totalRevenues += Number(pl.total_revenues || 0);
+      totalSalesChannels += Number(pl.breakdown?.sales_channels || 0);
+      totalExtraRevenues += Number(pl.breakdown?.extra_revenues || 0);
+      totalCostOfGoods += Number(pl.cost_of_goods || 0);
+      totalGrossProfit += Number(pl.gross_profit || 0);
+      totalInternalExp += Number(pl.breakdown?.internal_expenses || 0);
+      totalFixedExp += Number(pl.breakdown?.fixed_expenses || 0);
+      totalEmployeeExp += Number(pl.breakdown?.employee_expenses || 0);
+      totalOtherExp += Number(pl.breakdown?.other_expenses || 0);
+      totalOperatingExp += Number(pl.operating_expenses || 0);
+      totalNetProfit += Number(pl.net_profit || 0);
+      totalItemsCount += Number(pl.items_count || 0);
+
+      branchesComparison.push({
+        branch_id: b.id,
+        branch_code: b.code,
+        branch_name: b.name,
+        is_active: b.is_active,
+        is_default: b.is_default,
+        total_revenues: pl.total_revenues,
+        items_count: pl.items_count || 0,
+        cost_of_goods: pl.cost_of_goods,
+        gross_profit: pl.gross_profit,
+        internal_expenses: pl.breakdown?.internal_expenses || 0,
+        fixed_expenses: pl.breakdown?.fixed_expenses || 0,
+        employee_expenses: pl.breakdown?.employee_expenses || 0,
+        operating_expenses: pl.operating_expenses,
+        net_profit: pl.net_profit,
+        net_profit_margin: pl.net_profit_margin
+      });
+    }
+
+    const r2 = (v) => Math.round(Number(v || 0) * 100) / 100;
+    const revR = r2(totalRevenues);
+    const netR = r2(totalNetProfit);
+    const netMargin = revR > 0 ? Math.round((netR / revR) * 100 * 10) / 10 : 0;
+
+    return {
+      scope: 'all',
+      branch_id: null,
+      items_count: totalItemsCount,
+      total_revenues: revR,
+      cost_of_goods: r2(totalCostOfGoods),
+      gross_profit: r2(totalGrossProfit),
+      gross_margin_percent: 40,
+      operating_expenses: r2(totalOperatingExp),
+      net_profit: netR,
+      profit_margin: 40,
+      net_profit_margin: netMargin,
+      profit_margin_percent: netMargin,
+      breakdown: {
+        sales_channels: r2(totalSalesChannels),
+        extra_revenues: r2(totalExtraRevenues),
+        cash_purchases: r2(totalCostOfGoods),
+        actual_cash_purchases: 0,
+        internal_expenses: r2(totalInternalExp),
+        fixed_expenses: r2(totalFixedExp),
+        employee_expenses: r2(totalEmployeeExp),
+        other_expenses: r2(totalOtherExp)
+      },
+      branches_comparison: branchesComparison
+    };
+  }
+
+  const branchId = await resolveBranchId(options?.branchId);
+  const sales = await getSalesSummary({ scope: 'branch', branchId });
   const totalRevenues = Number(sales.totals.grand_total || 0);
+  const itemsCount = Number(sales.totals.items_count || 0);
 
   const salesCash = Number(sales.totals.cash || 0);
   const salesDelivery = Number(sales.totals.delivery || 0);
@@ -4306,8 +5179,9 @@ async function getProfitLossStatement() {
   const grossProfit = Math.round(totalRevenues * grossProfitMarginRate * 100) / 100;
   const costOfGoods = Math.round(totalRevenues * (1 - grossProfitMarginRate) * 100) / 100;
 
-  const exp = await getExpensesSummary();
+  const exp = await getExpensesSummary({ scope: 'branch', branchId });
   const internalExp = Number(exp.totals.internal_expenses || 0);
+  const fixedExp = Number(exp.totals.fixed_expenses || 0);
   const purchasesExp = Number(exp.totals.cash_purchases || 0);
 
   const emps = await getEmployeesList();
@@ -4326,6 +5200,9 @@ async function getProfitLossStatement() {
     : 0;
 
   return {
+    scope: 'branch',
+    branch_id: branchId,
+    items_count: itemsCount,
     total_revenues: Math.round(totalRevenues * 100) / 100,
     cost_of_goods: costOfGoods,
     gross_profit: grossProfit,
@@ -4341,9 +5218,11 @@ async function getProfitLossStatement() {
       cash_purchases: costOfGoods,
       actual_cash_purchases: Math.round(purchasesExp * 100) / 100,
       internal_expenses: Math.round(internalExp * 100) / 100,
+      fixed_expenses: Math.round(fixedExp * 100) / 100,
       employee_expenses: Math.round(employeeExp * 100) / 100,
       other_expenses: Math.round(otherExp * 100) / 100
-    }
+    },
+    branches_comparison: []
   };
 }
 
@@ -4375,7 +5254,9 @@ async function ensureMediaTable() {
 }
 
 async function saveMediaAsset(data) {
+  await initSchema();
   await ensureMediaTable();
+  const branchId = await resolveBranchId();
   const imageData = String(data.image_data || '');
   if (!imageData.startsWith('data:image/')) {
     throw new Error('صيغة الصورة غير صالحة؛ يجب أن تكون مضغوطة بصيغة WebP/JPEG');
@@ -4394,11 +5275,12 @@ async function saveMediaAsset(data) {
 
   const info = await run(`
     INSERT INTO media_assets (
-      entity_type, entity_id, title, mime_type,
+      branch_id, entity_type, entity_id, title, mime_type,
       original_size, compressed_size, compression_ratio,
       width, height, thumb_data, image_data
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `, [
+    branchId,
     String(data.entity_type || 'product'),
     String(data.entity_id || ''),
     String(data.title || ''),
@@ -4414,6 +5296,7 @@ async function saveMediaAsset(data) {
 
   return {
     id: info.lastInsertRowid,
+    branch_id: branchId,
     entity_type: data.entity_type || 'product',
     entity_id: data.entity_id || '',
     title: data.title || '',
@@ -4429,9 +5312,11 @@ async function saveMediaAsset(data) {
 
 // Fast list query: omits full `image_data` column to keep bandwidth & RAM minimal
 async function getMediaAssetsList({ entity_type, entity_id, limit = 100 } = {}) {
+  await initSchema();
   await ensureMediaTable();
-  const clauses = [];
-  const params = [];
+  const branchId = await resolveBranchId();
+  const clauses = ['branch_id = ?'];
+  const params = [branchId];
   if (entity_type) {
     clauses.push('entity_type = ?');
     params.push(String(entity_type));
@@ -4440,12 +5325,12 @@ async function getMediaAssetsList({ entity_type, entity_id, limit = 100 } = {}) 
     clauses.push('entity_id = ?');
     params.push(String(entity_id));
   }
-  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const whereSql = `WHERE ${clauses.join(' AND ')}`;
   params.push(Math.min(Number(limit) || 100, 500));
 
   return await all(`
     SELECT
-      id, entity_type, entity_id, title, mime_type,
+      id, branch_id, entity_type, entity_id, title, mime_type,
       original_size, compressed_size, compression_ratio,
       width, height, thumb_data, created_at
     FROM media_assets
@@ -4462,12 +5347,15 @@ async function getMediaAssetById(id) {
 
 async function deleteMediaAsset(id) {
   await ensureMediaTable();
-  await run('DELETE FROM media_assets WHERE id = ?', [Number(id)]);
+  const branchId = await resolveBranchId();
+  await run('DELETE FROM media_assets WHERE id = ? AND branch_id = ?', [Number(id), branchId]);
   return { deleted: true, id: Number(id) };
 }
 
 async function getMediaStorageStats() {
+  await initSchema();
   await ensureMediaTable();
+  const branchId = await resolveBranchId();
   const row = await get(`
     SELECT
       COUNT(*) as total_images,
@@ -4475,7 +5363,8 @@ async function getMediaStorageStats() {
       COALESCE(SUM(compressed_size), 0) as total_compressed_bytes,
       COALESCE(AVG(compression_ratio), 0) as avg_saving_percent
     FROM media_assets
-  `);
+    WHERE branch_id = ?
+  `, [branchId]);
   return {
     total_images: Number(row?.total_images || 0),
     total_original_bytes: Number(row?.total_original_bytes || 0),
@@ -4485,7 +5374,7 @@ async function getMediaStorageStats() {
 }
 
 // ----------------------------------------------------
-// App Settings (إعدادات المصاريف التشغيلية والثابتة)
+// App Settings (إعدادات المصاريف التشغيلية والثابتة - معزولة لكل فرع)
 // ----------------------------------------------------
 let settingsTableReady = false;
 async function ensureSettingsTable() {
@@ -4501,9 +5390,14 @@ async function ensureSettingsTable() {
   settingsTableReady = true;
 }
 
-async function getExpenseDefinitions() {
+async function getExpenseDefinitions(explicitBranchId = null) {
   await ensureSettingsTable();
-  const row = await get('SELECT setting_value FROM app_settings WHERE setting_key = ?', ['expense_definitions']);
+  const branchId = await resolveBranchId(explicitBranchId);
+  const defBranchId = await getDefaultBranchId();
+  let row = await get('SELECT setting_value FROM app_settings WHERE setting_key = ?', [`expense_definitions:branch:${branchId}`]);
+  if ((!row || !row.setting_value) && branchId === defBranchId) {
+    row = await get('SELECT setting_value FROM app_settings WHERE setting_key = ?', ['expense_definitions']);
+  }
   if (!row || !row.setting_value) {
     return { operational: [], fixed: [], paymentChannels: [], employees: [], suppliers: [] };
   }
@@ -4521,8 +5415,10 @@ async function getExpenseDefinitions() {
   }
 }
 
-async function saveExpenseDefinitions(data = {}) {
+async function saveExpenseDefinitions(data = {}, explicitBranchId = null) {
   await ensureSettingsTable();
+  const branchId = await resolveBranchId(explicitBranchId);
+  const defBranchId = await getDefaultBranchId();
   const payload = {
     operational: Array.isArray(data.operational) ? data.operational : [],
     fixed: Array.isArray(data.fixed) ? data.fixed : [],
@@ -4530,14 +5426,52 @@ async function saveExpenseDefinitions(data = {}) {
     employees: Array.isArray(data.employees) ? data.employees : [],
     suppliers: Array.isArray(data.suppliers) ? data.suppliers : []
   };
+  const jsonStr = JSON.stringify(payload);
   await pool.query(`
     INSERT INTO app_settings (setting_key, setting_value, updated_at)
-    VALUES ('expense_definitions', $1, CURRENT_TIMESTAMP)
+    VALUES ($1, $2, CURRENT_TIMESTAMP)
     ON CONFLICT (setting_key) DO UPDATE SET
       setting_value = EXCLUDED.setting_value,
       updated_at = CURRENT_TIMESTAMP
-  `, [JSON.stringify(payload)]);
-  return { success: true, ...payload };
+  `, [`expense_definitions:branch:${branchId}`, jsonStr]);
+
+  if (branchId === defBranchId) {
+    await pool.query(`
+      INSERT INTO app_settings (setting_key, setting_value, updated_at)
+      VALUES ('expense_definitions', $1, CURRENT_TIMESTAMP)
+      ON CONFLICT (setting_key) DO UPDATE SET
+        setting_value = EXCLUDED.setting_value,
+        updated_at = CURRENT_TIMESTAMP
+    `, [jsonStr]);
+  }
+  return { success: true, branch_id: branchId, ...payload };
+}
+
+async function getCustomSalesFieldNames(explicitBranchId = null) {
+  await ensureSettingsTable();
+  const branchId = await resolveBranchId(explicitBranchId);
+  const row = await get('SELECT setting_value FROM app_settings WHERE setting_key = ?', [`custom_sales_field_names:branch:${branchId}`]);
+  if (!row || !row.setting_value) return {};
+  try {
+    const parsed = JSON.parse(row.setting_value);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+async function saveCustomSalesFieldNames(data = {}, explicitBranchId = null) {
+  await ensureSettingsTable();
+  const branchId = await resolveBranchId(explicitBranchId);
+  const clean = data && typeof data === 'object' ? data : {};
+  await pool.query(`
+    INSERT INTO app_settings (setting_key, setting_value, updated_at)
+    VALUES ($1, $2, CURRENT_TIMESTAMP)
+    ON CONFLICT (setting_key) DO UPDATE SET
+      setting_value = EXCLUDED.setting_value,
+      updated_at = CURRENT_TIMESTAMP
+  `, [`custom_sales_field_names:branch:${branchId}`, JSON.stringify(clean)]);
+  return { success: true, branch_id: branchId, names: clean };
 }
 
 async function getCompanySettings() {
@@ -4636,6 +5570,7 @@ initSchema().catch(err => {
 // ----------------------------------------------------
 async function getCashOpeningSummary() {
   await initSchema();
+  const branchId = await resolveBranchId();
   const row = await get(`
     SELECT
       COALESCE(SUM(credit), 0) as total_credit,
@@ -4643,7 +5578,8 @@ async function getCashOpeningSummary() {
       COALESCE(SUM(credit - debit), 0) as net_balance,
       COUNT(*) as count
     FROM cash_opening_movements
-  `);
+    WHERE branch_id = ?
+  `, [branchId]);
   return {
     total_credit: Math.round(Number(row?.total_credit || 0) * 100) / 100,
     total_debit: Math.round(Number(row?.total_debit || 0) * 100) / 100,
@@ -4654,7 +5590,8 @@ async function getCashOpeningSummary() {
 
 async function getCashOpeningMovements() {
   await initSchema();
-  const rows = await all('SELECT * FROM cash_opening_movements ORDER BY movement_date ASC, id ASC');
+  const branchId = await resolveBranchId();
+  const rows = await all('SELECT * FROM cash_opening_movements WHERE branch_id = ? ORDER BY movement_date ASC, id ASC', [branchId]);
   let running = 0;
   return rows.map(r => {
     const c = Number(r.credit || 0);
@@ -4662,6 +5599,7 @@ async function getCashOpeningMovements() {
     running = Math.round((running + c - d) * 100) / 100;
     return {
       id: r.id,
+      branch_id: r.branch_id,
       movement_date: r.movement_date,
       description: r.description || '',
       credit: c,
@@ -4674,6 +5612,7 @@ async function getCashOpeningMovements() {
 
 async function addCashOpeningMovement(data) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const dateStr = data.date || data.movement_date || new Date().toISOString().split('T')[0];
   let credit = Number(data.credit || 0);
   let debit = Number(data.debit || 0);
@@ -4691,8 +5630,8 @@ async function addCashOpeningMovement(data) {
   const newBalance = Math.round((prevSummary.net_balance + credit - debit) * 100) / 100;
 
   const res = await run(
-    'INSERT INTO cash_opening_movements (movement_date, description, credit, debit, balance_after) VALUES (?, ?, ?, ?, ?)',
-    [dateStr, desc, credit, debit, newBalance]
+    'INSERT INTO cash_opening_movements (branch_id, movement_date, description, credit, debit, balance_after) VALUES (?, ?, ?, ?, ?, ?)',
+    [branchId, dateStr, desc, credit, debit, newBalance]
   );
 
   const summary = await getCashOpeningSummary();
@@ -4700,6 +5639,7 @@ async function addCashOpeningMovement(data) {
     success: true,
     movement: {
       id: res.lastInsertRowid,
+      branch_id: branchId,
       movement_date: dateStr,
       description: desc,
       credit,
@@ -4712,10 +5652,11 @@ async function addCashOpeningMovement(data) {
 
 async function deleteCashOpeningMovement(id) {
   await initSchema();
-  await run('DELETE FROM cash_opening_movements WHERE id = ?', [id]);
+  const branchId = await resolveBranchId();
+  await run('DELETE FROM cash_opening_movements WHERE id = ? AND branch_id = ?', [id, branchId]);
   const movements = await getCashOpeningMovements();
   for (const m of movements) {
-    await run('UPDATE cash_opening_movements SET balance_after = ? WHERE id = ?', [m.balance_after, m.id]);
+    await run('UPDATE cash_opening_movements SET balance_after = ? WHERE id = ? AND branch_id = ?', [m.balance_after, m.id, branchId]);
   }
   const summary = await getCashOpeningSummary();
   return { success: true, summary };
@@ -4726,6 +5667,7 @@ async function deleteCashOpeningMovement(id) {
 // ----------------------------------------------------
 async function getExtraRevenueOpeningSummary() {
   await initSchema();
+  const branchId = await resolveBranchId();
   const row = await get(`
     SELECT
       COALESCE(SUM(credit), 0) as total_credit,
@@ -4733,7 +5675,8 @@ async function getExtraRevenueOpeningSummary() {
       COALESCE(SUM(credit - debit), 0) as net_balance,
       COUNT(*) as count
     FROM extra_revenue_opening_movements
-  `);
+    WHERE branch_id = ?
+  `, [branchId]);
   return {
     total_credit: Math.round(Number(row?.total_credit || 0) * 100) / 100,
     total_debit: Math.round(Number(row?.total_debit || 0) * 100) / 100,
@@ -4744,7 +5687,8 @@ async function getExtraRevenueOpeningSummary() {
 
 async function getExtraRevenueOpeningMovements(includeDaily = true) {
   await initSchema();
-  const directMovements = await all('SELECT * FROM extra_revenue_opening_movements ORDER BY movement_date ASC, id ASC');
+  const branchId = await resolveBranchId();
+  const directMovements = await all('SELECT * FROM extra_revenue_opening_movements WHERE branch_id = ? ORDER BY movement_date ASC, id ASC', [branchId]);
 
   const allMovements = directMovements.map(r => ({
     id: r.id,
@@ -4770,10 +5714,11 @@ async function getExtraRevenueOpeningMovements(includeDaily = true) {
           i.created_at
         FROM daily_sheet_items i
         JOIN daily_sheets s ON s.id = i.sheet_id
-        WHERE i.category IN ('extra_revenue', 'extra_revenues')
+        WHERE s.branch_id = ?
+          AND i.category IN ('extra_revenue', 'extra_revenues')
           AND COALESCE(i.amount1, 0) > 0
         ORDER BY s.sheet_date ASC, i.id ASC
-      `);
+      `, [branchId]);
 
       dailyItems.forEach(item => {
         allMovements.push({
@@ -4812,6 +5757,7 @@ async function getExtraRevenueOpeningMovements(includeDaily = true) {
 
 async function addExtraRevenueOpeningMovement(data) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const dateStr = data.date || data.movement_date || new Date().toISOString().split('T')[0];
   let credit = Number(data.credit || 0);
   let debit = Number(data.debit || 0);
@@ -4829,8 +5775,8 @@ async function addExtraRevenueOpeningMovement(data) {
   const newBalance = Math.round((prevSummary.net_balance + credit - debit) * 100) / 100;
 
   const res = await run(
-    'INSERT INTO extra_revenue_opening_movements (movement_date, description, credit, debit, balance_after) VALUES (?, ?, ?, ?, ?)',
-    [dateStr, desc, credit, debit, newBalance]
+    'INSERT INTO extra_revenue_opening_movements (branch_id, movement_date, description, credit, debit, balance_after) VALUES (?, ?, ?, ?, ?, ?)',
+    [branchId, dateStr, desc, credit, debit, newBalance]
   );
 
   const summary = await getExtraRevenueOpeningSummary();
@@ -4838,6 +5784,7 @@ async function addExtraRevenueOpeningMovement(data) {
     success: true,
     movement: {
       id: res.lastInsertRowid,
+      branch_id: branchId,
       movement_date: dateStr,
       description: desc,
       credit,
@@ -4850,7 +5797,8 @@ async function addExtraRevenueOpeningMovement(data) {
 
 async function deleteExtraRevenueOpeningMovement(id) {
   await initSchema();
-  await run('DELETE FROM extra_revenue_opening_movements WHERE id = ?', [id]);
+  const branchId = await resolveBranchId();
+  await run('DELETE FROM extra_revenue_opening_movements WHERE id = ? AND branch_id = ?', [id, branchId]);
   const summary = await getExtraRevenueOpeningSummary();
   return { success: true, summary };
 }
@@ -4958,17 +5906,18 @@ function matchBankDebitToExpense(debitDesc, expenseDefs, explicitType = '', expl
   return { matched: false, expense_type: '', category_name: '', match_mode: 'none' };
 }
 
-async function ensureDefaultBankAccounts() {
+async function ensureDefaultBankAccounts(explicitBranchId = null) {
   try {
-    const row = await get('SELECT COUNT(*) as count FROM bank_accounts');
+    const branchId = await resolveBranchId(explicitBranchId);
+    const row = await get('SELECT COUNT(*) as count FROM bank_accounts WHERE branch_id = ?', [branchId]);
     if (row && parseInt(row.count, 10) > 0) return;
     await run(
-      'INSERT INTO bank_accounts (name, bank_name, account_number, opening_balance, linked_deposit_field, notes) VALUES (?, ?, ?, ?, ?, ?)',
-      ['الحساب الشخصي', 'الحساب الشخصي', '', 0, 'deposit_personal', 'مرتبط تلقائياً بإيداعات الحساب الشخصي في دفتر اليومية']
+      'INSERT INTO bank_accounts (branch_id, name, bank_name, account_number, opening_balance, linked_deposit_field, notes) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [branchId, 'الحساب الشخصي', 'الحساب الشخصي', '', 0, 'deposit_personal', 'مرتبط تلقائياً بإيداعات الحساب الشخصي في دفتر اليومية']
     );
     await run(
-      'INSERT INTO bank_accounts (name, bank_name, account_number, opening_balance, linked_deposit_field, notes) VALUES (?, ?, ?, ?, ?, ?)',
-      ['حساب المؤسسة', 'حساب المؤسسة', '', 0, 'deposit_business', 'مرتبط تلقائياً بإيداعات حساب المؤسسة في دفتر اليومية']
+      'INSERT INTO bank_accounts (branch_id, name, bank_name, account_number, opening_balance, linked_deposit_field, notes) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      [branchId, 'حساب المؤسسة', 'حساب المؤسسة', '', 0, 'deposit_business', 'مرتبط تلقائياً بإيداعات حساب المؤسسة في دفتر اليومية']
     );
   } catch (err) {
     console.warn('Bank accounts default seed note:', err.message);
@@ -4977,12 +5926,14 @@ async function ensureDefaultBankAccounts() {
 
 async function getBankAccountMovements(accountId) {
   await initSchema();
-  const account = await get('SELECT * FROM bank_accounts WHERE id = ?', [Number(accountId)]);
+  const branchId = await resolveBranchId();
+  const account = await get('SELECT * FROM bank_accounts WHERE id = ? AND branch_id = ?', [Number(accountId), branchId]);
   if (!account) return null;
 
+  const accBranchId = Number(account.branch_id || branchId);
   const [manualTxs, expenseDefs] = await Promise.all([
     all('SELECT * FROM bank_transactions WHERE account_id = ? ORDER BY tx_date ASC, id ASC', [account.id]),
-    getExpenseDefinitions()
+    getExpenseDefinitions(accBranchId)
   ]);
 
   const movements = [];
@@ -5007,8 +5958,7 @@ async function getBankAccountMovements(accountId) {
     });
   }
 
-  // 1. نقل الإيداعات تلقائياً من دفتر اليومية بحسب الحساب المحدد
-  // أ) الإيداعات الديناميكية من القائمة المنسدلة لجدول الإيداعات البنكية في دفتر اليومية
+  // 1. نقل الإيداعات تلقائياً من دفتر اليومية بحسب الحساب المحدد داخل نفس الفرع
   const isOwnerHandAccount = String(account.linked_deposit_field || '').trim() === 'deposit_owner_hand';
   const dynamicDepositRows = await all(`
     SELECT
@@ -5021,7 +5971,8 @@ async function getBankAccountMovements(accountId) {
       s.day_name
     FROM daily_sheet_items i
     INNER JOIN daily_sheets s ON s.id = i.sheet_id
-    WHERE i.category IN ('bank_deposit', 'bank_deposits')
+    WHERE s.branch_id = ?
+      AND i.category IN ('bank_deposit', 'bank_deposits')
       AND COALESCE(i.amount1, 0) > 0
       AND (
         TRIM(COALESCE(i.col3, '')) = ?
@@ -5029,7 +5980,7 @@ async function getBankAccountMovements(accountId) {
         OR (? = 1 AND TRIM(COALESCE(i.col3, '')) = 'owner_hand')
       )
     ORDER BY COALESCE(NULLIF(TRIM(i.col2), ''), s.sheet_date) ASC, i.id ASC
-  `, [`bank:${account.id}`, String(account.name || '').trim(), isOwnerHandAccount ? 1 : 0]);
+  `, [accBranchId, `bank:${account.id}`, String(account.name || '').trim(), isOwnerHandAccount ? 1 : 0]);
 
   const dynamicSheetIds = new Set();
   for (const d of dynamicDepositRows) {
@@ -5071,9 +6022,9 @@ async function getBankAccountMovements(accountId) {
         COALESCE(s.${linkMeta.col}, 0) as amount,
         (SELECT COUNT(*) FROM daily_sheet_items dsi WHERE dsi.sheet_id = s.id AND dsi.category IN ('bank_deposit', 'bank_deposits')) as has_dynamic_deposits
       FROM daily_sheets s
-      WHERE COALESCE(s.${linkMeta.col}, 0) > 0
+      WHERE s.branch_id = ? AND COALESCE(s.${linkMeta.col}, 0) > 0
       ORDER BY ${dateExpr} ASC, s.id ASC
-    `);
+    `, [accBranchId]);
 
     for (const d of depositRows) {
       if (isLegacyDepositField && (Number(d.has_dynamic_deposits || 0) > 0 || dynamicSheetIds.has(d.sheet_date))) {
@@ -5174,21 +6125,25 @@ async function getBankAccountMovements(accountId) {
 
 async function getBankAccounts() {
   await initSchema();
-  await ensureDefaultBankAccounts();
-  const accounts = await all('SELECT * FROM bank_accounts ORDER BY id ASC');
+  const branchId = await resolveBranchId();
+  await ensureDefaultBankAccounts(branchId);
+  const accounts = await all('SELECT * FROM bank_accounts WHERE branch_id = ? ORDER BY id ASC', [branchId]);
   const results = [];
   for (const acc of accounts) {
     const details = await getBankAccountMovements(acc.id);
-    results.push({
-      ...details.account,
-      ...details.summary
-    });
+    if (details) {
+      results.push({
+        ...details.account,
+        ...details.summary
+      });
+    }
   }
   return results;
 }
 
 async function createBankAccount(data) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const name = String(data?.name || '').trim();
   if (!name) throw new Error('اسم الحساب البنكي مطلوب');
   const bankName = String(data?.bank_name || '').trim();
@@ -5200,16 +6155,17 @@ async function createBankAccount(data) {
   const notes = String(data?.notes || '').trim();
 
   const res = await run(
-    'INSERT INTO bank_accounts (name, bank_name, account_number, opening_balance, linked_deposit_field, notes) VALUES (?, ?, ?, ?, ?, ?)',
-    [name, bankName, accountNumber, openingBalance, linkedField, notes]
+    'INSERT INTO bank_accounts (branch_id, name, bank_name, account_number, opening_balance, linked_deposit_field, notes) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    [branchId, name, bankName, accountNumber, openingBalance, linkedField, notes]
   );
   return await getBankAccountMovements(res.lastInsertRowid);
 }
 
 async function updateBankAccount(id, data) {
   await initSchema();
-  const existing = await get('SELECT * FROM bank_accounts WHERE id = ?', [Number(id)]);
-  if (!existing) throw new Error('الحساب البنكي غير موجود');
+  const branchId = await resolveBranchId();
+  const existing = await get('SELECT * FROM bank_accounts WHERE id = ? AND branch_id = ?', [Number(id), branchId]);
+  if (!existing) throw new Error('الحساب البنكي غير موجود في هذا الفرع');
 
   const name = data?.name !== undefined ? String(data.name).trim() : existing.name;
   if (!name) throw new Error('اسم الحساب البنكي مطلوب');
@@ -5223,22 +6179,24 @@ async function updateBankAccount(id, data) {
   const notes = data?.notes !== undefined ? String(data.notes).trim() : (existing.notes || '');
 
   await run(
-    'UPDATE bank_accounts SET name = ?, bank_name = ?, account_number = ?, opening_balance = ?, linked_deposit_field = ?, notes = ? WHERE id = ?',
-    [name, bankName, accountNumber, openingBalance, linkedField, notes, Number(id)]
+    'UPDATE bank_accounts SET name = ?, bank_name = ?, account_number = ?, opening_balance = ?, linked_deposit_field = ?, notes = ? WHERE id = ? AND branch_id = ?',
+    [name, bankName, accountNumber, openingBalance, linkedField, notes, Number(id), branchId]
   );
   return await getBankAccountMovements(Number(id));
 }
 
 async function deleteBankAccount(id) {
   await initSchema();
-  await run('DELETE FROM bank_accounts WHERE id = ?', [Number(id)]);
+  const branchId = await resolveBranchId();
+  await run('DELETE FROM bank_accounts WHERE id = ? AND branch_id = ?', [Number(id), branchId]);
   return { success: true, id: Number(id) };
 }
 
 async function addBankTransaction(accountId, data) {
   await initSchema();
-  const acc = await get('SELECT * FROM bank_accounts WHERE id = ?', [Number(accountId)]);
-  if (!acc) throw new Error('الحساب البنكي غير موجود');
+  const branchId = await resolveBranchId();
+  const acc = await get('SELECT * FROM bank_accounts WHERE id = ? AND branch_id = ?', [Number(accountId), branchId]);
+  if (!acc) throw new Error('الحساب البنكي غير موجود في هذا الفرع');
 
   const txDate = String(data?.tx_date || '').trim() || new Date().toISOString().split('T')[0];
   const dayName = String(data?.day_name || '').trim() || getArabicDayName(txDate);
@@ -5255,7 +6213,7 @@ async function addBankTransaction(accountId, data) {
   let linkedExpCat = String(data?.linked_expense_category || '').trim();
 
   if (debit > 0 && (!linkedExpType || !linkedExpCat)) {
-    const expenseDefs = await getExpenseDefinitions();
+    const expenseDefs = await getExpenseDefinitions(Number(acc.branch_id || branchId));
     const autoMatch = matchBankDebitToExpense(debitDesc, expenseDefs);
     if (autoMatch.matched) {
       linkedExpType = autoMatch.expense_type;
@@ -5284,8 +6242,14 @@ async function addBankTransaction(accountId, data) {
 
 async function deleteBankTransaction(txId) {
   await initSchema();
-  const tx = await get('SELECT account_id FROM bank_transactions WHERE id = ?', [Number(txId)]);
-  await run('DELETE FROM bank_transactions WHERE id = ?', [Number(txId)]);
+  const branchId = await resolveBranchId();
+  const tx = await get(
+    'SELECT bt.account_id FROM bank_transactions bt JOIN bank_accounts ba ON ba.id = bt.account_id WHERE bt.id = ? AND ba.branch_id = ?',
+    [Number(txId), branchId]
+  );
+  if (tx) {
+    await run('DELETE FROM bank_transactions WHERE id = ?', [Number(txId)]);
+  }
   return { success: true, id: Number(txId), account_id: tx?.account_id || null };
 }
 
@@ -5294,14 +6258,15 @@ async function deleteBankTransaction(txId) {
 // ----------------------------------------------------
 async function getSoldItemsLedger() {
   await initSchema();
+  const branchId = await resolveBranchId();
   const [manualRows, dailyRows] = await Promise.all([
-    all('SELECT * FROM sold_items_movements ORDER BY movement_date ASC, id ASC'),
+    all('SELECT * FROM sold_items_movements WHERE branch_id = ? ORDER BY movement_date ASC, id ASC', [branchId]),
     all(`
       SELECT id, sheet_date, day_name, COALESCE(sales_items_count, 0) as items_count
       FROM daily_sheets
-      WHERE COALESCE(sales_items_count, 0) > 0
+      WHERE branch_id = ? AND COALESCE(sales_items_count, 0) > 0
       ORDER BY sheet_date ASC, id ASC
-    `)
+    `, [branchId])
   ]);
 
   const rows = [];
@@ -5389,6 +6354,7 @@ async function getSoldItemsLedger() {
 
 async function addSoldItemsMovement(data) {
   await initSchema();
+  const branchId = await resolveBranchId();
   const dateStr = String(data?.movement_date || '').trim() || new Date().toISOString().split('T')[0];
   const dayName = String(data?.day_name || '').trim() || getArabicDayName(dateStr);
   const openingBal = Number(data?.opening_balance || 0);
@@ -5410,24 +6376,37 @@ async function addSoldItemsMovement(data) {
 
   const res = await run(
     `INSERT INTO sold_items_movements (
-      movement_date, day_name, opening_balance, credit, credit_description, debit, debit_description
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    [dateStr, dayName, openingBal, credit, creditDesc, debit, debitDesc]
+      branch_id, movement_date, day_name, opening_balance, credit, credit_description, debit, debit_description
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [branchId, dateStr, dayName, openingBal, credit, creditDesc, debit, debitDesc]
   );
 
   const ledger = await getSoldItemsLedger();
-  return { success: true, id: res.lastInsertRowid, ...ledger };
+  return { success: true, id: res.lastInsertRowid, branch_id: branchId, ...ledger };
 }
 
 async function deleteSoldItemsMovement(id) {
   await initSchema();
-  await run('DELETE FROM sold_items_movements WHERE id = ?', [Number(id)]);
+  const branchId = await resolveBranchId();
+  await run('DELETE FROM sold_items_movements WHERE id = ? AND branch_id = ?', [Number(id), branchId]);
   const ledger = await getSoldItemsLedger();
   return { success: true, id: Number(id), ...ledger };
 }
 
 const db = {
   pool,
+  runWithBranchContext,
+  getDefaultBranchId,
+  resolveBranchId,
+  resolveUniqueCodeInBranch,
+  getBranches,
+  getBranchById,
+  createBranch,
+  updateBranch,
+  toggleBranchStatus,
+  deleteBranch,
+  getCustomSalesFieldNames,
+  saveCustomSalesFieldNames,
   getAccounts,
   createAccount,
   createJournalEntry,
@@ -5538,5 +6517,5 @@ const db = {
   deleteSoldItemsMovement
 };
 
-export { pool, initSchema, withTransaction };
+export { pool, initSchema, withTransaction, runWithBranchContext, resolveBranchId, getDefaultBranchId };
 export default db;

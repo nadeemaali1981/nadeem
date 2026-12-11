@@ -6,6 +6,7 @@ import {
   formatAmmanShortTime12Ar,
   formatSecondsHoursMinutesAr
 } from '@/lib/ammanTime';
+import { BRANCH_CHANGED_EVENT } from '@/lib/branchClient';
 import {
   broadcastAttendanceUpdated,
   broadcastCompanySettingsUpdated,
@@ -199,6 +200,14 @@ export default function AttendanceSettingsPanel() {
   useEffect(() => {
     loadOverview(false);
     const onOpened = () => loadOverview(true);
+    const onBranchChanged = () => {
+      dirtyEmpIdsRef.current.clear();
+      setDevices([]);
+      setEarlyRequests([]);
+      setEmployees([]);
+      setTodayLogs([]);
+      loadOverview(false, true);
+    };
     const onCompanyUpdated = (ev: any) => {
       const nextName = ev?.detail?.company_name;
       if (nextName) {
@@ -206,6 +215,7 @@ export default function AttendanceSettingsPanel() {
       }
     };
     window.addEventListener('attendance-settings-opened', onOpened);
+    window.addEventListener(BRANCH_CHANGED_EVENT, onBranchChanged);
     window.addEventListener('company-settings-updated', onCompanyUpdated as EventListener);
 
     let compCh: BroadcastChannel | null = null;
@@ -241,6 +251,7 @@ export default function AttendanceSettingsPanel() {
 
     return () => {
       window.removeEventListener('attendance-settings-opened', onOpened);
+      window.removeEventListener(BRANCH_CHANGED_EVENT, onBranchChanged);
       window.removeEventListener('company-settings-updated', onCompanyUpdated as EventListener);
       window.removeEventListener('storage', onCompStorage);
       try {

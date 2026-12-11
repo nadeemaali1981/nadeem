@@ -1,4 +1,6 @@
 // @ts-nocheck
+import { branchStorageKey } from '@/lib/branchClient';
+
 export function mountDailyController() {
   if (typeof window === 'undefined') return;
   if ((window as any).__mountDailyController_loaded) return;
@@ -129,6 +131,26 @@ function initDailyJournal() {
   });
 }
 window.initDailyJournal = initDailyJournal;
+
+// Reset cached daily-journal branch state immediately on branch switch
+(window as any).resetDailyBranchState = function() {
+  if (autoSaveTimer) {
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
+  }
+  dailyBankAccountsCache = [];
+  (window as any).erpSuppliersPageNames = null;
+  (window as any).erpEmployeesPageNames = null;
+  (window as any).erpEmployeesPageRecords = null;
+  (window as any).__fetchingSuppliers = false;
+  (window as any).__fetchingEmployees = false;
+};
+
+(window as any).reloadDailyJournalForBranch = async function() {
+  if (!document.getElementById('sheetDateInput')) return;
+  await loadDailyBankAccounts(false);
+  await loadSheet(state.date);
+};
 
 if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', initDailyJournal);
@@ -770,7 +792,7 @@ window.checkDepositSlipBadges = checkDepositSlipBadges;
 // Render Internal Expenses Table (تصنيف المصروف، التصنيف الرئيسي، بيان المصروف من إعدادات المصاريف، القيمة)
 function getConfiguredExpenseRowsByType(typeLabel) {
   try {
-    const raw = localStorage.getItem('erp_expense_settings_v1');
+    const raw = localStorage.getItem(branchStorageKey('erp_expense_settings_v1'));
     if (raw) {
       const parsed = JSON.parse(raw);
       const list = typeLabel === 'المصاريف الثابتة' ? (parsed.fixed || []) : (parsed.operational || []);
@@ -907,7 +929,7 @@ window.onInternalExpenseDescriptionChange = onInternalExpenseDescriptionChange;
 
 function getConfiguredPaymentChannels() {
   try {
-    const raw = localStorage.getItem('erp_expense_settings_v1');
+    const raw = localStorage.getItem(branchStorageKey('erp_expense_settings_v1'));
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed.paymentChannels)) {
@@ -999,7 +1021,7 @@ function getConfiguredEmployeeNames() {
       : null;
     let source = fromWindow;
     if (!source) {
-      const rawCache = localStorage.getItem('erp_employees_page_names_v1');
+      const rawCache = localStorage.getItem(branchStorageKey('erp_employees_page_names_v1'));
       if (rawCache) {
         const parsedCache = JSON.parse(rawCache);
         if (Array.isArray(parsedCache)) source = parsedCache;
@@ -1158,7 +1180,7 @@ function getConfiguredSuppliers() {
       : null;
     let source = fromWindow;
     if (!source || source.length === 0) {
-      const rawCache = localStorage.getItem('erp_suppliers_page_names_v1');
+      const rawCache = localStorage.getItem(branchStorageKey('erp_suppliers_page_names_v1'));
       if (rawCache) {
         const parsedCache = JSON.parse(rawCache);
         if (Array.isArray(parsedCache) && parsedCache.length > 0) source = parsedCache;
@@ -1185,7 +1207,7 @@ function getConfiguredSuppliers() {
           if (Array.isArray(data) && data.length > 0) {
             const names = Array.from(new Set(data.map(s => String(s?.name || '').trim()).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'ar'));
             (window as any).erpSuppliersPageNames = names;
-            localStorage.setItem('erp_suppliers_page_names_v1', JSON.stringify(names));
+            localStorage.setItem(branchStorageKey('erp_suppliers_page_names_v1'), JSON.stringify(names));
             if (typeof renderSupplierPaymentsTable === 'function') {
               renderSupplierPaymentsTable();
             }
@@ -1197,7 +1219,7 @@ function getConfiguredSuppliers() {
     }
 
     // Fallback to legacy settings if any
-    const raw = localStorage.getItem('erp_expense_settings_v1');
+    const raw = localStorage.getItem(branchStorageKey('erp_expense_settings_v1'));
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed?.suppliers)) {
@@ -1650,7 +1672,7 @@ function getConfiguredEmployeeRecords() {
       ? (window as any).erpEmployeesPageRecords
       : null;
     if (!source) {
-      const raw = localStorage.getItem('erp_employees_page_records_v1');
+      const raw = localStorage.getItem(branchStorageKey('erp_employees_page_records_v1'));
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) source = parsed;

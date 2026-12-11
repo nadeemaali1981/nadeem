@@ -538,6 +538,9 @@ export default function EmployeeAttendancePage() {
       setNowMs(Date.now() + serverOffsetMsRef.current);
     }
     if (data.ammanDate) setAmmanDate(data.ammanDate);
+    if (data.branch_name || data.shop_name) {
+      setCompanyName(String(data.branch_name || data.shop_name));
+    }
     if (typeof data.require_qr_for_lunch_depart === 'boolean') {
       setRequireQrForLunchDepart(data.require_qr_for_lunch_depart);
     }

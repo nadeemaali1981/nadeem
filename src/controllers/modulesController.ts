@@ -7,6 +7,11 @@ import {
   COMPANY_SETTINGS_STORAGE_EVENT_KEY
 } from '../lib/terminalSync';
 import { getAmmanYearNumber } from '../lib/ammanTime';
+import {
+  applyActiveBranchBranding,
+  branchStorageKey,
+  getActiveBranch
+} from '../lib/branchClient';
 
 export function mountModulesController() {
   if (typeof window === 'undefined') return;
@@ -23,8 +28,22 @@ const modulesState = {
   activeTab: 'daily'
 };
 
-// Cache for Sales Data
+// Cache for Sales Data & Multi-Branch Report Scopes
 let salesDataCache = [];
+let salesReportScope: 'branch' | 'all' = 'branch';
+let expensesReportScope: 'branch' | 'all' = 'branch';
+let profitLossReportScope: 'branch' | 'all' = 'branch';
+
+function updateScopeToggleButtons(branchBtnId: string, allBtnId: string, scope: 'branch' | 'all') {
+  const bBtn = document.getElementById(branchBtnId);
+  const aBtn = document.getElementById(allBtnId);
+  if (bBtn) {
+    bBtn.className = scope === 'branch' ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm';
+  }
+  if (aBtn) {
+    aBtn.className = scope === 'all' ? 'btn btn-primary btn-sm' : 'btn btn-secondary btn-sm';
+  }
+}
 
 function formatCurrency(val) {
   const num = parseFloat(val) || 0;
@@ -99,20 +118,26 @@ function applyCompanySystemSettings(input?: any, forceOverwriteInputs = false) {
     localStorage.setItem(COMPANY_SETTINGS_LOCAL_KEY, JSON.stringify(s));
   } catch {}
 
-  // 1. Document title
+  // 1. Document title & Active Branch Branding (active branch name takes precedence in header/print)
+  const activeBranch = getActiveBranch();
+  const displayTitle = activeBranch?.name ? activeBranch.name : s.company_name;
   try {
-    document.title = `${s.company_name} - نظام ERP لإدارة الحسابات ودفتر اليومية`;
+    document.title = `${displayTitle} - نظام ERP لإدارة الحسابات ودفتر اليومية`;
   } catch {}
 
   // 2. Main Header, Print Header & Any Linked Company Name Elements
   const headerNameEl = document.getElementById('headerCompanyName');
-  if (headerNameEl) headerNameEl.textContent = s.company_name;
+  if (headerNameEl) headerNameEl.textContent = displayTitle;
 
   const printTitleEl = document.getElementById('printCompanyTitle');
-  if (printTitleEl) printTitleEl.textContent = s.company_name;
+  if (printTitleEl) printTitleEl.textContent = displayTitle;
+
+  if (activeBranch) {
+    applyActiveBranchBranding(activeBranch);
+  }
 
   document.querySelectorAll('.erp-company-name').forEach((el) => {
-    el.textContent = s.company_name;
+    el.textContent = displayTitle;
   });
 
   // 3. Settings Form Inputs
@@ -287,16 +312,86 @@ try {
   });
 } catch {}
 
-// 1. Sales Module (جدول وفلاتر وتحليلات المبيعات)
+// 1. Sales Module (جدول وفلاتر وتحليلات المبيعات + ملخص مجمّع لكل الفروع)
+(window as any).setSalesReportScope = function(scope: 'branch' | 'all') {
+  salesReportScope = scope === 'all' ? 'all' : 'branch';
+  updateScopeToggleButtons('btnSalesScopeBranch', 'btnSalesScopeAll', salesReportScope);
+  loadSalesTab();
+};
+
+function renderSalesBranchesComparison(rows: any[]) {
+  const card = document.getElementById('salesBranchesComparisonCard');
+  const tbody = document.getElementById('salesBranchesComparisonBody');
+  const tfoot = document.getElementById('salesBranchesComparisonFoot');
+  const pill = document.getElementById('salesBranchesComparisonPill');
+  if (!card || !tbody || !tfoot) return;
+
+  if (salesReportScope !== 'all' || !Array.isArray(rows) || rows.length === 0) {
+    card.style.display = 'none';
+    return;
+  }
+
+  card.style.display = 'block';
+  if (pill) pill.textContent = `${rows.length} فروع`;
+
+  let totDays = 0, totCash = 0, totDel = 0, totVisa = 0, totItt = 0, totQr = 0, totCliq = 0, totItems = 0, totGrand = 0;
+
+  tbody.innerHTML = rows.map((b: any) => {
+    const delCombined = Math.round(((Number(b.delivery) || 0) + (Number(b.other) || 0)) * 100) / 100;
+    totDays += Number(b.days_count || 0);
+    totCash += Number(b.cash || 0);
+    totDel += delCombined;
+    totVisa += Number(b.visa || 0);
+    totItt += Number(b.ittihad || 0);
+    totQr += Number(b.ittihad_qr || 0);
+    totCliq += Number(b.cliq || 0);
+    totItems += Number(b.items_count || 0);
+    totGrand += Number(b.grand_total || 0);
+    const statusBadge = b.is_active === false ? ' <span style="font-size:0.7rem;color:#991b1b;">(معطّل)</span>' : '';
+    return `
+      <tr>
+        <td style="text-align:right; font-weight:800; color:#1e3a8a;">${escapeHtml(b.branch_name)} <span style="font-size:0.74rem; color:#64748b;">(${escapeHtml(b.branch_code)})</span>${statusBadge}</td>
+        <td style="text-align:center; font-weight:700;">${Number(b.days_count || 0)}</td>
+        <td style="text-align:center;">${formatCurrency(b.cash)}</td>
+        <td style="text-align:center;">${formatCurrency(delCombined)}</td>
+        <td style="text-align:center;">${formatCurrency(b.visa)}</td>
+        <td style="text-align:center;">${formatCurrency(b.ittihad)}</td>
+        <td style="text-align:center;">${formatCurrency(b.ittihad_qr)}</td>
+        <td style="text-align:center;">${formatCurrency(b.cliq)}</td>
+        <td style="text-align:center; font-weight:700; color:#b45309;">${Number(b.items_count || 0).toLocaleString()}</td>
+        <td style="text-align:center; font-weight:900; color:#1e3a5f; background:#eef3f9;">${formatCurrency(b.grand_total)}</td>
+      </tr>
+    `;
+  }).join('');
+
+  tfoot.innerHTML = `
+    <tr>
+      <td style="text-align:right;">الإجمالي العام لكل الفروع</td>
+      <td style="text-align:center;">${totDays}</td>
+      <td style="text-align:center;">${formatCurrency(totCash)}</td>
+      <td style="text-align:center;">${formatCurrency(totDel)}</td>
+      <td style="text-align:center;">${formatCurrency(totVisa)}</td>
+      <td style="text-align:center;">${formatCurrency(totItt)}</td>
+      <td style="text-align:center;">${formatCurrency(totQr)}</td>
+      <td style="text-align:center;">${formatCurrency(totCliq)}</td>
+      <td style="text-align:center; color:#b45309;">${totItems.toLocaleString()}</td>
+      <td style="text-align:center; color:#047857; font-size:0.92rem;">${formatCurrency(totGrand)}</td>
+    </tr>
+  `;
+}
+
 async function loadSalesTab() {
+  updateScopeToggleButtons('btnSalesScopeBranch', 'btnSalesScopeAll', salesReportScope);
   const tbody = document.getElementById('salesHistoryBody');
   if (tbody && salesDataCache.length === 0) {
     tbody.innerHTML = '<tr><td colspan="11" style="text-align:center; padding:1.5rem; color:#64748b;">جاري تحميل سجل المبيعات...</td></tr>';
   }
   try {
-    const res = await fetch('/api/modules/sales-summary');
+    const url = salesReportScope === 'all' ? '/api/modules/sales-summary?scope=all' : '/api/modules/sales-summary';
+    const res = await fetch(url);
     const data = await res.json();
     salesDataCache = Array.isArray(data.history) ? data.history : [];
+    renderSalesBranchesComparison(data.branches_comparison || []);
     window.applyCustomFieldNames();
     applySalesFilters();
   } catch (err) {
@@ -471,13 +566,17 @@ window.applySalesFilters = function() {
       ? `title="توصيل: ${formatCurrency(cDelivery)} + توصيل محوّل كليك: ${formatCurrency(cOther)}"`
       : '';
 
+    const branchPillHtml = salesReportScope === 'all' && r.branch_name
+      ? `<div style="font-size:0.7rem; color:#1d4ed8; font-weight:800; margin-top:2px;">🏢 ${escapeHtml(r.branch_name)}</div>`
+      : '';
     rowsHtml += `
       <tr>
-        <td style="font-weight: 700; color: #1e293b;">${r.day_name || '-'}</td>
+        <td style="font-weight: 700; color: #1e293b;">${r.day_name || '-'}${branchPillHtml}</td>
         <td style="white-space: nowrap;">
-          <a href="javascript:void(0)" onclick="selectHistoryDay('${r.sheet_date}'); switchTab('daily');" style="color: #2563eb; text-decoration: none; font-weight: 700;" title="فتح دفتر اليومية لهذا اليوم">
-            ${r.sheet_date}
-          </a>
+          ${salesReportScope === 'all'
+            ? `<span style="color:#1e3a8a; font-weight:700;">${r.sheet_date}</span>`
+            : `<a href="javascript:void(0)" onclick="selectHistoryDay('${r.sheet_date}'); switchTab('daily');" style="color: #2563eb; text-decoration: none; font-weight: 700;" title="فتح دفتر اليومية لهذا اليوم">${r.sheet_date}</a>`
+          }
         </td>
         <td style="text-align: center; ${cCash > 0 ? 'font-weight:600;' : 'color:#94a3b8;'}">${formatCurrency(cCash)}</td>
         <td style="text-align: center; ${cDeliveryCombined > 0 ? 'font-weight:600;' : 'color:#94a3b8;'}" ${deliveryTitle}>${formatCurrency(cDeliveryCombined)}</td>
@@ -579,15 +678,72 @@ function escapeHtml(str: any) {
   return String(str || '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+(window as any).setExpensesReportScope = function(scope: 'branch' | 'all') {
+  expensesReportScope = scope === 'all' ? 'all' : 'branch';
+  updateScopeToggleButtons('btnExpScopeBranch', 'btnExpScopeAll', expensesReportScope);
+  loadExpensesTab();
+};
+
+function renderExpensesBranchesComparison(rows: any[]) {
+  const card = document.getElementById('expBranchesComparisonCard');
+  const tbody = document.getElementById('expBranchesComparisonBody');
+  const tfoot = document.getElementById('expBranchesComparisonFoot');
+  const pill = document.getElementById('expBranchesComparisonPill');
+  if (!card || !tbody || !tfoot) return;
+
+  if (expensesReportScope !== 'all' || !Array.isArray(rows) || rows.length === 0) {
+    card.style.display = 'none';
+    return;
+  }
+
+  card.style.display = 'block';
+  if (pill) pill.textContent = `${rows.length} فروع`;
+
+  let totOp = 0, totFix = 0, totCount = 0, totGrand = 0;
+  tbody.innerHTML = rows.map((b: any) => {
+    totOp += Number(b.operational_expenses || 0);
+    totFix += Number(b.fixed_expenses || 0);
+    totCount += Number(b.count || 0);
+    totGrand += Number(b.grand_total || 0);
+    return `
+      <tr>
+        <td style="text-align:right; font-weight:800; color:#1e3a8a;">${escapeHtml(b.branch_name)} <span style="font-size:0.74rem; color:#64748b;">(${escapeHtml(b.branch_code)})</span></td>
+        <td style="text-align:center;">
+          <span style="padding:2px 8px; border-radius:999px; font-size:0.74rem; font-weight:700; background:${b.is_active !== false ? '#dcfce7' : '#fee2e2'}; color:${b.is_active !== false ? '#166534' : '#991b1b'};">
+            ${b.is_active !== false ? 'نشط' : 'معطّل'}
+          </span>
+        </td>
+        <td style="text-align:center; font-weight:700; color:#b45309;">${formatCurrency(b.operational_expenses)}</td>
+        <td style="text-align:center; font-weight:700; color:#1e3a5f;">${formatCurrency(b.fixed_expenses)}</td>
+        <td style="text-align:center; font-weight:700;">${Number(b.count || 0)}</td>
+        <td style="text-align:center; font-weight:900; color:#b91c1c; background:#fef2f2;">${formatCurrency(b.grand_total)}</td>
+      </tr>
+    `;
+  }).join('');
+
+  tfoot.innerHTML = `
+    <tr>
+      <td colspan="2" style="text-align:right;">الإجمالي العام لمصاريف جميع الفروع</td>
+      <td style="text-align:center; color:#b45309;">${formatCurrency(totOp)}</td>
+      <td style="text-align:center; color:#1e3a5f;">${formatCurrency(totFix)}</td>
+      <td style="text-align:center;">${totCount}</td>
+      <td style="text-align:center; color:#b91c1c; font-size:0.92rem;">${formatCurrency(totGrand)}</td>
+    </tr>
+  `;
+}
+
 async function loadExpensesTab() {
+  updateScopeToggleButtons('btnExpScopeBranch', 'btnExpScopeAll', expensesReportScope);
   try {
-    const res = await fetch('/api/modules/expenses-summary');
+    const url = expensesReportScope === 'all' ? '/api/modules/expenses-summary?scope=all' : '/api/modules/expenses-summary';
+    const res = await fetch(url);
     const data = await res.json();
+    renderExpensesBranchesComparison(data.branches_comparison || []);
 
     let allItems: any[] = Array.isArray(data.items) ? [...data.items] : [];
 
-    // دمج أي مصاريف مدخلة حالياً في دفتر اليومية (جدول مصاريف داخلية + جدول سحوبات موظفين) لم تُحفظ بعد
-    if (typeof (window as any).getDailyJournalLiveExpenses === 'function') {
+    // دمج أي مصاريف مدخلة حالياً في دفتر اليومية (فقط في وضع الفرع النشط)
+    if (expensesReportScope === 'branch' && typeof (window as any).getDailyJournalLiveExpenses === 'function') {
       const live = (window as any).getDailyJournalLiveExpenses();
       if (live && live.sheet_date && Array.isArray(live.items)) {
         // استبدال سجلات اليوم المفتوح حالياً بالنسخة الحية من شاشة دفتر اليومية
@@ -747,19 +903,24 @@ function applyExpensesFilters() {
       const mainCat = it.main_category || (it.expense_type === 'fixed' ? 'المصاريف الثابتة' : 'المصاريف التشغيلية');
       const subCat = it.sub_category || '-';
             const desc = it.description || '-';
-      const delBtn = (!isBank && it.id)
+      const delBtn = (expensesReportScope === 'branch' && !isBank && it.id)
         ? `<button type="button" class="btn btn-danger btn-sm" style="padding:2px 7px; font-size:0.74rem;" onclick="deleteExpenseItem(${it.id})" title="حذف المصروف">✕</button>`
+        : '';
+      const expBranchBadge = expensesReportScope === 'all' && it.branch_name
+        ? `<div style="font-size:0.7rem; color:#1d4ed8; font-weight:800; margin-top:2px;">🏢 ${escapeHtml(it.branch_name)}</div>`
         : '';
       return `
         <tr>
-          <td style="font-weight:600; white-space:nowrap; text-align:center;">${it.sheet_date} <span style="color:#64748b; font-size:0.78rem;">(${it.day_name || ''})</span></td>
+          <td style="font-weight:600; white-space:nowrap; text-align:center;">${it.sheet_date} <span style="color:#64748b; font-size:0.78rem;">(${it.day_name || ''})</span>${expBranchBadge}</td>
           <td style="text-align:center; white-space:nowrap;">${sourceBadge}</td>
           <td style="text-align:center; font-weight:600;">${mainCat}</td>
           <td style="text-align:center; font-weight:600;">${subCat}</td>
           <td style="text-align:center; font-weight:700;">${desc}</td>
           <td style="text-align:center; font-weight:800; color:#b91c1c;">${formatCurrency(it.amount)}</td>
           <td style="text-align:center; white-space:nowrap;">
-            ${isBank
+            ${expensesReportScope === 'all'
+              ? `<span style="font-size:0.74rem; color:#64748b; font-weight:700;">عرض مجمّع</span>`
+              : isBank
               ? `<button type="button" class="btn btn-secondary btn-sm" style="padding:2px 7px; font-size:0.74rem; color:#1e40af; border-color:#bfdbfe; background:#eff6ff;" onclick="openBankAccountById(${Number(it.bank_account_id || 0)})" title="فتح الحساب البنكي">🏦 البنوك</button>`
               : `<button type="button" class="btn btn-secondary btn-sm" style="padding:2px 7px; font-size:0.74rem;" onclick="selectHistoryDay('${it.sheet_date}'); switchTab('daily');" title="فتح دفتر اليومية">اليومية</button>`
             }
@@ -1314,7 +1475,7 @@ function syncSuppliersPageToDailyDropdown(suppliersList: any[]) {
       )
     ).sort((a, b) => a.localeCompare(b, 'ar'));
     (window as any).erpSuppliersPageNames = names;
-    localStorage.setItem('erp_suppliers_page_names_v1', JSON.stringify(names));
+    localStorage.setItem(branchStorageKey('erp_suppliers_page_names_v1'), JSON.stringify(names));
     if (typeof (window as any).renderSupplierPaymentsTable === 'function') {
       (window as any).renderSupplierPaymentsTable();
     }
@@ -1332,7 +1493,7 @@ fetch('/api/modules/suppliers')
       syncSuppliersPageToDailyDropdown(sups);
 
       try {
-        const rawLegacy = localStorage.getItem('erp_expense_settings_v1');
+        const rawLegacy = localStorage.getItem(branchStorageKey('erp_expense_settings_v1'));
         if (rawLegacy) {
           const parsed = JSON.parse(rawLegacy);
           if (Array.isArray(parsed?.suppliers) && parsed.suppliers.length > 0) {
@@ -2046,8 +2207,8 @@ function syncEmployeesPageToDailyDropdown(employeesList: any[]) {
     const names = records.map(r => r.name).filter(Boolean);
     (window as any).erpEmployeesPageNames = names;
     (window as any).erpEmployeesPageRecords = records;
-    localStorage.setItem('erp_employees_page_names_v1', JSON.stringify(names));
-    localStorage.setItem('erp_employees_page_records_v1', JSON.stringify(records));
+    localStorage.setItem(branchStorageKey('erp_employees_page_names_v1'), JSON.stringify(names));
+    localStorage.setItem(branchStorageKey('erp_employees_page_records_v1'), JSON.stringify(records));
     if (typeof (window as any).renderEmployeeAdvancesTable === 'function') {
       (window as any).renderEmployeeAdvancesTable();
     }
@@ -6198,10 +6359,71 @@ function updateImportsKpis(days: number, sales: number, profit: number, capital:
   setEl('impKpiTotalInvestments', formatCurrency(investments));
 }
 
-// 10. Profit & Loss Statement (الارباح و الخسائر)
+// 10. Profit & Loss Statement (الارباح و الخسائر + ملخص مجمّع لكل الفروع)
+(window as any).setProfitLossReportScope = function(scope: 'branch' | 'all') {
+  profitLossReportScope = scope === 'all' ? 'all' : 'branch';
+  updateScopeToggleButtons('btnPlScopeBranch', 'btnPlScopeAll', profitLossReportScope);
+  loadProfitLossTab();
+};
+
+function renderProfitLossBranchesComparison(rows: any[], plTotals: any) {
+  const card = document.getElementById('plBranchesComparisonCard');
+  const tbody = document.getElementById('plBranchesComparisonBody');
+  const tfoot = document.getElementById('plBranchesComparisonFoot');
+  const pill = document.getElementById('plBranchesComparisonPill');
+  if (!card || !tbody || !tfoot) return;
+
+  if (profitLossReportScope !== 'all' || !Array.isArray(rows) || rows.length === 0) {
+    card.style.display = 'none';
+    return;
+  }
+
+  card.style.display = 'block';
+  if (pill) pill.textContent = `${rows.length} فروع`;
+
+  tbody.innerHTML = rows.map((b: any) => {
+    const netColor = Number(b.net_profit || 0) >= 0 ? '#059669' : '#dc2626';
+    return `
+      <tr>
+        <td style="text-align:right; font-weight:800; color:#1e3a8a;">
+          ${escapeHtml(b.branch_name)} <span style="font-size:0.74rem; color:#64748b;">(${escapeHtml(b.branch_code)})</span>
+        </td>
+        <td style="text-align:center;">
+          <span style="padding:2px 7px; border-radius:999px; font-size:0.72rem; font-weight:700; background:${b.is_active !== false ? '#dcfce7' : '#fee2e2'}; color:${b.is_active !== false ? '#166534' : '#991b1b'};">
+            ${b.is_active !== false ? 'نشط' : 'معطّل'}
+          </span>
+        </td>
+        <td style="text-align:center; font-weight:700; color:#059669;">${formatCurrency(b.total_revenues)}</td>
+        <td style="text-align:center; font-weight:700; color:#b45309;">${Number(b.items_count || 0).toLocaleString()}</td>
+        <td style="text-align:center; font-weight:700; color:#1e40af;">${formatCurrency(b.gross_profit)}</td>
+        <td style="text-align:center; font-weight:600; color:#ea580c;">${formatCurrency(b.internal_expenses)}</td>
+        <td style="text-align:center; font-weight:600; color:#0f766e;">${formatCurrency(b.employee_expenses)}</td>
+        <td style="text-align:center; font-weight:900; color:${netColor};">${formatCurrency(b.net_profit)}</td>
+        <td style="text-align:center; font-weight:800; color:${netColor}; direction:ltr;">${b.net_profit_margin || 0}%</td>
+      </tr>
+    `;
+  }).join('');
+
+  const grandNetColor = Number(plTotals?.net_profit || 0) >= 0 ? '#059669' : '#dc2626';
+  tfoot.innerHTML = `
+    <tr>
+      <td colspan="2" style="text-align:right;">الإجمالي المجمّع لكل الفروع</td>
+      <td style="text-align:center; color:#059669;">${formatCurrency(plTotals?.total_revenues)}</td>
+      <td style="text-align:center; color:#b45309;">${Number(plTotals?.items_count || 0).toLocaleString()}</td>
+      <td style="text-align:center; color:#1e40af;">${formatCurrency(plTotals?.gross_profit)}</td>
+      <td style="text-align:center; color:#ea580c;">${formatCurrency(plTotals?.breakdown?.internal_expenses)}</td>
+      <td style="text-align:center; color:#0f766e;">${formatCurrency(plTotals?.breakdown?.employee_expenses)}</td>
+      <td style="text-align:center; color:${grandNetColor}; font-size:0.94rem;">${formatCurrency(plTotals?.net_profit)}</td>
+      <td style="text-align:center; color:${grandNetColor}; direction:ltr;">${plTotals?.net_profit_margin || 0}%</td>
+    </tr>
+  `;
+}
+
 async function loadProfitLossTab() {
+  updateScopeToggleButtons('btnPlScopeBranch', 'btnPlScopeAll', profitLossReportScope);
   try {
-    const res = await fetch('/api/modules/profit-loss');
+    const url = profitLossReportScope === 'all' ? '/api/modules/profit-loss?scope=all' : '/api/modules/profit-loss';
+    const res = await fetch(url);
     const pl = await res.json();
 
     document.getElementById('plKpiRevenues').textContent = formatCurrency(pl.total_revenues);
@@ -6234,10 +6456,29 @@ async function loadProfitLossTab() {
     const netFinal = document.getElementById('plValNetFinal');
     netFinal.textContent = formatCurrency(pl.net_profit);
     netFinal.style.color = pl.net_profit >= 0 ? '#059669' : '#dc2626';
+
+    renderProfitLossBranchesComparison(pl.branches_comparison || [], pl);
   } catch (err) {
     console.error('Error loading profit & loss:', err);
   }
 }
+
+// Reset all open module views & branch caches immediately when switching branch
+(window as any).resetModuleBranchState = function() {
+  salesDataCache = [];
+  expensesDataCache = [];
+  if (typeof showSuppliersOverview === 'function') showSuppliersOverview();
+  if (typeof showEmployeesOverview === 'function') showEmployeesOverview();
+  // Refresh branch-scoped suppliers & employees dropdown caches in background
+  fetch('/api/modules/suppliers')
+    .then(r => r.ok ? r.json() : [])
+    .then(sups => { if (Array.isArray(sups)) syncSuppliersPageToDailyDropdown(sups); })
+    .catch(() => {});
+  fetch('/api/modules/employees')
+    .then(r => r.ok ? r.json() : [])
+    .then(emps => { if (Array.isArray(emps)) syncEmployeesPageToDailyDropdown(emps); })
+    .catch(() => {});
+};
 
 // Master Tab Switcher
 window.switchTab = function(targetTab) {
@@ -6340,12 +6581,26 @@ const DEFAULT_SALES_FIELD_NAMES = {
 
 window.getCustomSalesFieldNames = function() {
   try {
-    const raw = localStorage.getItem('custom_sales_field_names');
+    const raw = localStorage.getItem(branchStorageKey('custom_sales_field_names'));
     if (raw) return JSON.parse(raw);
   } catch (e) {
     console.error('Error reading custom field names:', e);
   }
   return {};
+};
+
+(window as any).loadCustomSalesFieldNamesFromServer = async function() {
+  try {
+    const res = await fetch('/api/settings/sales-field-names', { cache: 'no-store' });
+    if (res.ok) {
+      const data = await res.json();
+      if (data?.success && data?.names && typeof data.names === 'object') {
+        localStorage.setItem(branchStorageKey('custom_sales_field_names'), JSON.stringify(data.names));
+      }
+    }
+  } catch {}
+  if (typeof window.populateSettingsFieldInputs === 'function') window.populateSettingsFieldInputs();
+  if (typeof window.applyCustomFieldNames === 'function') window.applyCustomFieldNames();
 };
 
 window.getSalesFieldName = function(key) {
@@ -6455,16 +6710,26 @@ window.saveSalesFieldNames = function() {
       custom[key] = inp.value.trim();
     }
   });
-  localStorage.setItem('custom_sales_field_names', JSON.stringify(custom));
+  localStorage.setItem(branchStorageKey('custom_sales_field_names'), JSON.stringify(custom));
+  fetch('/api/settings/sales-field-names', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ names: custom })
+  }).catch(() => {});
   window.applyCustomFieldNames();
   if (typeof showToast === 'function') {
-    showToast('تم حفظ وتطبيق أسماء الخانات الجديدة بنجاح!');
+    showToast('تم حفظ وتطبيق أسماء الخانات الجديدة لهذا الفرع بنجاح!');
   }
 };
 
 window.resetSalesFieldNames = function() {
-  if (!confirm('هل أنت متأكد من رغبتك في استعادة الأسماء الافتراضية الأصلية لكافة خانات المبيعات؟')) return;
-  localStorage.removeItem('custom_sales_field_names');
+  if (!confirm('هل أنت متأكد من رغبتك في استعادة الأسماء الافتراضية الأصلية لكافة خانات المبيعات في هذا الفرع؟')) return;
+  localStorage.removeItem(branchStorageKey('custom_sales_field_names'));
+  fetch('/api/settings/sales-field-names', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ names: {} })
+  }).catch(() => {});
   window.populateSettingsFieldInputs();
   window.applyCustomFieldNames();
   if (typeof showToast === 'function') {
@@ -6701,7 +6966,7 @@ function normalizeSuppliersSettingsRows(arr) {
 
 function getExpenseSettingsData() {
   try {
-    const raw = localStorage.getItem('erp_expense_settings_v1');
+    const raw = localStorage.getItem(branchStorageKey('erp_expense_settings_v1'));
     if (raw) {
       const parsed = JSON.parse(raw);
       return {
@@ -6724,7 +6989,7 @@ function getExpenseSettingsData() {
 
 function saveExpenseSettingsData(data) {
   try {
-    localStorage.setItem('erp_expense_settings_v1', JSON.stringify(data));
+    localStorage.setItem(branchStorageKey('erp_expense_settings_v1'), JSON.stringify(data));
     if (typeof (window as any).renderInternalExpensesTable === 'function') {
       (window as any).renderInternalExpensesTable();
     }
@@ -6744,46 +7009,31 @@ function saveExpenseSettingsData(data) {
 
 let expenseSettingsState = getExpenseSettingsData();
 
-// Sync from cloud database on load
-fetch('/api/settings/expense-definitions')
-  .then(r => r.ok ? r.json() : null)
-  .then(cloudData => {
+async function syncExpenseDefinitionsFromServer() {
+  expenseSettingsState = getExpenseSettingsData();
+  try {
+    const r = await fetch('/api/settings/expense-definitions');
+    const cloudData = r.ok ? await r.json() : null;
     if (cloudData && (Array.isArray(cloudData.operational) || Array.isArray(cloudData.fixed) || Array.isArray(cloudData.paymentChannels) || Array.isArray(cloudData.employees) || Array.isArray(cloudData.suppliers))) {
-      const hasOps = hasNonEmptyExpenseRow(cloudData.operational);
-      const hasFix = hasNonEmptyExpenseRow(cloudData.fixed);
-      const hasChannels = Array.isArray(cloudData.paymentChannels) && cloudData.paymentChannels.some(c => String(c || '').trim());
-      const hasEmps = hasNonEmptyEmployeeSettingRow(cloudData.employees);
-      const hasSupps = Array.isArray(cloudData.suppliers) && cloudData.suppliers.some(s => String(s || '').trim());
-      if (hasOps || hasFix || hasChannels || hasEmps || hasSupps) {
-        expenseSettingsState = {
-          operational: hasOps ? normalizeExpenseRows(cloudData.operational) : expenseSettingsState.operational,
-          fixed: hasFix ? normalizeExpenseRows(cloudData.fixed) : expenseSettingsState.fixed,
-          paymentChannels: hasChannels ? normalizePaymentChannels(cloudData.paymentChannels) : expenseSettingsState.paymentChannels,
-          employees: hasEmps ? normalizeEmployeesSettingsRows(cloudData.employees) : expenseSettingsState.employees,
-          suppliers: hasSupps ? normalizeSuppliersSettingsRows(cloudData.suppliers) : expenseSettingsState.suppliers
-        };
-        localStorage.setItem('erp_expense_settings_v1', JSON.stringify(expenseSettingsState));
-        if (typeof window.renderExpenseSettingsTables === 'function') window.renderExpenseSettingsTables();
-        if (typeof (window as any).renderInternalExpensesTable === 'function') (window as any).renderInternalExpensesTable();
-        if (typeof (window as any).renderEmployeeAdvancesTable === 'function') (window as any).renderEmployeeAdvancesTable();
-        if (typeof (window as any).renderSupplierPaymentsTable === 'function') (window as any).renderSupplierPaymentsTable();
-      } else {
-        const localHasOps = hasNonEmptyExpenseRow(expenseSettingsState.operational);
-        const localHasFix = hasNonEmptyExpenseRow(expenseSettingsState.fixed);
-        const localHasChannels = Array.isArray(expenseSettingsState.paymentChannels) && expenseSettingsState.paymentChannels.some(c => String(c || '').trim());
-        const localHasEmps = hasNonEmptyEmployeeSettingRow(expenseSettingsState.employees);
-        const localHasSupps = Array.isArray(expenseSettingsState.suppliers) && expenseSettingsState.suppliers.some(s => String(s || '').trim());
-        if (localHasOps || localHasFix || localHasChannels || localHasEmps || localHasSupps) {
-          fetch('/api/settings/expense-definitions', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(expenseSettingsState)
-          }).catch(() => {});
-        }
-      }
+      expenseSettingsState = {
+        operational: normalizeExpenseRows(cloudData.operational),
+        fixed: normalizeExpenseRows(cloudData.fixed),
+        paymentChannels: normalizePaymentChannels(cloudData.paymentChannels),
+        employees: normalizeEmployeesSettingsRows(cloudData.employees),
+        suppliers: normalizeSuppliersSettingsRows(cloudData.suppliers)
+      };
+      localStorage.setItem(branchStorageKey('erp_expense_settings_v1'), JSON.stringify(expenseSettingsState));
+      if (typeof window.renderExpenseSettingsTables === 'function') window.renderExpenseSettingsTables();
+      if (typeof (window as any).renderInternalExpensesTable === 'function') (window as any).renderInternalExpensesTable();
+      if (typeof (window as any).renderEmployeeAdvancesTable === 'function') (window as any).renderEmployeeAdvancesTable();
+      if (typeof (window as any).renderSupplierPaymentsTable === 'function') (window as any).renderSupplierPaymentsTable();
     }
-  })
-  .catch(() => {});
+  } catch {}
+}
+(window as any).syncExpenseDefinitionsFromServer = syncExpenseDefinitionsFromServer;
+
+// Sync from cloud database on load
+syncExpenseDefinitionsFromServer();
 
 window.renderExpenseSettingsTables = function() {
   const renderSection = (type, tbodyId) => {

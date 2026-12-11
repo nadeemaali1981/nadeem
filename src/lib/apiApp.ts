@@ -10,12 +10,110 @@ export const app = new Hono();
 app.use('/api/*', cors({
   origin: '*',
   allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowHeaders: ['Content-Type', 'Authorization', 'X-Device-Token', 'X-Employee-Token', 'X-Employee-Device-Id']
+  allowHeaders: ['Content-Type', 'Authorization', 'X-Device-Token', 'X-Employee-Token', 'X-Employee-Device-Id', 'X-Branch-Id']
 }));
+
+// Multi-Branch Request Context Middleware (reads X-Branch-Id header or ?branchId= and ?scope=all)
+app.use('/api/*', async (c, next) => {
+  const rawHeader = String(c.req.header('x-branch-id') || '').trim();
+  const rawQuery = String(c.req.query('branchId') || c.req.query('branch_id') || '').trim();
+  const rawScope = String(c.req.query('scope') || '').trim().toLowerCase();
+  const rawBranch = rawQuery || rawHeader;
+
+  let scope: 'branch' | 'all' = rawScope === 'all' || rawBranch.toLowerCase() === 'all' ? 'all' : 'branch';
+  let branchId: number | null = null;
+  if (rawBranch && rawBranch.toLowerCase() !== 'all') {
+    const parsed = parseInt(rawBranch, 10);
+    if (Number.isInteger(parsed) && parsed > 0) {
+      branchId = parsed;
+    }
+  }
+
+  await db.runWithBranchContext(branchId, scope, async () => {
+    await next();
+  });
+});
 
 app.onError((err, c) => {
   console.error('[Next.js Hono ERP API Error]:', err);
   return c.json({ error: err.message || 'حدث خطأ في الخادم' }, 500);
+});
+
+// 0.0 Branches Management (إدارة الفروع والتقارير المجمّعة)
+app.get('/api/branches', async (c) => {
+  try {
+    const activeOnly = c.req.query('activeOnly') === '1' || c.req.query('activeOnly') === 'true';
+    const branches = await db.getBranches(!activeOnly);
+    const activeBranchId = await db.resolveBranchId();
+    c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
+    return c.json({ success: true, branches, active_branch_id: activeBranchId });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر جلب قائمة الفروع' }, 500);
+  }
+});
+
+app.post('/api/branches', async (c) => {
+  try {
+    const body = await c.req.json();
+    const branch = await db.createBranch(body || {});
+    return c.json({ success: true, branch }, 201);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر إنشاء الفرع' }, 400);
+  }
+});
+
+app.put('/api/branches/:id', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    const body = await c.req.json();
+    const branch = await db.updateBranch(id, body || {});
+    return c.json({ success: true, branch });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر تحديث بيانات الفرع' }, 400);
+  }
+});
+
+app.patch('/api/branches/:id/status', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    const body = await c.req.json();
+    const branch = await db.toggleBranchStatus(id, Boolean(body?.is_active));
+    return c.json({ success: true, branch });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر تغيير حالة الفرع' }, 400);
+  }
+});
+
+app.delete('/api/branches/:id', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    const force = c.req.query('force') === '1' || c.req.query('force') === 'true';
+    const res = await db.deleteBranch(id, { force });
+    return c.json(res);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر حذف الفرع' }, 400);
+  }
+});
+
+app.get('/api/reports/branches-consolidated', async (c) => {
+  try {
+    const [branches, profitLoss, sales, expenses] = await Promise.all([
+      db.getBranches(true),
+      db.getProfitLossStatement({ scope: 'all' }),
+      db.getSalesSummary({ scope: 'all' }),
+      db.getExpensesSummary({ scope: 'all' })
+    ]);
+    return c.json({
+      success: true,
+      scope: 'all',
+      branches,
+      profit_loss: profitLoss,
+      sales,
+      expenses
+    });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر تحميل التقرير المجمع للفروع' }, 500);
+  }
 });
 
 // 0. Daily Journal (دفتر اليومية المطور)
@@ -101,24 +199,117 @@ app.delete('/api/settings/extra-revenue-movements/:id', async (c) => {
 
 
 app.get('/api/backup', async (c) => {
-  const [sales, expenses, suppliers, employees, checks, partners, investments, imports, accounts] = await Promise.all([
-    db.getSalesSummary(),
-    db.getExpensesSummary(),
+  const scopeParam = String(c.req.query('scope') || 'branch').trim().toLowerCase();
+  const isAllScope = scopeParam === 'all';
+  const todayStr = new Date().toISOString().split('T')[0];
+
+  if (isAllScope) {
+    const branches = await db.getBranches(true);
+    const companySettings = await db.getCompanySettings();
+    const branchesData = [];
+    for (const br of branches) {
+      const data = await db.runWithBranchContext(br.id, 'branch', async () => {
+        const [sales, expenses, suppliers, employees, checks, banks, partners, investments, imports, accounts, soldItems, cashMovements, extraRevMovements, expenseDefinitions] = await Promise.all([
+          db.getSalesSummary({ scope: 'branch', branchId: br.id }),
+          db.getExpensesSummary({ scope: 'branch', branchId: br.id }),
+          db.getSuppliersList(),
+          db.getEmployeesList(),
+          db.getChecksList(),
+          db.getBankAccounts(),
+          db.getPartnersList(),
+          db.getInvestmentsList(),
+          db.getImportsList(),
+          db.getAccounts(),
+          db.getSoldItemsLedger(),
+          db.getCashOpeningMovements(),
+          db.getExtraRevenueOpeningMovements(true),
+          db.getExpenseDefinitions(br.id)
+        ]);
+        return {
+          branch: br,
+          sales,
+          expenses,
+          suppliers,
+          employees,
+          checks,
+          banks,
+          partners,
+          investments,
+          imports,
+          accounts,
+          sold_items: soldItems,
+          cash_opening_movements: cashMovements,
+          extra_revenue_opening_movements: extraRevMovements,
+          expense_definitions: expenseDefinitions
+        };
+      });
+      branchesData.push(data);
+    }
+
+    const payload = JSON.stringify({
+      exported_at: new Date().toISOString(),
+      system: 'Nadeem Clothes Store ERP (Next.js + Supabase PostgreSQL)',
+      backup_scope: 'all_branches',
+      restore_scope_description: 'نسخة احتياطية شاملة لجميع الفروع في المؤسسة (كل فرع مفصول بسجلاته وحساباته).',
+      company_settings: companySettings,
+      branches_count: branches.length,
+      branches: branchesData
+    }, null, 2);
+
+    const fileName = `nadeem-erp-backup-all-branches-${todayStr}.json`;
+    return new Response(payload, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${fileName}"`
+      }
+    });
+  }
+
+  const branchId = await db.resolveBranchId();
+  const activeBranch = await db.getBranchById(branchId);
+  const [companySettings, sales, expenses, suppliers, employees, checks, banks, partners, investments, imports, accounts, soldItems, cashMovements, extraRevMovements, expenseDefinitions] = await Promise.all([
+    db.getCompanySettings(),
+    db.getSalesSummary({ scope: 'branch', branchId }),
+    db.getExpensesSummary({ scope: 'branch', branchId }),
     db.getSuppliersList(),
     db.getEmployeesList(),
     db.getChecksList(),
+    db.getBankAccounts(),
     db.getPartnersList(),
     db.getInvestmentsList(),
     db.getImportsList(),
-    db.getAccounts()
+    db.getAccounts(),
+    db.getSoldItemsLedger(),
+    db.getCashOpeningMovements(),
+    db.getExtraRevenueOpeningMovements(true),
+    db.getExpenseDefinitions(branchId)
   ]);
   const payload = JSON.stringify({
     exported_at: new Date().toISOString(),
     system: 'Nadeem Clothes Store ERP (Next.js + Supabase PostgreSQL)',
-    sales, expenses, suppliers, employees, checks, partners, investments, imports, accounts
+    backup_scope: 'single_branch',
+    restore_scope_description: `نسخة احتياطية خاصة بالفرع (${activeBranch?.name || ''} - ${activeBranch?.code || branchId}) فقط ولا تؤثر على باقي الفروع عند الاستعادة.`,
+    branch: activeBranch,
+    company_settings: companySettings,
+    sales,
+    expenses,
+    suppliers,
+    employees,
+    checks,
+    banks,
+    partners,
+    investments,
+    imports,
+    accounts,
+    sold_items: soldItems,
+    cash_opening_movements: cashMovements,
+    extra_revenue_opening_movements: extraRevMovements,
+    expense_definitions: expenseDefinitions
   }, null, 2);
 
-  const fileName = `nadeem-erp-backup-${new Date().toISOString().split('T')[0]}.json`;
+  const safeCode = String(activeBranch?.code || `BR-${branchId}`).replace(/[^A-Za-z0-9_-]/g, '');
+  const fileName = `nadeem-erp-backup-${safeCode}-${todayStr}.json`;
   return new Response(payload, {
     status: 200,
     headers: {
@@ -484,15 +675,38 @@ app.get('/api/reports/general-ledger', async (c) => {
 app.get('/api/reports/income-statement', async (c) => c.json(await db.getIncomeStatement()));
 app.get('/api/reports/balance-sheet', async (c) => c.json(await db.getBalanceSheet()));
 
-// 4. App Settings (إعدادات المصاريف التشغيلية والثابتة + بيانات المنشأة والنظام)
+// 4. App Settings (إعدادات المصاريف التشغيلية والثابتة + مسميات خانات المبيعات + بيانات المنشأة والنظام)
 app.get('/api/settings/expense-definitions', async (c) => c.json(await db.getExpenseDefinitions()));
 app.post('/api/settings/expense-definitions', async (c) => c.json(await db.saveExpenseDefinitions(await c.req.json())));
 
+app.get('/api/settings/sales-field-names', async (c) => {
+  try {
+    const names = await db.getCustomSalesFieldNames();
+    return c.json({ success: true, names });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر جلب مسميات خانات المبيعات' }, 500);
+  }
+});
+
+app.put('/api/settings/sales-field-names', async (c) => {
+  try {
+    const body = await c.req.json();
+    const res = await db.saveCustomSalesFieldNames(body?.names || body || {});
+    return c.json(res);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر حفظ مسميات خانات المبيعات' }, 400);
+  }
+});
+
 app.get('/api/settings/company', async (c) => {
   try {
-    const settings = await db.getCompanySettings();
+    const [settings, branchId] = await Promise.all([
+      db.getCompanySettings(),
+      db.resolveBranchId()
+    ]);
+    const activeBranch = await db.getBranchById(branchId);
     c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
-    return c.json({ success: true, settings });
+    return c.json({ success: true, settings, active_branch: activeBranch });
   } catch (err: any) {
     return c.json({ success: false, error: err?.message || 'تعذر جلب بيانات المنشأة والنظام' }, 500);
   }
@@ -618,6 +832,7 @@ app.post('/api/terminal/authorize', async (c) => {
       pin: String(body?.pin || ''),
       deviceId: body?.deviceId ? String(body.deviceId) : undefined,
       deviceName: body?.deviceName ? String(body.deviceName) : undefined,
+      branchId: body?.branchId ? Number(body.branchId) : undefined,
       userAgent: c.req.header('user-agent') || '',
       ipAddress: extractClientIp(c)
     });

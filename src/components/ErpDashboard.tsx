@@ -14,9 +14,17 @@ import ModalsSection from './ModalsSection';
 import { mountImageCompressor } from '@/lib/imageCompressor';
 import { mountModulesController } from '@/controllers/modulesController';
 import { mountDailyController } from '@/controllers/dailyController';
+import {
+  BRANCH_CHANGED_EVENT,
+  installBranchFetchInterceptor,
+  loadBranchesFromServer
+} from '@/lib/branchClient';
 
 export default function ErpDashboard() {
   useEffect(() => {
+    // 0. Install global multi-branch fetch interceptor BEFORE mounting controllers
+    installBranchFetchInterceptor();
+
     // 1. Mount TypeScript ERP Controllers & Smart WebP Image Compression Engine
     mountImageCompressor();
     mountModulesController();
@@ -68,15 +76,71 @@ export default function ErpDashboard() {
 
     document.getElementById('btnRefreshAccounts')?.addEventListener('click', (window as any).loadAccountsTab);
 
-    if (typeof (window as any).loadCompanySystemSettings === 'function') {
-      (window as any).loadCompanySystemSettings(true);
-    }
-    if (typeof (window as any).applyCustomFieldNames === 'function') {
-      (window as any).applyCustomFieldNames();
-    }
-    if (typeof (window as any).initDailyJournal === 'function') {
-      (window as any).initDailyJournal();
-    }
+    // 4. Listen for Branch Switches: reset open details/caches immediately & reload active view
+    const handleBranchChanged = async () => {
+      // Close any open modals
+      document.querySelectorAll('.modal-overlay.active, .modal.active').forEach((m) => {
+        m.classList.remove('active');
+        (m as HTMLElement).style.display = 'none';
+      });
+
+      // Reset open detail subviews in modules controller (supplier detail, employee detail, caches)
+      if (typeof (window as any).resetModuleBranchState === 'function') {
+        (window as any).resetModuleBranchState();
+      }
+      if (typeof (window as any).resetDailyBranchState === 'function') {
+        (window as any).resetDailyBranchState();
+      }
+
+      // Reload branch-scoped settings (expense definitions, custom sales field names, company/branch branding)
+      if (typeof (window as any).loadCompanySystemSettings === 'function') {
+        await (window as any).loadCompanySystemSettings(true);
+      }
+      if (typeof (window as any).syncExpenseDefinitionsFromServer === 'function') {
+        await (window as any).syncExpenseDefinitionsFromServer();
+      }
+      if (typeof (window as any).loadCustomSalesFieldNamesFromServer === 'function') {
+        await (window as any).loadCustomSalesFieldNamesFromServer();
+      } else if (typeof (window as any).applyCustomFieldNames === 'function') {
+        (window as any).applyCustomFieldNames();
+      }
+
+      // Determine currently active tab and reload its data
+      const activeTabEl = document.querySelector('.nav-tab.active') as HTMLElement | null;
+      const activeTab = activeTabEl?.dataset?.tab || 'daily';
+
+      if (activeTab === 'daily') {
+        if (typeof (window as any).reloadDailyJournalForBranch === 'function') {
+          await (window as any).reloadDailyJournalForBranch();
+        } else if (typeof (window as any).initDailyJournal === 'function') {
+          await (window as any).initDailyJournal();
+        }
+      } else if (typeof (window as any).switchTab === 'function') {
+        (window as any).switchTab(activeTab);
+      }
+    };
+
+    window.addEventListener(BRANCH_CHANGED_EVENT, handleBranchChanged);
+
+    // 5. Boot sequence: resolve active branch from server first, then hydrate settings & daily journal
+    (async () => {
+      await loadBranchesFromServer(false);
+      if (typeof (window as any).loadCompanySystemSettings === 'function') {
+        await (window as any).loadCompanySystemSettings(true);
+      }
+      if (typeof (window as any).loadCustomSalesFieldNamesFromServer === 'function') {
+        await (window as any).loadCustomSalesFieldNamesFromServer();
+      } else if (typeof (window as any).applyCustomFieldNames === 'function') {
+        (window as any).applyCustomFieldNames();
+      }
+      if (typeof (window as any).initDailyJournal === 'function') {
+        (window as any).initDailyJournal();
+      }
+    })();
+
+    return () => {
+      window.removeEventListener(BRANCH_CHANGED_EVENT, handleBranchChanged);
+    };
   }, []);
 
   return (

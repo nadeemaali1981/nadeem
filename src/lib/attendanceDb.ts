@@ -1,4 +1,4 @@
-import { pool, initSchema } from './db';
+import { pool, initSchema, resolveBranchId, getDefaultBranchId } from './db';
 import {
   getAmmanDateString,
   getAmmanMonthString,
@@ -75,6 +75,7 @@ export async function ensureAttendanceSchema(): Promise<void> {
 
       CREATE TABLE IF NOT EXISTS terminal_devices (
         id SERIAL PRIMARY KEY,
+        branch_id INTEGER REFERENCES branches(id),
         device_id TEXT UNIQUE NOT NULL,
         device_name TEXT NOT NULL DEFAULT '',
         browser_info TEXT NOT NULL DEFAULT '',
@@ -87,6 +88,8 @@ export async function ensureAttendanceSchema(): Promise<void> {
         revoked_at TIMESTAMPTZ NULL
       );
       CREATE INDEX IF NOT EXISTS idx_terminal_devices_status ON terminal_devices(status);
+      ALTER TABLE terminal_devices ADD COLUMN IF NOT EXISTS branch_id INTEGER REFERENCES branches(id);
+      CREATE INDEX IF NOT EXISTS idx_terminal_devices_branch_id ON terminal_devices(branch_id);
 
       CREATE TABLE IF NOT EXISTS attendance_logs (
         id SERIAL PRIMARY KEY,
@@ -146,6 +149,8 @@ export async function ensureAttendanceSchema(): Promise<void> {
       );
       CREATE INDEX IF NOT EXISTS idx_early_checkin_status ON early_checkin_requests(status, work_date);
     `);
+    const defBranchId = await getDefaultBranchId();
+    await pool.query(`UPDATE terminal_devices SET branch_id = $1 WHERE branch_id IS NULL`, [defBranchId]);
   })().catch((err) => {
     attendanceSchemaPromise = null;
     throw err;
@@ -154,31 +159,39 @@ export async function ensureAttendanceSchema(): Promise<void> {
 }
 
 // ------------------------------------------------------------------
-// Global Attendance & Terminal Settings (Owner Controlled)
+// Branch-Scoped Attendance & Terminal Settings (Owner Controlled)
 // ------------------------------------------------------------------
-export async function getAttendanceSettings(): Promise<AttendanceSettings> {
+export async function getAttendanceSettings(explicitBranchId?: number | null): Promise<AttendanceSettings> {
   await ensureAttendanceSchema();
-  const [attRes, compRes] = await Promise.all([
+  const branchId = await resolveBranchId(explicitBranchId ?? null);
+  const defBranchId = await getDefaultBranchId();
+  const [branchAttRes, legacyAttRes, branchRes, compRes] = await Promise.all([
+    pool.query(`SELECT setting_value FROM app_settings WHERE setting_key = $1`, [`attendance_qr_settings:branch:${branchId}`]),
     pool.query(`SELECT setting_value FROM app_settings WHERE setting_key = $1`, ['attendance_qr_settings']),
+    pool.query(`SELECT name FROM branches WHERE id = $1`, [branchId]),
     pool.query(`SELECT setting_value FROM app_settings WHERE setting_key = $1`, ['company_system_settings'])
   ]);
 
-  let companyNameFromSystem = '';
-  if (compRes.rows[0]?.setting_value) {
+  let companyNameFromSystem = String(branchRes.rows[0]?.name || '').trim();
+  if (!companyNameFromSystem && compRes.rows[0]?.setting_value) {
     try {
       const compParsed = JSON.parse(compRes.rows[0].setting_value);
       companyNameFromSystem = String(compParsed?.company_name || '').trim();
     } catch {}
   }
 
-  if (!attRes.rows[0]?.setting_value) {
+  const rawSettingVal =
+    branchAttRes.rows[0]?.setting_value ||
+    (branchId === defBranchId ? legacyAttRes.rows[0]?.setting_value : null);
+
+  if (!rawSettingVal) {
     return {
       ...DEFAULT_ATTENDANCE_SETTINGS,
       shop_name: companyNameFromSystem || DEFAULT_ATTENDANCE_SETTINGS.shop_name
     };
   }
   try {
-    const parsed = JSON.parse(attRes.rows[0].setting_value);
+    const parsed = JSON.parse(rawSettingVal);
     return {
       terminal_pin: String(parsed.terminal_pin || DEFAULT_ATTENDANCE_SETTINGS.terminal_pin).trim() || '1234',
       qr_refresh_seconds: Math.min(30, Math.max(4, Number(parsed.qr_refresh_seconds) || 8)),
@@ -200,9 +213,11 @@ export async function getAttendanceSettings(): Promise<AttendanceSettings> {
   }
 }
 
-export async function saveAttendanceSettings(input: Partial<AttendanceSettings>): Promise<AttendanceSettings> {
+export async function saveAttendanceSettings(input: Partial<AttendanceSettings>, explicitBranchId?: number | null): Promise<AttendanceSettings> {
   await ensureAttendanceSchema();
-  const current = await getAttendanceSettings();
+  const branchId = await resolveBranchId(explicitBranchId ?? null);
+  const defBranchId = await getDefaultBranchId();
+  const current = await getAttendanceSettings(branchId);
   const next: AttendanceSettings = {
     terminal_pin:
       input.terminal_pin !== undefined && String(input.terminal_pin).trim().length >= 4
@@ -241,8 +256,19 @@ export async function saveAttendanceSettings(input: Partial<AttendanceSettings>)
      ON CONFLICT (setting_key) DO UPDATE SET
        setting_value = EXCLUDED.setting_value,
        updated_at = CURRENT_TIMESTAMP`,
-    ['attendance_qr_settings', JSON.stringify(next)]
+    [`attendance_qr_settings:branch:${branchId}`, JSON.stringify(next)]
   );
+
+  if (branchId === defBranchId) {
+    await pool.query(
+      `INSERT INTO app_settings (setting_key, setting_value, updated_at)
+       VALUES ($1, $2, CURRENT_TIMESTAMP)
+       ON CONFLICT (setting_key) DO UPDATE SET
+         setting_value = EXCLUDED.setting_value,
+         updated_at = CURRENT_TIMESTAMP`,
+      ['attendance_qr_settings', JSON.stringify(next)]
+    );
+  }
 
   return next;
 }
@@ -254,14 +280,16 @@ export async function authorizeTerminalDevice(params: {
   pin: string;
   deviceId?: string;
   deviceName?: string;
+  branchId?: number;
   userAgent: string;
   ipAddress: string;
 }) {
   await ensureAttendanceSchema();
-  const settings = await getAttendanceSettings();
+  const branchId = await resolveBranchId(params.branchId ?? null);
+  const settings = await getAttendanceSettings(branchId);
 
   if (!safeVerifyPin(params.pin, settings.terminal_pin)) {
-    return { success: false, status: 401, error: 'رمز الأمان (PIN) غير صحيح' };
+    return { success: false, status: 401, error: 'رمز الأمان (PIN) غير صحيح لهذا الفرع' };
   }
 
   const parsedUa = parseUserAgentDetails(params.userAgent);
@@ -273,10 +301,11 @@ export async function authorizeTerminalDevice(params: {
 
   const res = await pool.query(
     `INSERT INTO terminal_devices (
-      device_id, device_name, browser_info, os_info, user_agent, ip_address,
+      branch_id, device_id, device_name, browser_info, os_info, user_agent, ip_address,
       status, authorized_at, last_activity_at, revoked_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, 'active', NOW(), NOW(), NULL)
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', NOW(), NOW(), NULL)
     ON CONFLICT (device_id) DO UPDATE SET
+      branch_id = EXCLUDED.branch_id,
       device_name = EXCLUDED.device_name,
       browser_info = EXCLUDED.browser_info,
       os_info = EXCLUDED.os_info,
@@ -287,7 +316,7 @@ export async function authorizeTerminalDevice(params: {
       last_activity_at = NOW(),
       revoked_at = NULL
     RETURNING *`,
-    [deviceId, deviceName, parsedUa.browser, parsedUa.os, params.userAgent.slice(0, 400), params.ipAddress]
+    [branchId, deviceId, deviceName, parsedUa.browser, parsedUa.os, params.userAgent.slice(0, 400), params.ipAddress]
   );
 
   const device = res.rows[0];
@@ -298,6 +327,7 @@ export async function authorizeTerminalDevice(params: {
     status: 200,
     deviceSessionToken,
     device,
+    branch_id: branchId,
     settings: {
       qr_refresh_seconds: settings.qr_refresh_seconds,
       qr_token_ttl_seconds: settings.qr_token_ttl_seconds,
@@ -340,7 +370,8 @@ export async function issueTerminalQrToken(params: {
     [device.id, params.ipAddress]
   );
 
-  const settings = await getAttendanceSettings();
+  const devBranchId = await resolveBranchId(device.branch_id ?? null);
+  const settings = await getAttendanceSettings(devBranchId);
   const signed = signQrToken(device.device_id);
 
   return {
@@ -351,8 +382,10 @@ export async function issueTerminalQrToken(params: {
     refreshSeconds: settings.qr_refresh_seconds,
     expiresInSeconds: settings.qr_token_ttl_seconds,
     serverTime: Date.now(),
+    branchId: devBranchId,
     device: {
       id: device.id,
+      branch_id: devBranchId,
       device_id: device.device_id,
       device_name: device.device_name,
       status: device.status
@@ -361,13 +394,16 @@ export async function issueTerminalQrToken(params: {
   };
 }
 
-export async function getTerminalDevices() {
+export async function getTerminalDevices(explicitBranchId?: number | null) {
   await ensureAttendanceSchema();
+  const branchId = await resolveBranchId(explicitBranchId ?? null);
   const res = await pool.query(
-    `SELECT id, device_id, device_name, browser_info, os_info, user_agent, ip_address,
+    `SELECT id, branch_id, device_id, device_name, browser_info, os_info, user_agent, ip_address,
             status, authorized_at, last_activity_at, revoked_at
      FROM terminal_devices
-     ORDER BY authorized_at DESC`
+     WHERE branch_id = $1
+     ORDER BY authorized_at DESC`,
+    [branchId]
   );
   return res.rows;
 }
@@ -404,25 +440,37 @@ export async function deleteTerminalDevice(id: number) {
 // ------------------------------------------------------------------
 // QR Verification against Cryptographic Signature + Active Device
 // ------------------------------------------------------------------
-async function verifyAndValidateQr(qrToken: string) {
-  const settings = await getAttendanceSettings();
-  const check = verifyQrToken(qrToken, settings.qr_token_ttl_seconds);
+async function verifyAndValidateQr(qrToken: string, expectedBranchId?: number | null) {
+  const probeSettings = await getAttendanceSettings(expectedBranchId ?? null);
+  const check = verifyQrToken(qrToken, probeSettings.qr_token_ttl_seconds);
   if (!check.valid) {
     return { valid: false as const, error: check.error || 'رمز QR غير صالح', expired: Boolean(check.expired) };
   }
 
+  let terminalBranchId: number | null = expectedBranchId ?? null;
   if (check.deviceId) {
     const devRes = await pool.query(
-      `SELECT status FROM terminal_devices WHERE device_id = $1`,
+      `SELECT status, branch_id FROM terminal_devices WHERE device_id = $1`,
       [check.deviceId]
     );
     const dev = devRes.rows[0];
     if (!dev || dev.status !== 'active') {
       return { valid: false as const, error: 'شاشة المحل التي أصدرت هذا الرمز ملغاة أو غير مفوضة', expired: false };
     }
+    if (dev.branch_id) {
+      terminalBranchId = Number(dev.branch_id);
+      if (expectedBranchId && Number(dev.branch_id) !== Number(expectedBranchId)) {
+        return {
+          valid: false as const,
+          error: '⛔ رمز QR هذا خاص بشاشة فرع آخر غير الفرع التابع له الموظف!',
+          expired: false
+        };
+      }
+    }
   }
 
-  return { valid: true as const, deviceId: check.deviceId || '', ts: check.ts!, nonce: check.nonce!, settings };
+  const settings = await getAttendanceSettings(terminalBranchId);
+  return { valid: true as const, deviceId: check.deviceId || '', branchId: terminalBranchId, ts: check.ts!, nonce: check.nonce!, settings };
 }
 
 // ------------------------------------------------------------------
@@ -474,17 +522,18 @@ function mergeEmployeeNoteIntoErpNote(existingNote: string, qrNote: string, empN
 
 async function syncLogToErpAttendance(logId: number, queryClient?: { query: (sql: string, params?: any[]) => Promise<any> }) {
   const dbClient = queryClient || pool;
-  const settings = await getAttendanceSettings();
-  if (!settings.auto_sync_to_erp_attendance) return;
 
   const logRes = await dbClient.query(`SELECT * FROM attendance_logs WHERE id = $1`, [logId]);
   const log = logRes.rows[0];
   if (!log) return;
 
   const empRowRes = await dbClient.query(
-    `SELECT COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time FROM employees WHERE id = $1`,
+    `SELECT branch_id, COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time FROM employees WHERE id = $1`,
     [log.employee_id]
   );
+  const empBranchId = empRowRes.rows[0]?.branch_id ? Number(empRowRes.rows[0].branch_id) : null;
+  const settings = await getAttendanceSettings(empBranchId);
+  if (!settings.auto_sync_to_erp_attendance) return;
   const empDefaultArrival = String(empRowRes.rows[0]?.scheduled_arrival_time || '09:00').trim();
 
   const breaksRes = await dbClient.query(
@@ -1000,11 +1049,12 @@ export async function resolveEmployeeFromPersonalLink(employeeId: number) {
 // ------------------------------------------------------------------
 // Employee Helpers
 // ------------------------------------------------------------------
-export async function getAttendanceEmployeesPublic() {
+export async function getAttendanceEmployeesPublic(explicitBranchId?: number | null) {
   await ensureAttendanceSchema();
-  const settings = await getAttendanceSettings();
+  const branchId = await resolveBranchId(explicitBranchId ?? null);
+  const settings = await getAttendanceSettings(branchId);
   const res = await pool.query(
-    `SELECT id, employee_id, name, job_title, daily_working_hours,
+    `SELECT id, branch_id, employee_id, name, job_title, daily_working_hours,
             COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
             COALESCE(scheduled_arrival_time_2, '') AS scheduled_arrival_time_2,
             COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
@@ -1012,8 +1062,9 @@ export async function getAttendanceEmployeesPublic() {
             lunch_free_minutes,
             CASE WHEN COALESCE(TRIM(attendance_pin), '') != '' THEN TRUE ELSE FALSE END AS has_pin
      FROM employees
-     WHERE COALESCE(TRIM(employment_status), 'على رأس عمله') <> 'منقطع عن العمل'
-     ORDER BY id ASC`
+     WHERE branch_id = $1 AND COALESCE(TRIM(employment_status), 'على رأس عمله') <> 'منقطع عن العمل'
+     ORDER BY id ASC`,
+    [branchId]
   );
   const mapped = res.rows.map((e) => ({
     ...e,
@@ -1195,17 +1246,21 @@ async function enrichLog(log: any, lunchAllowanceMinutes: number) {
 // ------------------------------------------------------------------
 export async function getEmployeeAttendanceStatus(employeeId: number, monthParam?: string) {
   await ensureAttendanceSchema();
-  const settings = await getAttendanceSettings();
   const empRes = await pool.query(
-    `SELECT id, employee_id, name, job_title, daily_working_hours,
-            COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
-            COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
-            lunch_free_minutes
-     FROM employees WHERE id = $1`,
+    `SELECT e.id, e.branch_id, COALESCE(b.name, '') AS branch_name,
+            e.employee_id, e.name, e.job_title, e.daily_working_hours,
+            COALESCE(NULLIF(e.scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
+            COALESCE(NULLIF(e.weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
+            e.lunch_free_minutes
+     FROM employees e
+     LEFT JOIN branches b ON b.id = e.branch_id
+     WHERE e.id = $1`,
     [employeeId]
   );
   const emp = empRes.rows[0];
   if (!emp) throw new Error('الموظف غير موجود');
+  const empBranchId = await resolveBranchId(emp.branch_id ?? null);
+  const settings = await getAttendanceSettings(empBranchId);
 
   const lunchMinutes =
     emp.lunch_free_minutes !== null && emp.lunch_free_minutes !== undefined
@@ -1332,10 +1387,15 @@ export async function getEmployeeAttendanceStatus(employeeId: number, monthParam
     success: true,
     serverTime: Date.now(),
     ammanDate: todayAmman,
+    shop_name: emp.branch_name || settings.shop_name,
+    branch_id: empBranchId,
+    branch_name: emp.branch_name || settings.shop_name,
     require_qr_for_lunch_depart: settings.require_qr_for_lunch_depart,
     today_employee_note: todayEmployeeNote,
     employee: {
       id: emp.id,
+      branch_id: empBranchId,
+      branch_name: emp.branch_name || settings.shop_name,
       employee_id: emp.employee_id,
       name: emp.name,
       job_title: emp.job_title,
@@ -1362,13 +1422,8 @@ export async function performAttendanceCheckIn(params: {
   qrToken: string;
 }) {
   await ensureAttendanceSchema();
-  const qr = await verifyAndValidateQr(params.qrToken);
-  if (!qr.valid) {
-    return { success: false, status: 400, error: qr.error, expired: qr.expired };
-  }
-
   const empRes = await pool.query(
-    `SELECT id, employee_id, name, daily_working_hours,
+    `SELECT id, branch_id, employee_id, name, daily_working_hours,
             COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time
      FROM employees WHERE id = $1`,
     [params.employeeId]
@@ -1376,6 +1431,12 @@ export async function performAttendanceCheckIn(params: {
   const emp = empRes.rows[0];
   if (!emp) {
     return { success: false, status: 404, error: 'الموظف غير موجود' };
+  }
+
+  const empBranchId = await resolveBranchId(emp.branch_id ?? null);
+  const qr = await verifyAndValidateQr(params.qrToken, empBranchId);
+  if (!qr.valid) {
+    return { success: false, status: 400, error: qr.error, expired: qr.expired };
   }
 
   const todayAmman = getAmmanDateString();
@@ -1561,7 +1622,15 @@ export async function performAttendanceAction(params: {
     return { success: false, status: 400, error: 'الإجراء المطلوب غير صالح' };
   }
 
-  const settings = await getAttendanceSettings();
+  const empRes = await pool.query(
+    `SELECT id, branch_id, name, lunch_free_minutes FROM employees WHERE id = $1`,
+    [employeeId]
+  );
+  const emp = empRes.rows[0];
+  if (!emp) return { success: false, status: 404, error: 'الموظف غير موجود' };
+
+  const empBranchId = await resolveBranchId(emp.branch_id ?? null);
+  const settings = await getAttendanceSettings(empBranchId);
   const normalizedBreakType = params.breakType === 'lunch' ? 'lunch' : 'regular';
   const requiresQr =
     action === 'return' ||
@@ -1580,19 +1649,12 @@ export async function performAttendanceAction(params: {
             : 'يرجى مسح رمز QR المتجدد من شاشة المحل أولاً'
       };
     }
-    const qr = await verifyAndValidateQr(params.qrToken || '');
+    const qr = await verifyAndValidateQr(params.qrToken || '', empBranchId);
     if (!qr.valid) {
       return { success: false, status: 400, error: qr.error, expired: qr.expired };
     }
     verifiedDeviceId = qr.deviceId;
   }
-
-  const empRes = await pool.query(
-    `SELECT id, name, lunch_free_minutes FROM employees WHERE id = $1`,
-    [employeeId]
-  );
-  const emp = empRes.rows[0];
-  if (!emp) return { success: false, status: 404, error: 'الموظف غير موجود' };
 
   const lunchFreeMinutes =
     emp.lunch_free_minutes !== null && emp.lunch_free_minutes !== undefined
@@ -1957,24 +2019,25 @@ export async function saveEmployeeAttendanceNote(params: {
 // ------------------------------------------------------------------
 // Owner Admin Panel: Overview, Early Check-In Decisions, Force Checkout
 // ------------------------------------------------------------------
-export async function getAttendanceAdminOverview() {
+export async function getAttendanceAdminOverview(explicitBranchId?: number | null) {
   await ensureAttendanceSchema();
+  const branchId = await resolveBranchId(explicitBranchId ?? null);
   const todayAmman = getAmmanDateString();
 
   const [settings, devices, earlyRes, empRes, todayLogsRes] = await Promise.all([
-    getAttendanceSettings(),
-    getTerminalDevices(),
+    getAttendanceSettings(branchId),
+    getTerminalDevices(branchId),
     pool.query(
       `SELECT r.*, e.name AS employee_name, e.employee_id AS employee_code, e.job_title
        FROM early_checkin_requests r
        JOIN employees e ON e.id = r.employee_id
-       WHERE r.status = 'pending' OR r.work_date = $1
+       WHERE e.branch_id = $2 AND (r.status = 'pending' OR r.work_date = $1)
        ORDER BY CASE WHEN r.status = 'pending' THEN 0 ELSE 1 END, r.requested_at DESC
        LIMIT 50`,
-      [todayAmman]
+      [todayAmman, branchId]
     ),
     pool.query(
-      `SELECT id, employee_id, name, job_title, phone, daily_working_hours,
+      `SELECT id, branch_id, employee_id, name, job_title, phone, daily_working_hours,
               COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
               COALESCE(scheduled_arrival_time_2, '') AS scheduled_arrival_time_2,
               COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
@@ -1986,8 +2049,9 @@ export async function getAttendanceAdminOverview() {
               COALESCE(bound_device_name, '') AS bound_device_name,
               bound_device_at
        FROM employees
-       WHERE COALESCE(TRIM(employment_status), 'على رأس عمله') <> 'منقطع عن العمل'
-       ORDER BY id ASC`
+       WHERE branch_id = $1 AND COALESCE(TRIM(employment_status), 'على رأس عمله') <> 'منقطع عن العمل'
+       ORDER BY id ASC`,
+      [branchId]
     ),
     pool.query(
       `SELECT l.*, e.name AS employee_name, e.employee_id AS employee_code, e.job_title,
@@ -1996,9 +2060,9 @@ export async function getAttendanceAdminOverview() {
                LIMIT 1) AS active_break_type
        FROM attendance_logs l
        JOIN employees e ON e.id = l.employee_id
-       WHERE l.work_date = $1 OR l.status IN ('active', 'on_break')
+       WHERE e.branch_id = $2 AND (l.work_date = $1 OR l.status IN ('active', 'on_break'))
        ORDER BY CASE WHEN l.status IN ('active', 'on_break') THEN 0 ELSE 1 END, l.check_in_at DESC`,
-      [todayAmman]
+      [todayAmman, branchId]
     )
   ]);
 

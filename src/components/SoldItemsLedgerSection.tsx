@@ -1,5 +1,6 @@
 'use client';
 import React, { memo, useState, useEffect, useMemo, useCallback } from 'react';
+import { BRANCH_CHANGED_EVENT } from '@/lib/branchClient';
 
 interface SoldItemsRow {
   id: string | number;
@@ -107,6 +108,14 @@ function SoldItemsLedgerContent() {
   useEffect(() => {
     if (typeof window === 'undefined') return;
     (window as any).loadSoldItemsLedger = loadLedger;
+    const onBranchChanged = () => {
+      setRows([]);
+      loadLedger();
+    };
+    window.addEventListener(BRANCH_CHANGED_EVENT, onBranchChanged);
+    return () => {
+      window.removeEventListener(BRANCH_CHANGED_EVENT, onBranchChanged);
+    };
   }, [loadLedger]);
 
   const filteredRows = useMemo(() => {

@@ -1,5 +1,6 @@
 'use client';
 import React, { memo, useState, useEffect, useMemo, useCallback } from 'react';
+import { BRANCH_CHANGED_EVENT, branchStorageKey } from '@/lib/branchClient';
 
 interface BankAccount {
   id: number;
@@ -165,9 +166,9 @@ function BanksContent() {
       let cloudDefs = res.ok ? await res.json() : null;
       let opts = extractExpenseOptions(cloudDefs);
 
-      // If cloud is empty, check localStorage and sync up so auto-matching always works
+      // If cloud is empty, check branch-scoped localStorage and sync up so auto-matching always works
       if (opts.length === 0 && typeof window !== 'undefined') {
-        const rawLocal = localStorage.getItem('erp_expense_settings_v1');
+        const rawLocal = localStorage.getItem(branchStorageKey('erp_expense_settings_v1'));
         if (rawLocal) {
           const parsedLocal = JSON.parse(rawLocal);
           const localOpts = extractExpenseOptions(parsedLocal);
@@ -251,6 +252,17 @@ function BanksContent() {
       }
       setActiveAccountId(accountId);
       loadBanksData(accountId);
+    };
+    const onBranchChanged = () => {
+      setActiveAccountId('overview');
+      setActiveAccountDetails(null);
+      setAccounts([]);
+      setExpenseOptions([]);
+      loadBanksData('overview');
+    };
+    window.addEventListener(BRANCH_CHANGED_EVENT, onBranchChanged);
+    return () => {
+      window.removeEventListener(BRANCH_CHANGED_EVENT, onBranchChanged);
     };
   }, [loadBanksData]);
 

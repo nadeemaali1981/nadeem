@@ -24,6 +24,8 @@ export default function TerminalQrPage() {
   const [revokedNotice, setRevokedNotice] = useState('');
 
   const [shopName, setShopName] = useState('نديم للحسابات');
+  const [branches, setBranches] = useState<Array<{ id: number; code: string; name: string; is_default?: boolean }>>([]);
+  const [selectedBranchId, setSelectedBranchId] = useState<string>('');
   const [deviceInfo, setDeviceInfo] = useState<{ device_id: string; device_name: string } | null>(null);
   const [refreshSeconds, setRefreshSeconds] = useState(8);
   const [expiresInSeconds, setExpiresInSeconds] = useState(22);
@@ -369,6 +371,31 @@ export default function TerminalQrPage() {
     };
   }, [fetchAndRenderToken]);
 
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const urlBranch = params.get('branch') || params.get('branchId') || '';
+        const res = await fetch('/api/branches?activeOnly=1', { cache: 'no-store' });
+        const data = await res.json();
+        const list = Array.isArray(data?.branches) ? data.branches : [];
+        if (active && list.length > 0) {
+          setBranches(list);
+          const matched = list.find((b: any) => String(b.id) === String(urlBranch));
+          const def = matched || list.find((b: any) => b.is_default) || list[0];
+          if (def) {
+            setSelectedBranchId(String(def.id));
+            setShopName((prev) => (prev === 'نديم للحسابات' ? String(def.name) : prev));
+          }
+        }
+      } catch {}
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const handleAuthorizeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!pin.trim()) {
@@ -381,13 +408,15 @@ export default function TerminalQrPage() {
 
     try {
       const existingDeviceId = localStorage.getItem(TERMINAL_DEVICE_ID_KEY) || undefined;
+      const parsedBranchId = parseInt(selectedBranchId, 10);
       const res = await fetch('/api/terminal/authorize', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           pin: pin.trim(),
           deviceId: existingDeviceId,
-          deviceName: deviceLabel.trim() || undefined
+          deviceName: deviceLabel.trim() || undefined,
+          branchId: Number.isInteger(parsedBranchId) && parsedBranchId > 0 ? parsedBranchId : undefined
         })
       });
       const data = await res.json().catch(() => ({}));
@@ -692,6 +721,39 @@ export default function TerminalQrPage() {
             )}
 
             <form onSubmit={handleAuthorizeSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '0.9rem' }}>
+              {branches.length > 0 && (
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.82rem', color: '#cbd5e1', fontWeight: 700, marginBottom: 5 }}>
+                    🏢 الفرع التابع لهذه الشاشة:
+                  </label>
+                  <select
+                    value={selectedBranchId}
+                    onChange={(e) => {
+                      setSelectedBranchId(e.target.value);
+                      const chosen = branches.find((b) => String(b.id) === e.target.value);
+                      if (chosen) setShopName(chosen.name);
+                    }}
+                    style={{
+                      width: '100%',
+                      padding: '0.7rem 0.9rem',
+                      borderRadius: 10,
+                      border: '1px solid rgba(56, 189, 248, 0.45)',
+                      background: 'rgba(30, 41, 59, 0.95)',
+                      color: '#fff',
+                      fontSize: '0.92rem',
+                      fontWeight: 700,
+                      outline: 'none'
+                    }}
+                  >
+                    {branches.map((b) => (
+                      <option key={b.id} value={String(b.id)}>
+                        {b.name} ({b.code}){b.is_default ? ' ★' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div>
                 <label style={{ display: 'block', fontSize: '0.82rem', color: '#cbd5e1', fontWeight: 700, marginBottom: 5 }}>
                   اسم الشاشة / الجهاز (اختياري):
