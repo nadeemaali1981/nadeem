@@ -41,6 +41,26 @@ export const DEFAULT_ATTENDANCE_SETTINGS: AttendanceSettings = {
 
 let attendanceSchemaPromise: Promise<void> | null = null;
 
+function normalizeLunchBreakAllowed(val: any): boolean {
+  if (val === false || val === 0 || val === '0' || val === 'false') return false;
+  return true;
+}
+
+function resolveEmployeeLunchPolicy(
+  emp: { lunch_break_allowed?: any; lunch_free_minutes?: any },
+  globalLunchFreeMinutes: number
+): { lunch_break_allowed: boolean; lunch_free_minutes: number } {
+  const allowed = normalizeLunchBreakAllowed(emp?.lunch_break_allowed);
+  if (!allowed) {
+    return { lunch_break_allowed: false, lunch_free_minutes: 0 };
+  }
+  const mins =
+    emp?.lunch_free_minutes !== null && emp?.lunch_free_minutes !== undefined
+      ? Math.min(180, Math.max(0, Number(emp.lunch_free_minutes)))
+      : globalLunchFreeMinutes;
+  return { lunch_break_allowed: true, lunch_free_minutes: mins };
+}
+
 export async function ensureAttendanceSchema(): Promise<void> {
   if (attendanceSchemaPromise) return attendanceSchemaPromise;
   attendanceSchemaPromise = (async () => {
@@ -57,6 +77,7 @@ export async function ensureAttendanceSchema(): Promise<void> {
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS weekly_off_day TEXT DEFAULT 'الجمعة';
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS attendance_pin TEXT DEFAULT '';
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS lunch_free_minutes INTEGER DEFAULT NULL;
+      ALTER TABLE employees ADD COLUMN IF NOT EXISTS lunch_break_allowed BOOLEAN DEFAULT TRUE;
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS qr_link_version INTEGER NOT NULL DEFAULT 1;
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS bound_device_id TEXT DEFAULT '';
       ALTER TABLE employees ADD COLUMN IF NOT EXISTS bound_device_name TEXT DEFAULT '';
@@ -761,6 +782,7 @@ export async function activateEmployeePersonalLink(params: {
               COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
               COALESCE(attendance_pin, '') AS attendance_pin,
               lunch_free_minutes,
+              COALESCE(lunch_break_allowed, TRUE) AS lunch_break_allowed,
               COALESCE(qr_link_version, 1) AS qr_link_version,
               COALESCE(bound_device_id, '') AS bound_device_id,
               COALESCE(bound_device_name, '') AS bound_device_name,
@@ -842,6 +864,7 @@ export async function activateEmployeePersonalLink(params: {
 
     const hasPin = Boolean(String(emp.attendance_pin || '').trim());
     const boundToken = signEmployeeSessionToken(emp.id, currentVersion, cleanDeviceId);
+    const lunchPolicy = resolveEmployeeLunchPolicy(emp, settings.lunch_free_minutes);
 
     return {
       success: true,
@@ -858,10 +881,8 @@ export async function activateEmployeePersonalLink(params: {
         daily_working_hours: Number(emp.daily_working_hours || 8),
         scheduled_arrival_time: emp.scheduled_arrival_time,
         weekly_off_day: emp.weekly_off_day,
-        lunch_free_minutes:
-          emp.lunch_free_minutes !== null && emp.lunch_free_minutes !== undefined
-            ? Number(emp.lunch_free_minutes)
-            : settings.lunch_free_minutes,
+        lunch_break_allowed: lunchPolicy.lunch_break_allowed,
+        lunch_free_minutes: lunchPolicy.lunch_free_minutes,
         has_pin: hasPin,
         bound_device_name: boundDeviceName,
         bound_device_at: boundDeviceAt
@@ -889,6 +910,7 @@ export async function resolveEmployeeByBoundDevice(deviceId: string) {
             COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
             COALESCE(attendance_pin, '') AS attendance_pin,
             lunch_free_minutes,
+            COALESCE(lunch_break_allowed, TRUE) AS lunch_break_allowed,
             COALESCE(qr_link_version, 1) AS qr_link_version,
             COALESCE(bound_device_name, '') AS bound_device_name,
             bound_device_at
@@ -905,6 +927,7 @@ export async function resolveEmployeeByBoundDevice(deviceId: string) {
   const hasPin = Boolean(String(emp.attendance_pin || '').trim());
   const currentVersion = Math.max(1, Number(emp.qr_link_version || 1));
   const token = hasPin ? '' : signEmployeeSessionToken(emp.id, currentVersion, cleanDeviceId);
+  const lunchPolicy = resolveEmployeeLunchPolicy(emp, settings.lunch_free_minutes);
 
   return {
     success: true,
@@ -919,10 +942,8 @@ export async function resolveEmployeeByBoundDevice(deviceId: string) {
       daily_working_hours: Number(emp.daily_working_hours || 8),
       scheduled_arrival_time: emp.scheduled_arrival_time,
       weekly_off_day: emp.weekly_off_day,
-      lunch_free_minutes:
-        emp.lunch_free_minutes !== null && emp.lunch_free_minutes !== undefined
-          ? Number(emp.lunch_free_minutes)
-          : settings.lunch_free_minutes,
+      lunch_break_allowed: lunchPolicy.lunch_break_allowed,
+      lunch_free_minutes: lunchPolicy.lunch_free_minutes,
       has_pin: hasPin,
       bound_device_name: emp.bound_device_name || '',
       bound_device_at: emp.bound_device_at || null
@@ -1025,12 +1046,14 @@ export async function resolveEmployeeFromPersonalLink(employeeId: number) {
     `SELECT id, employee_id, name, job_title, daily_working_hours,
             COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
             COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
-            lunch_free_minutes
+            lunch_free_minutes,
+            COALESCE(lunch_break_allowed, TRUE) AS lunch_break_allowed
      FROM employees WHERE id = $1`,
     [employeeId]
   );
   const emp = res.rows[0];
   if (!emp) return null;
+  const lunchPolicy = resolveEmployeeLunchPolicy(emp, settings.lunch_free_minutes);
   return {
     id: emp.id,
     employee_id: emp.employee_id,
@@ -1039,10 +1062,8 @@ export async function resolveEmployeeFromPersonalLink(employeeId: number) {
     daily_working_hours: Number(emp.daily_working_hours || 8),
     scheduled_arrival_time: emp.scheduled_arrival_time,
     weekly_off_day: emp.weekly_off_day,
-    lunch_free_minutes:
-      emp.lunch_free_minutes !== null && emp.lunch_free_minutes !== undefined
-        ? Number(emp.lunch_free_minutes)
-        : settings.lunch_free_minutes
+    lunch_break_allowed: lunchPolicy.lunch_break_allowed,
+    lunch_free_minutes: lunchPolicy.lunch_free_minutes
   };
 }
 
@@ -1060,20 +1081,22 @@ export async function getAttendanceEmployeesPublic(explicitBranchId?: number | n
             COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
             COALESCE(employment_status, 'على رأس عمله') AS employment_status,
             lunch_free_minutes,
+            COALESCE(lunch_break_allowed, TRUE) AS lunch_break_allowed,
             CASE WHEN COALESCE(TRIM(attendance_pin), '') != '' THEN TRUE ELSE FALSE END AS has_pin
      FROM employees
      WHERE branch_id = $1 AND COALESCE(TRIM(employment_status), 'على رأس عمله') <> 'منقطع عن العمل'
      ORDER BY id ASC`,
     [branchId]
   );
-  const mapped = res.rows.map((e) => ({
-    ...e,
-    daily_working_hours: Number(e.daily_working_hours || 8),
-    effective_lunch_free_minutes:
-      e.lunch_free_minutes !== null && e.lunch_free_minutes !== undefined
-        ? Number(e.lunch_free_minutes)
-        : settings.lunch_free_minutes
-  }));
+  const mapped = res.rows.map((e) => {
+    const lunchPolicy = resolveEmployeeLunchPolicy(e, settings.lunch_free_minutes);
+    return {
+      ...e,
+      daily_working_hours: Number(e.daily_working_hours || 8),
+      lunch_break_allowed: lunchPolicy.lunch_break_allowed,
+      effective_lunch_free_minutes: lunchPolicy.lunch_free_minutes
+    };
+  });
   mapped.sort((a, b) => {
     const aId = String(a?.employee_id || '').trim();
     const bId = String(b?.employee_id || '').trim();
@@ -1093,6 +1116,7 @@ export async function loginAttendanceEmployee(employeeId: number, pin?: string, 
             COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
             COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
             attendance_pin, lunch_free_minutes,
+            COALESCE(lunch_break_allowed, TRUE) AS lunch_break_allowed,
             COALESCE(qr_link_version, 1) AS qr_link_version,
             COALESCE(bound_device_id, '') AS bound_device_id,
             COALESCE(bound_device_name, '') AS bound_device_name,
@@ -1123,6 +1147,7 @@ export async function loginAttendanceEmployee(employeeId: number, pin?: string, 
   const settings = await getAttendanceSettings();
   const currentVersion = Math.max(1, Number(emp.qr_link_version || 1));
   const token = signEmployeeSessionToken(emp.id, currentVersion, cleanDeviceId);
+  const lunchPolicy = resolveEmployeeLunchPolicy(emp, settings.lunch_free_minutes);
   return {
     success: true,
     status: 200,
@@ -1135,10 +1160,8 @@ export async function loginAttendanceEmployee(employeeId: number, pin?: string, 
       daily_working_hours: Number(emp.daily_working_hours || 8),
       scheduled_arrival_time: emp.scheduled_arrival_time,
       weekly_off_day: emp.weekly_off_day,
-      lunch_free_minutes:
-        emp.lunch_free_minutes !== null && emp.lunch_free_minutes !== undefined
-          ? Number(emp.lunch_free_minutes)
-          : settings.lunch_free_minutes,
+      lunch_break_allowed: lunchPolicy.lunch_break_allowed,
+      lunch_free_minutes: lunchPolicy.lunch_free_minutes,
       bound_device_name: emp.bound_device_name || '',
       bound_device_at: emp.bound_device_at || null
     }
@@ -1154,6 +1177,7 @@ export async function updateEmployeeAttendanceSchedule(
     weekly_off_day?: string;
     attendance_pin?: string;
     lunch_free_minutes?: number | null | '';
+    lunch_break_allowed?: boolean;
   }
 ) {
   await ensureAttendanceSchema();
@@ -1185,6 +1209,10 @@ export async function updateEmployeeAttendanceSchedule(
       : data.lunch_free_minutes !== undefined && !Number.isNaN(Number(data.lunch_free_minutes))
         ? Math.min(180, Math.max(0, Math.round(Number(data.lunch_free_minutes))))
         : emp.lunch_free_minutes;
+  const lunchAllowed =
+    data.lunch_break_allowed !== undefined
+      ? normalizeLunchBreakAllowed(data.lunch_break_allowed)
+      : normalizeLunchBreakAllowed(emp.lunch_break_allowed);
 
   const monthlyHours = Math.round(dailyHours * 30 * 100) / 100;
 
@@ -1196,12 +1224,14 @@ export async function updateEmployeeAttendanceSchedule(
          monthly_working_hours = $4::numeric,
          weekly_off_day = $5,
          attendance_pin = $6,
-         lunch_free_minutes = $7
-     WHERE id = $8
+         lunch_free_minutes = $7,
+         lunch_break_allowed = $8
+     WHERE id = $9
      RETURNING id, employee_id, name, job_title, daily_working_hours,
                scheduled_arrival_time, COALESCE(scheduled_arrival_time_2, '') AS scheduled_arrival_time_2,
-               weekly_off_day, attendance_pin, lunch_free_minutes`,
-    [arrivalTime, arrivalTime2, dailyHours, monthlyHours, weeklyOff, pin, lunchFree, employeeId]
+               weekly_off_day, attendance_pin, lunch_free_minutes,
+               COALESCE(lunch_break_allowed, TRUE) AS lunch_break_allowed`,
+    [arrivalTime, arrivalTime2, dailyHours, monthlyHours, weeklyOff, pin, lunchFree, lunchAllowed, employeeId]
   );
   return res.rows[0];
 }
@@ -1251,7 +1281,8 @@ export async function getEmployeeAttendanceStatus(employeeId: number, monthParam
             e.employee_id, e.name, e.job_title, e.daily_working_hours,
             COALESCE(NULLIF(e.scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
             COALESCE(NULLIF(e.weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
-            e.lunch_free_minutes
+            e.lunch_free_minutes,
+            COALESCE(e.lunch_break_allowed, TRUE) AS lunch_break_allowed
      FROM employees e
      LEFT JOIN branches b ON b.id = e.branch_id
      WHERE e.id = $1`,
@@ -1262,10 +1293,8 @@ export async function getEmployeeAttendanceStatus(employeeId: number, monthParam
   const empBranchId = await resolveBranchId(emp.branch_id ?? null);
   const settings = await getAttendanceSettings(empBranchId);
 
-  const lunchMinutes =
-    emp.lunch_free_minutes !== null && emp.lunch_free_minutes !== undefined
-      ? Number(emp.lunch_free_minutes)
-      : settings.lunch_free_minutes;
+  const lunchPolicy = resolveEmployeeLunchPolicy(emp, settings.lunch_free_minutes);
+  const lunchMinutes = lunchPolicy.lunch_free_minutes;
 
   const todayAmman = getAmmanDateString();
   const todayEffectiveArrival = await getEffectiveScheduledArrival(employeeId, todayAmman, emp.scheduled_arrival_time);
@@ -1402,6 +1431,7 @@ export async function getEmployeeAttendanceStatus(employeeId: number, monthParam
       daily_working_hours: Number(emp.daily_working_hours || 8),
       scheduled_arrival_time: todayEffectiveArrival,
       weekly_off_day: emp.weekly_off_day,
+      lunch_break_allowed: lunchPolicy.lunch_break_allowed,
       lunch_free_minutes: lunchMinutes
     },
     state,
@@ -1623,7 +1653,7 @@ export async function performAttendanceAction(params: {
   }
 
   const empRes = await pool.query(
-    `SELECT id, branch_id, name, lunch_free_minutes FROM employees WHERE id = $1`,
+    `SELECT id, branch_id, name, lunch_free_minutes, COALESCE(lunch_break_allowed, TRUE) AS lunch_break_allowed FROM employees WHERE id = $1`,
     [employeeId]
   );
   const emp = empRes.rows[0];
@@ -1632,6 +1662,16 @@ export async function performAttendanceAction(params: {
   const empBranchId = await resolveBranchId(emp.branch_id ?? null);
   const settings = await getAttendanceSettings(empBranchId);
   const normalizedBreakType = params.breakType === 'lunch' ? 'lunch' : 'regular';
+  const lunchPolicy = resolveEmployeeLunchPolicy(emp, settings.lunch_free_minutes);
+
+  if (action === 'depart' && normalizedBreakType === 'lunch' && !lunchPolicy.lunch_break_allowed) {
+    return {
+      success: false,
+      status: 400,
+      error: 'غير مصرّح لك باستراحة غداء حسب إعدادات دوامك — يمكنك تسجيل مغادرة استراحة عادية فقط'
+    };
+  }
+
   const requiresQr =
     action === 'return' ||
     action === 'check_out' ||
@@ -1656,10 +1696,7 @@ export async function performAttendanceAction(params: {
     verifiedDeviceId = qr.deviceId;
   }
 
-  const lunchFreeMinutes =
-    emp.lunch_free_minutes !== null && emp.lunch_free_minutes !== undefined
-      ? Number(emp.lunch_free_minutes)
-      : settings.lunch_free_minutes;
+  const lunchFreeMinutes = lunchPolicy.lunch_free_minutes;
   const lunchAllowanceSec = Math.max(0, Math.round(lunchFreeMinutes * 60));
 
   const client = await pool.connect();
@@ -2043,6 +2080,7 @@ export async function getAttendanceAdminOverview(explicitBranchId?: number | nul
               COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
               COALESCE(attendance_pin, '') AS attendance_pin,
               lunch_free_minutes,
+              COALESCE(lunch_break_allowed, TRUE) AS lunch_break_allowed,
               COALESCE(employment_status, 'على رأس عمله') AS employment_status,
               COALESCE(qr_link_version, 1) AS qr_link_version,
               COALESCE(bound_device_id, '') AS bound_device_id,
@@ -2078,6 +2116,7 @@ export async function getAttendanceAdminOverview(explicitBranchId?: number | nul
         ...e,
         phone: e.phone || '',
         daily_working_hours: Number(e.daily_working_hours || 8),
+        lunch_break_allowed: normalizeLunchBreakAllowed(e.lunch_break_allowed),
         qr_link_version: Math.max(1, Number(e.qr_link_version || 1)),
         bound_device_id: e.bound_device_id || '',
         bound_device_name: e.bound_device_name || '',
@@ -2215,7 +2254,7 @@ export async function adminForceCheckoutLog(logId: number) {
   try {
     await client.query('BEGIN');
     const logRes = await client.query(
-      `SELECT l.*, e.lunch_free_minutes FROM attendance_logs l
+      `SELECT l.*, e.lunch_free_minutes, COALESCE(e.lunch_break_allowed, TRUE) AS lunch_break_allowed FROM attendance_logs l
        JOIN employees e ON e.id = l.employee_id
        WHERE l.id = $1 FOR UPDATE`,
       [logId]
@@ -2230,10 +2269,7 @@ export async function adminForceCheckoutLog(logId: number) {
       return { success: false, status: 409, error: 'هذا الدوام مكتمل بالفعل' };
     }
 
-    const lunchMinutes =
-      log.lunch_free_minutes !== null && log.lunch_free_minutes !== undefined
-        ? Number(log.lunch_free_minutes)
-        : settings.lunch_free_minutes;
+    const lunchMinutes = resolveEmployeeLunchPolicy(log, settings.lunch_free_minutes).lunch_free_minutes;
     const lunchAllowanceSec = Math.max(0, Math.round(lunchMinutes * 60));
 
     const nowDate = new Date();

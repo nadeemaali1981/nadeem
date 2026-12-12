@@ -655,6 +655,7 @@ async function initSchema() {
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS scheduled_arrival_time TEXT DEFAULT '09:00';
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS scheduled_arrival_time_2 TEXT DEFAULT '';
         ALTER TABLE employees ADD COLUMN IF NOT EXISTS lunch_free_minutes INTEGER DEFAULT NULL;
+        ALTER TABLE employees ADD COLUMN IF NOT EXISTS lunch_break_allowed BOOLEAN DEFAULT TRUE;
         ALTER TABLE employee_attendance ADD COLUMN IF NOT EXISTS scheduled_arrival_time TEXT DEFAULT '';
         ALTER TABLE employee_attendance ADD COLUMN IF NOT EXISTS lunch_out TEXT DEFAULT '';
         ALTER TABLE employee_attendance ADD COLUMN IF NOT EXISTS lunch_in TEXT DEFAULT '';
@@ -4568,6 +4569,10 @@ async function updateEmployee(id, data) {
   const newScheduledArrivalTime2 = data.scheduled_arrival_time_2 !== undefined
     ? String(data.scheduled_arrival_time_2 || '').trim()
     : (existing.scheduled_arrival_time_2 || '');
+  const parseLunchAllowed = (val) => !(val === false || val === 0 || val === '0' || val === 'false');
+  const newLunchBreakAllowed = data.lunch_break_allowed !== undefined
+    ? parseLunchAllowed(data.lunch_break_allowed)
+    : parseLunchAllowed(existing.lunch_break_allowed);
   const newLunchFreeMinutes = data.lunch_free_minutes !== undefined
     ? (data.lunch_free_minutes === '' || data.lunch_free_minutes === null
         ? null
@@ -4597,7 +4602,8 @@ async function updateEmployee(id, data) {
       social_security_salary = ?,
       scheduled_arrival_time = ?,
       scheduled_arrival_time_2 = ?,
-      lunch_free_minutes = ?
+      lunch_free_minutes = ?,
+      lunch_break_allowed = ?
     WHERE id = ?`,
     [
       newEmpId,
@@ -4622,6 +4628,7 @@ async function updateEmployee(id, data) {
       newScheduledArrivalTime,
       newScheduledArrivalTime2,
       newLunchFreeMinutes,
+      newLunchBreakAllowed,
       Number(id)
     ]
   );
@@ -4653,6 +4660,7 @@ async function updateEmployee(id, data) {
     scheduled_arrival_time: newScheduledArrivalTime,
     scheduled_arrival_time_2: newScheduledArrivalTime2,
     lunch_free_minutes: newLunchFreeMinutes,
+    lunch_break_allowed: newLunchBreakAllowed,
     social_security_status: newSocialSecurityStatus,
     leave_carryover_days: newLeaveCarryoverDays,
     leave_carryover_year: newLeaveCarryoverYear,

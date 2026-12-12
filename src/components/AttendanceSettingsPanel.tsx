@@ -72,6 +72,7 @@ interface EmployeeScheduleRow {
   employment_status?: string;
   attendance_pin: string;
   lunch_free_minutes: number | string | null;
+  lunch_break_allowed?: boolean;
 }
 
 interface TodayLogRow {
@@ -400,7 +401,8 @@ export default function AttendanceSettingsPanel() {
           scheduled_arrival_time_2: String(emp.scheduled_arrival_time_2 || '').trim(),
           daily_working_hours: Number(emp.daily_working_hours || 8),
           weekly_off_day: emp.weekly_off_day || 'الجمعة',
-          lunch_free_minutes: Number.isNaN(lunchPayload as any) ? null : lunchPayload
+          lunch_free_minutes: Number.isNaN(lunchPayload as any) ? null : lunchPayload,
+          lunch_break_allowed: emp.lunch_break_allowed !== false
         })
       });
       const data = await res.json();
@@ -1177,7 +1179,7 @@ export default function AttendanceSettingsPanel() {
                       <th style={{ textAlign: 'center', width: 220 }}>موعد الوصول (موعدان مقترحان)</th>
                       <th style={{ textAlign: 'center', width: 105 }}>الساعات اليومية</th>
                       <th style={{ textAlign: 'center', width: 130 }}>العطلة الأسبوعية</th>
-                      <th style={{ textAlign: 'center', width: 135 }}>استراحة غداء (د)</th>
+                      <th style={{ textAlign: 'center', width: 170 }}>استراحة غداء (د)</th>
                       <th style={{ textAlign: 'center', width: 195 }}>رابط هاتف الموظف (QR)</th>
                       <th style={{ textAlign: 'center', width: 95 }}>الحالة</th>
                     </tr>
@@ -1293,35 +1295,83 @@ export default function AttendanceSettingsPanel() {
                               ))}
                             </select>
                           </td>
-                          <td>
-                            <input
-                              type="text"
-                              inputMode="numeric"
-                              placeholder={`عام (${settings.lunch_free_minutes} د)`}
-                              className="form-input"
-                              value={
-                                emp.lunch_free_minutes === null || emp.lunch_free_minutes === undefined
-                                  ? ''
-                                  : String(emp.lunch_free_minutes)
-                              }
-                              onChange={(e) => {
-                                const cleaned = e.target.value.replace(/[^\d]/g, '').slice(0, 3);
-                                handleEmpFieldChange(
-                                  emp.id,
-                                  'lunch_free_minutes',
-                                  cleaned === '' ? '' : cleaned,
-                                  450
-                                );
-                              }}
-                              onBlur={() => {
-                                const latest = employeesRef.current.find((r) => r.id === emp.id) || emp;
-                                if (dirtyEmpIdsRef.current.has(emp.id)) {
-                                  handleSaveEmployeeSchedule(latest);
+                          <td style={{ textAlign: 'center' }}>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', alignItems: 'center' }}>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleEmpFieldChange(
+                                    emp.id,
+                                    'lunch_break_allowed',
+                                    emp.lunch_break_allowed === false ? true : false,
+                                    50
+                                  )
                                 }
-                              }}
-                              title="مدة استراحة الغداء المجانية بالدقائق لهذا الموظف (اتركها فارغة لاستخدام المدة العامة)"
-                              style={{ height: 32, textAlign: 'center', fontWeight: 700, borderColor: '#7dd3fc' }}
-                            />
+                                title={
+                                  emp.lunch_break_allowed === false
+                                    ? 'غير مصرّح لهذا الموظف باستراحة غداء — اضغط للتصريح'
+                                    : 'مصرّح لهذا الموظف باستراحة غداء — اضغط لإلغاء التصريح'
+                                }
+                                style={{
+                                  width: '100%',
+                                  height: 26,
+                                  borderRadius: 6,
+                                  fontSize: '0.73rem',
+                                  fontWeight: 800,
+                                  cursor: 'pointer',
+                                  border: emp.lunch_break_allowed === false ? '1px solid #fca5a5' : '1px solid #86efac',
+                                  background: emp.lunch_break_allowed === false ? '#fef2f2' : '#f0fdf4',
+                                  color: emp.lunch_break_allowed === false ? '#b91c1c' : '#166534',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  gap: 4
+                                }}
+                              >
+                                {emp.lunch_break_allowed === false ? '🚫 غير مصرّح' : '✅ مصرّح'}
+                              </button>
+                              {emp.lunch_break_allowed !== false ? (
+                                <input
+                                  type="text"
+                                  inputMode="numeric"
+                                  placeholder={`عام (${settings.lunch_free_minutes} د)`}
+                                  className="form-input"
+                                  value={
+                                    emp.lunch_free_minutes === null || emp.lunch_free_minutes === undefined
+                                      ? ''
+                                      : String(emp.lunch_free_minutes)
+                                  }
+                                  onChange={(e) => {
+                                    const cleaned = e.target.value.replace(/[^\d]/g, '').slice(0, 3);
+                                    handleEmpFieldChange(
+                                      emp.id,
+                                      'lunch_free_minutes',
+                                      cleaned === '' ? '' : cleaned,
+                                      450
+                                    );
+                                  }}
+                                  onBlur={() => {
+                                    const latest = employeesRef.current.find((r) => r.id === emp.id) || emp;
+                                    if (dirtyEmpIdsRef.current.has(emp.id)) {
+                                      handleSaveEmployeeSchedule(latest);
+                                    }
+                                  }}
+                                  title="مدة استراحة الغداء المجانية بالدقائق لهذا الموظف (اتركها فارغة لاستخدام المدة العامة)"
+                                  style={{ height: 28, textAlign: 'center', fontWeight: 700, borderColor: '#7dd3fc', fontSize: '0.82rem' }}
+                                />
+                              ) : (
+                                <span
+                                  style={{
+                                    fontSize: '0.7rem',
+                                    fontWeight: 700,
+                                    color: '#94a3b8',
+                                    lineHeight: 1.25
+                                  }}
+                                >
+                                  بدون استراحة غداء
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td style={{ textAlign: 'center' }}>
                             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', alignItems: 'center' }}>

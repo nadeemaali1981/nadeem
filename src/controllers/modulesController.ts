@@ -5008,7 +5008,15 @@ let globalLunchFreeMinutes: number = 30;
   }
 };
 
+function isActiveEmployeeLunchAllowed(): boolean {
+  const activeEmpObj = (currentEmployeesList || []).find((e: any) => Number(e.id) === Number(activeEmployeeDetailId));
+  if (!activeEmpObj) return true;
+  const v = activeEmpObj.lunch_break_allowed;
+  return !(v === false || v === 0 || v === '0' || v === 'false');
+}
+
 function getActiveEmployeeLunchFreeMinutes(): number {
+  if (!isActiveEmployeeLunchAllowed()) return 0;
   const activeEmpObj = (currentEmployeesList || []).find((e: any) => Number(e.id) === Number(activeEmployeeDetailId));
   if (
     activeEmpObj &&
@@ -5040,12 +5048,16 @@ function renderEmployeeAttendanceTable() {
   const activeEmpObj = (currentEmployeesList || []).find((e: any) => Number(e.id) === Number(activeEmployeeDetailId));
   const defaultEmpArrival = String(activeEmpObj?.scheduled_arrival_time || '09:00').trim() || '09:00';
   const defaultEmpArrival2 = String(activeEmpObj?.scheduled_arrival_time_2 || '').trim();
+  const lunchAllowed = isActiveEmployeeLunchAllowed();
   const effectiveLunchFreeMins = getActiveEmployeeLunchFreeMinutes();
   const autoArrivalBadge = document.getElementById('empAutoArrivalSummaryBadge');
   if (autoArrivalBadge) {
+    const lunchSummaryText = lunchAllowed
+      ? `🍽️ استراحة غداء مجانية: ${effectiveLunchFreeMins} د`
+      : '🚫 استراحة غداء: غير مصرّح';
     autoArrivalBadge.textContent = defaultEmpArrival2
-      ? `⏰ مواعيد الوصول المعتمدة (تلقائي): ${defaultEmpArrival}  |  ${defaultEmpArrival2}  •  🍽️ استراحة غداء مجانية: ${effectiveLunchFreeMins} د`
-      : `⏰ موعد الوصول المعتمد (تلقائي): ${defaultEmpArrival}  •  🍽️ استراحة غداء مجانية: ${effectiveLunchFreeMins} د`;
+      ? `⏰ مواعيد الوصول المعتمدة (تلقائي): ${defaultEmpArrival}  |  ${defaultEmpArrival2}  •  ${lunchSummaryText}`
+      : `⏰ موعد الوصول المعتمد (تلقائي): ${defaultEmpArrival}  •  ${lunchSummaryText}`;
   }
 
   const parseHHMM = (t: string) => {
@@ -5075,6 +5087,7 @@ function renderEmployeeAttendanceTable() {
     const sLeave = Number(row.second_leave_hours || 0);
     const lBreak = Number(row.lunch_break_hours || 0);
     const finalH = Number(row.final_work_hours || 0);
+    const lockEmptyLunch = !lunchAllowed && !row.lunch_out && !row.lunch_in && lBreak <= 0;
 
     const lunchTotalMins = computeMinutesDiffBetweenTimes(row.lunch_out || '', row.lunch_in || '');
     const lunchDeductMins = hoursToExactMinutes(lBreak);
@@ -5156,12 +5169,15 @@ function renderEmployeeAttendanceTable() {
         <td>
           <input type="time" class="form-input" id="empAttBreakIn_${key}" value="${escapeHtml(row.break_in || '')}" onchange="onEmployeeAttendanceDateChange('${key}', 'break_in', this.value)" style="text-align: center; direction: ltr;">
         </td>
-        <td style="background: #f0f9ff;">
-          <input type="time" class="form-input" id="empAttLunchOut_${key}" value="${escapeHtml(row.lunch_out || '')}" onchange="onEmployeeAttendanceDateChange('${key}', 'lunch_out', this.value)" title="وقت الخروج لاستراحة الغداء (${effectiveLunchFreeMins} دقيقة مجانية)" style="text-align: center; direction: ltr; border-color: #7dd3fc;">
+        ${lockEmptyLunch
+          ? `<td style="background: #f8fafc; text-align: center;" title="غير مصرّح لهذا الموظف باستراحة غداء"><span style="font-size: 0.72rem; font-weight: 700; color: #94a3b8;">غير مصرّح</span></td>
+        <td style="background: #f8fafc; text-align: center;" title="غير مصرّح لهذا الموظف باستراحة غداء"><span style="font-size: 0.72rem; font-weight: 700; color: #94a3b8;">—</span></td>`
+          : `<td style="background: #f0f9ff;">
+          <input type="time" class="form-input" id="empAttLunchOut_${key}" value="${escapeHtml(row.lunch_out || '')}" onchange="onEmployeeAttendanceDateChange('${key}', 'lunch_out', this.value)" title="وقت الخروج لاستراحة الغداء (${lunchAllowed ? `${effectiveLunchFreeMins} دقيقة مجانية` : 'غير مصرّح — يُخصم بالكامل'})" style="text-align: center; direction: ltr; border-color: #7dd3fc;">
         </td>
         <td style="background: #f0f9ff;">
-          <input type="time" class="form-input" id="empAttLunchIn_${key}" value="${escapeHtml(row.lunch_in || '')}" onchange="onEmployeeAttendanceDateChange('${key}', 'lunch_in', this.value)" title="وقت العودة من استراحة الغداء (${effectiveLunchFreeMins} دقيقة مجانية)" style="text-align: center; direction: ltr; border-color: #7dd3fc;">
-        </td>
+          <input type="time" class="form-input" id="empAttLunchIn_${key}" value="${escapeHtml(row.lunch_in || '')}" onchange="onEmployeeAttendanceDateChange('${key}', 'lunch_in', this.value)" title="وقت العودة من استراحة الغداء (${lunchAllowed ? `${effectiveLunchFreeMins} دقيقة مجانية` : 'غير مصرّح — يُخصم بالكامل'})" style="text-align: center; direction: ltr; border-color: #7dd3fc;">
+        </td>`}
         <td>
           <input type="time" class="form-input" id="empAttOut_${key}" value="${escapeHtml(row.check_out || '')}" onchange="onEmployeeAttendanceDateChange('${key}', 'check_out', this.value)" style="text-align: center; direction: ltr;">
         </td>
@@ -5191,10 +5207,12 @@ function renderEmployeeAttendanceTable() {
         <td>
           <input type="text" inputmode="numeric" class="form-input" id="empAttSecondLeave_${key}" value="${sLeave > 0 ? formatHoursAsTime(sLeave) : ''}" placeholder="00:00" onchange="onEmployeeAttendanceDateChange('${key}', 'second_leave_hours', this.value)" style="text-align: center; font-weight: 700; color: #7c3aed; direction: ltr;">
         </td>
-        <td style="background: #f0f9ff;">
-          <input type="text" inputmode="numeric" class="form-input erp-locked-field" id="empAttLunchHrs_${key}" value="${lBreak > 0 ? formatHoursAsTime(lBreak) : ''}" placeholder="00:00" readonly tabindex="-1" title="خصم استراحة غداء التلقائي (ما يتجاوز ${effectiveLunchFreeMins} دقيقة مجانية فقط يُخصم من ساعات العمل)" style="text-align: center; font-weight: 700; color: ${lBreak > 0 ? '#b91c1c' : '#0369a1'}; direction: ltr;">
+        ${lockEmptyLunch
+          ? `<td style="background: #f8fafc; text-align: center;" title="غير مصرّح لهذا الموظف باستراحة غداء"><span style="font-size: 0.72rem; font-weight: 700; color: #94a3b8;">—</span></td>`
+          : `<td style="background: #f0f9ff;">
+          <input type="text" inputmode="numeric" class="form-input erp-locked-field" id="empAttLunchHrs_${key}" value="${lBreak > 0 ? formatHoursAsTime(lBreak) : ''}" placeholder="00:00" readonly tabindex="-1" title="خصم استراحة غداء التلقائي (${lunchAllowed ? `ما يتجاوز ${effectiveLunchFreeMins} دقيقة مجانية فقط يُخصم من ساعات العمل` : 'غير مصرّح — يُخصم الوقت بالكامل'})" style="text-align: center; font-weight: 700; color: ${lBreak > 0 ? '#b91c1c' : '#0369a1'}; direction: ltr;">
           ${lunchBadgeHtml}
-        </td>
+        </td>`}
         <td style="background: #ecfdf5; font-weight: 900; color: #065f46; direction: ltr;" id="empAttFinal_${key}">
           ${formatHoursAsTime(finalH)}
         </td>
@@ -5292,6 +5310,9 @@ async function reloadActiveEmployeeAttendancePreservingFilters(silent: boolean =
     }
     if (updatedEmp.lunch_free_minutes !== undefined) {
       empObj.lunch_free_minutes = updatedEmp.lunch_free_minutes;
+    }
+    if (updatedEmp.lunch_break_allowed !== undefined) {
+      empObj.lunch_break_allowed = updatedEmp.lunch_break_allowed !== false;
     }
   }
   if (Number(activeEmployeeDetailId) === targetId) {
@@ -6019,13 +6040,20 @@ window.openEditEmployeeModal = function(empId: number, source?: string) {
   }
   if (showQrFields) {
     const schedInp = document.getElementById('empFormScheduledArrival') as HTMLInputElement | null;
+    const lunchAllowedSel = document.getElementById('empFormLunchAllowed') as HTMLSelectElement | null;
     const lunchInp = document.getElementById('empFormLunchMinutes') as HTMLInputElement | null;
     const qrPreviewInp = document.getElementById('empFormQrLinkPreview') as HTMLInputElement | null;
     if (schedInp) schedInp.value = String(emp.scheduled_arrival_time || '09:00').trim() || '09:00';
+    const isLunchPermitted = !(emp.lunch_break_allowed === false || emp.lunch_break_allowed === 0 || emp.lunch_break_allowed === '0' || emp.lunch_break_allowed === 'false');
+    if (lunchAllowedSel) {
+      lunchAllowedSel.value = isLunchPermitted ? 'true' : 'false';
+    }
     if (lunchInp) {
       lunchInp.value = emp.lunch_free_minutes !== undefined && emp.lunch_free_minutes !== null && emp.lunch_free_minutes !== ''
         ? String(emp.lunch_free_minutes)
         : '';
+      lunchInp.disabled = !isLunchPermitted;
+      lunchInp.style.opacity = isLunchPermitted ? '1' : '0.5';
     }
     if (qrPreviewInp) qrPreviewInp.value = 'جاري تجهيز رابط QR...';
     fetch('/api/attendance/admin/employees/' + emp.id + '/personal-link', { cache: 'no-store' })
@@ -7465,6 +7493,9 @@ window.submitAddEmployee = async function(e) {
   if (!isQrSectionVisible) {
     delete data.scheduled_arrival_time;
     delete data.lunch_free_minutes;
+    delete data.lunch_break_allowed;
+  } else if (data.lunch_break_allowed !== undefined) {
+    data.lunch_break_allowed = data.lunch_break_allowed === 'false' ? false : true;
   }
 
   if (data.current_year_start_date && !data.hire_date) {

@@ -27,6 +27,7 @@ interface EmployeeUser {
   daily_working_hours: number;
   scheduled_arrival_time: string;
   weekly_off_day: string;
+  lunch_break_allowed?: boolean;
   lunch_free_minutes: number;
   has_pin?: boolean;
   bound_device_name?: string;
@@ -735,6 +736,19 @@ export default function EmployeeAttendancePage() {
         resolvedAction = requestedAction;
       }
 
+      if (resolvedAction === 'depart_lunch' && currentUser.lunch_break_allowed === false) {
+        await stopScannerInstance();
+        setScannerOpen(false);
+        setScannerAction(null);
+        scannerActionRef.current = null;
+        setPendingActiveQrToken(null);
+        setFeedback({
+          type: 'error',
+          text: 'غير مصرّح لك باستراحة غداء حسب إعدادات دوامك — يمكنك استخدام استراحة عادية فقط'
+        });
+        return;
+      }
+
       isProcessingRef.current = true;
       lastScanAtRef.current = now;
       setActionBusy(true);
@@ -977,6 +991,14 @@ export default function EmployeeAttendancePage() {
     const currentUser = userRef.current;
     if (!currentUser?.id || isProcessingRef.current) return;
 
+    if (breakType === 'lunch' && currentUser.lunch_break_allowed === false) {
+      setFeedback({
+        type: 'error',
+        text: 'غير مصرّح لك باستراحة غداء حسب إعدادات دوامك — يمكنك استخدام استراحة عادية فقط'
+      });
+      return;
+    }
+
     if (!skipConfirm) {
       const confirmText =
         breakType === 'lunch'
@@ -1156,6 +1178,7 @@ export default function EmployeeAttendancePage() {
   let liveLunchRemainingSec = 0;
   let liveLunchOvertimeSec = 0;
   let isOvernightShift = false;
+  const isLunchBreakAllowed = user?.lunch_break_allowed !== false;
 
   if (attendanceState === 'completed' && completedLog) {
     liveWorkSeconds = Number(completedLog.net_work_seconds || 0);
@@ -1959,7 +1982,13 @@ export default function EmployeeAttendancePage() {
 
                   {attendanceState === 'active' && (
                     <>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.65rem' }}>
+                      <div
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: isLunchBreakAllowed ? '1fr 1fr' : '1fr',
+                          gap: '0.65rem'
+                        }}
+                      >
                         <button
                           type="button"
                           disabled={actionBusy}
@@ -1979,30 +2008,32 @@ export default function EmployeeAttendancePage() {
                           <div style={{ fontSize: '0.7rem', fontWeight: 600, opacity: 0.85 }}>بدون QR • تُخصم من الدوام</div>
                         </button>
 
-                        <button
-                          type="button"
-                          disabled={actionBusy}
-                          onClick={() =>
-                            requireQrForLunchDepart ? openScannerFor('depart_lunch') : handleDepart('lunch')
-                          }
-                          style={{
-                            padding: '0.85rem 0.75rem',
-                            borderRadius: 12,
-                            border: '1.5px solid #0284c7',
-                            background: '#f0f9ff',
-                            color: '#075985',
-                            fontSize: '0.88rem',
-                            fontWeight: 800,
-                            cursor: actionBusy ? 'wait' : 'pointer'
-                          }}
-                        >
-                          {requireQrForLunchDepart ? '📷 مغادرة غداء (QR)' : '🍽️ مغادرة غداء'}
-                          <div style={{ fontSize: '0.7rem', fontWeight: 600, opacity: 0.85 }}>
-                            {requireQrForLunchDepart
-                              ? `يتطلب مسح QR • ${user.lunch_free_minutes} د مجانية`
-                              : `بدون QR • ${user.lunch_free_minutes} د مجانية`}
-                          </div>
-                        </button>
+                        {isLunchBreakAllowed && (
+                          <button
+                            type="button"
+                            disabled={actionBusy}
+                            onClick={() =>
+                              requireQrForLunchDepart ? openScannerFor('depart_lunch') : handleDepart('lunch')
+                            }
+                            style={{
+                              padding: '0.85rem 0.75rem',
+                              borderRadius: 12,
+                              border: '1.5px solid #0284c7',
+                              background: '#f0f9ff',
+                              color: '#075985',
+                              fontSize: '0.88rem',
+                              fontWeight: 800,
+                              cursor: actionBusy ? 'wait' : 'pointer'
+                            }}
+                          >
+                            {requireQrForLunchDepart ? '📷 مغادرة غداء (QR)' : '🍽️ مغادرة غداء'}
+                            <div style={{ fontSize: '0.7rem', fontWeight: 600, opacity: 0.85 }}>
+                              {requireQrForLunchDepart
+                                ? `يتطلب مسح QR • ${user.lunch_free_minutes} د مجانية`
+                                : `بدون QR • ${user.lunch_free_minutes} د مجانية`}
+                            </div>
+                          </button>
+                        )}
                       </div>
 
                       <button
@@ -2281,9 +2312,16 @@ export default function EmployeeAttendancePage() {
                     </div>
 
                     <div style={{ background: '#f8fafc', borderRadius: 12, padding: '0.8rem', border: '1px solid #e2e8f0' }}>
-                      <div style={{ fontSize: '0.75rem', color: '#64748b', fontWeight: 700 }}>مدة الغداء المجانية</div>
-                      <div style={{ fontSize: '1.1rem', fontWeight: 800, color: '#0284c7', marginTop: 2 }}>
-                        {user.lunch_free_minutes} دقيقة
+                      <div style={{ fontSize: '0.75rem', color: '#64748b', fontWeight: 700 }}>استراحة الغداء</div>
+                      <div
+                        style={{
+                          fontSize: '1.1rem',
+                          fontWeight: 800,
+                          color: isLunchBreakAllowed ? '#0284c7' : '#b91c1c',
+                          marginTop: 2
+                        }}
+                      >
+                        {isLunchBreakAllowed ? `${user.lunch_free_minutes} دقيقة مجانية` : '🚫 غير مصرّح'}
                       </div>
                     </div>
                   </div>
@@ -2581,29 +2619,31 @@ export default function EmployeeAttendancePage() {
               ☕ تسجيل مغادرة استراحة عادية (تُخصم من الدوام)
             </button>
 
-            <button
-              type="button"
-              disabled={actionBusy}
-              onClick={() =>
-                requireQrForLunchDepart
-                  ? processQrToken(pendingActiveQrToken, 'depart_lunch')
-                  : handleDepart('lunch', true)
-              }
-              style={{
-                width: '100%',
-                padding: '0.85rem',
-                borderRadius: 12,
-                border: '1.5px solid #0284c7',
-                background: '#f0f9ff',
-                color: '#075985',
-                fontSize: '0.92rem',
-                fontWeight: 800,
-                cursor: 'pointer'
-              }}
-            >
-              🍽️ تسجيل مغادرة غداء ({user?.lunch_free_minutes ?? 30} دقيقة مجانية
-              {requireQrForLunchDepart ? ' • عبر QR' : ''})
-            </button>
+            {isLunchBreakAllowed && (
+              <button
+                type="button"
+                disabled={actionBusy}
+                onClick={() =>
+                  requireQrForLunchDepart
+                    ? processQrToken(pendingActiveQrToken, 'depart_lunch')
+                    : handleDepart('lunch', true)
+                }
+                style={{
+                  width: '100%',
+                  padding: '0.85rem',
+                  borderRadius: 12,
+                  border: '1.5px solid #0284c7',
+                  background: '#f0f9ff',
+                  color: '#075985',
+                  fontSize: '0.92rem',
+                  fontWeight: 800,
+                  cursor: 'pointer'
+                }}
+              >
+                🍽️ تسجيل مغادرة غداء ({user?.lunch_free_minutes ?? 30} دقيقة مجانية
+                {requireQrForLunchDepart ? ' • عبر QR' : ''})
+              </button>
+            )}
 
             <button
               type="button"
