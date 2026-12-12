@@ -1,5 +1,5 @@
 'use client';
-import React, { memo, useState, useEffect, useMemo, useCallback } from 'react';
+import React, { memo, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { BRANCH_CHANGED_EVENT, branchStorageKey } from '@/lib/branchClient';
 
 interface BankAccount {
@@ -132,6 +132,7 @@ function BanksContent() {
   const [expenseOptions, setExpenseOptions] = useState<ExpenseDefOption[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
   const [savingTx, setSavingTx] = useState<boolean>(false);
+  const pendingPreferredAccountIdRef = useRef<number | 'overview' | null>(null);
 
   // Add movement form state
   const [txDate, setTxDate] = useState<string>(getTodayStr());
@@ -213,15 +214,21 @@ function BanksContent() {
         const safeList = Array.isArray(list) ? list : [];
         setAccounts(safeList);
 
+        const queuedTarget = pendingPreferredAccountIdRef.current;
+        if (queuedTarget !== null) {
+          pendingPreferredAccountIdRef.current = null;
+        }
+        const effectivePreferred = preferredAccountId !== undefined ? preferredAccountId : (queuedTarget !== null ? queuedTarget : undefined);
+
         let nextActive: number | 'overview' =
-          preferredAccountId !== undefined ? preferredAccountId : activeAccountId;
+          effectivePreferred !== undefined ? effectivePreferred : activeAccountId;
 
         // If preferred/current doesn't exist anymore, fallback to first account or overview
         if (nextActive !== 'overview' && !safeList.some((a) => a.id === nextActive)) {
           nextActive = safeList.length > 0 ? safeList[0].id : 'overview';
         }
         // On first open with accounts, open first account directly if overview wasn't explicitly requested
-        if (preferredAccountId === undefined && activeAccountId === 'overview' && safeList.length > 0 && !activeAccountDetails) {
+        if (effectivePreferred === undefined && activeAccountId === 'overview' && safeList.length > 0 && !activeAccountDetails) {
           nextActive = safeList[0].id;
         }
 
@@ -247,11 +254,13 @@ function BanksContent() {
       loadBanksData(preferredId);
     };
     (window as any).openBankAccountById = (accountId: number) => {
+      pendingPreferredAccountIdRef.current = accountId;
+      setActiveAccountId(accountId);
       if (typeof (window as any).switchTab === 'function') {
         (window as any).switchTab('banks');
+      } else {
+        loadBanksData(accountId);
       }
-      setActiveAccountId(accountId);
-      loadBanksData(accountId);
     };
     const onBranchChanged = () => {
       setActiveAccountId('overview');
@@ -577,7 +586,8 @@ function BanksContent() {
     if (!confirm('هل أنت متأكد من حذف هذه الحركة البنكية؟')) return;
     try {
       const res = await fetch(`/api/modules/banks/transactions/${txId}`, { method: 'DELETE' });
-      if (!res.ok) throw new Error('تعذر حذف الحركة');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.error || 'تعذر حذف الحركة');
       if (typeof (window as any).showToast === 'function') {
         (window as any).showToast('تم حذف الحركة البنكية بنجاح');
       }

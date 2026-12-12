@@ -445,9 +445,9 @@ async function loadSheet(dateStr) {
       personal: data.deposit_personal || 0,
       business: data.deposit_business || 0,
       owner_hand: data.deposit_owner_hand || 0,
-      personal_date: data.deposit_personal_date || state.sheet_date || '',
-      business_date: data.deposit_business_date || state.sheet_date || '',
-      owner_hand_date: data.deposit_owner_hand_date || state.sheet_date || ''
+      personal_date: data.deposit_personal_date || state.date || '',
+      business_date: data.deposit_business_date || state.date || '',
+      owner_hand_date: data.deposit_owner_hand_date || state.date || ''
     };
 
     state.notes = data.notes || '';
@@ -483,9 +483,6 @@ async function loadSheet(dateStr) {
     // Filter out any blank rows without data
     filterEmptyRows();
 
-    renderUI();
-    recalculateAll();
-
     // التحقق مما إذا كان الدفتر يحتوي على أرقام أو بيانات مسجلة فعلياً
     const hasExistingRecord = Boolean(
       (Number(data.sales_cash || 0) > 0) ||
@@ -505,6 +502,9 @@ async function loadSheet(dateStr) {
 
     state.hasSavedData = hasExistingRecord;
     state.updatedAt = data.updated_at || null;
+
+    renderUI();
+    recalculateAll();
 
     // تطبيق حالة القفل بناءً على وجود سجل سابق
     setSheetLockedState(state.hasSavedData);
@@ -677,13 +677,30 @@ function renderBankDepositsTable() {
     const slipLabel = `فيشة إيداع - ${rowName || getBankDepositAccountLabel(selectedKey) || 'حساب بنكي'}`;
     const btnId = `btn_slip_dep_${idx}`;
     const labelId = `label_slip_dep_${idx}`;
+    const hasAmt = parseFloat(row.amount1) > 0;
+    const isMissingAccount = hasAmt && !selectedKey && !matchedInList;
+    const linkedBankId = selectedKey.startsWith('bank:') ? parseInt(selectedKey.slice(5), 10) : 0;
+    const statusHintHtml = isMissingAccount
+      ? `<div style="margin-top: 3px; font-size: 0.72rem; font-weight: 700; color: #dc2626;">⚠️ يرجى اختيار الحساب البنكي ليتم تثبيت الإيداع في كشف البنك</div>`
+      : (hasAmt && linkedBankId > 0 && state.hasSavedData
+        ? `<div style="margin-top: 3px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+            <button type="button"
+              onclick="event.stopPropagation(); if (typeof window.openBankAccountById === 'function') window.openBankAccountById(${linkedBankId});"
+              style="display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; font-size: 0.7rem; font-weight: 800; color: #047857; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 10px; cursor: pointer;"
+              title="فتح كشف الحساب البنكي لعرض حركة الإيداع المثبّتة">
+              ✓ مثبّت في حساب البنك (${escapeHtml(rowDate)}) — عرض الكشف
+            </button>
+          </div>`
+        : '');
 
     tr.innerHTML = `
       <td onclick="if (typeof requestEditSheet === 'function') requestEditSheet(this.querySelector('select'))">
-        <select class="table-input deposit-account-select" style="font-weight: 700; color: #1e293b; font-size: 0.84rem;"
+        <select class="table-input deposit-account-select" data-deposit-idx="${idx}"
+                style="font-weight: 700; color: #1e293b; font-size: 0.84rem;${isMissingAccount ? ' border: 1.5px solid #ef4444; background: #fef2f2;' : ''}"
                 onchange="updateBankDepositAccount(${idx}, this.value)">
           ${optionsHtml}
         </select>
+        ${statusHintHtml}
       </td>
       <td>
         <input type="text" inputmode="decimal" class="table-input num"
@@ -2506,6 +2523,50 @@ async function saveSheet(isManual = true) {
     }
   }
 
+  // التحقق من اختيار الحساب البنكي لكل سطر إيداع بقيمة أكبر من صفر حتى يتم تثبيته تلقائياً في حساب البنك
+  const bankDepositRows = state.items.bank_deposits || [];
+  for (let i = 0; i < bankDepositRows.length; i++) {
+    const depRow = bankDepositRows[i];
+    const depAmt = parseFloat(depRow.amount1) || 0;
+    if (depAmt <= 0) continue;
+    let depKey = String(depRow.col3 || '').trim();
+    const depLabel = String(depRow.col1 || '').trim();
+    if (!depKey && depLabel) {
+      if (depLabel === 'تسليم المالك باليد') {
+        depKey = 'owner_hand';
+        depRow.col3 = depKey;
+      } else {
+        const matchedAcc = dailyBankAccountsCache.find(acc => String(acc.name || '').trim() === depLabel);
+        if (matchedAcc) {
+          depKey = `bank:${matchedAcc.id}`;
+          depRow.col3 = depKey;
+        }
+      }
+    }
+    if (!depKey) {
+      renderBankDepositsTable();
+      const selEl = document.querySelector(`#bankDepositsBody select[data-deposit-idx="${i}"]`) as HTMLSelectElement | null;
+      if (selEl) {
+        selEl.style.borderColor = '#ef4444';
+        selEl.style.boxShadow = '0 0 0 2px rgba(239,68,68,0.25)';
+        selEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        selEl.focus();
+      }
+      alert(
+        `⚠️ يرجى اختيار الحساب البنكي المودع فيه لسطر الإيداع بقيمة (${formatMoney(depAmt)}) قبل حفظ اليومية،\n` +
+        `حتى يتم تثبيت حركة الإيداع في حساب البنك بنفس اليوم تلقائياً.`
+      );
+      showToast('يرجى اختيار الحساب البنكي المودع فيه أولاً');
+      return false;
+    }
+    if (!String(depRow.col2 || '').trim()) {
+      depRow.col2 = state.date || '';
+    }
+    if (!depLabel || depKey.startsWith('bank:') || depKey === 'owner_hand') {
+      depRow.col1 = getBankDepositAccountLabel(depKey, depLabel);
+    }
+  }
+
   // عدد القطع المباعة اختياري: إذا تُرك فارغاً يُحفظ كـ 0
   const itemsCountInput = document.getElementById('input_sales_items_count');
   const itemsCountVal = itemsCountInput ? itemsCountInput.value.trim() : '';
@@ -2536,7 +2597,13 @@ async function saveSheet(isManual = true) {
     const cleanedItems = {};
     for (const cat of allCategories) {
       if (cat === 'bank_deposits') {
-        cleanedItems[cat] = (state.items[cat] || []).filter(r => parseFloat(r.amount1) > 0);
+        cleanedItems[cat] = (state.items[cat] || [])
+          .filter(r => parseFloat(r.amount1) > 0)
+          .map(r => ({
+            ...r,
+            col2: String(r.col2 || '').trim() || state.date || '',
+            col1: getBankDepositAccountLabel(r.col3, r.col1) || r.col1 || ''
+          }));
         continue;
       }
       cleanedItems[cat] = (state.items[cat] || []).filter(r =>
@@ -2599,7 +2666,10 @@ async function saveSheet(isManual = true) {
     if (savedData && savedData.cum_stats !== undefined) {
       state.cum_stats = savedData.cum_stats;
     }
-    recalculateAll();
+    if (savedData && savedData.items && Array.isArray(savedData.items.bank_deposits)) {
+      state.items.bank_deposits = savedData.items.bank_deposits;
+    }
+    const postedDeposits = Array.isArray(savedData?.posted_bank_deposits) ? savedData.posted_bank_deposits : [];
 
     state.hasSavedData = true;
     const now = new Date();
@@ -2609,6 +2679,10 @@ async function saveSheet(isManual = true) {
     });
     state.updatedAt = now.toISOString();
 
+    renderBankDepositsTable();
+    checkDepositSlipBadges();
+    recalculateAll();
+
     // قفل الدفتر بعد الحفظ الناجح
     setSheetLockedState(true);
 
@@ -2616,13 +2690,16 @@ async function saveSheet(isManual = true) {
     const banner = document.getElementById('sheetStatusBanner');
     const bannerText = document.getElementById('sheetBannerText');
     const bannerDate = document.getElementById('sheetBannerDate');
+    const postedBanksNote = postedDeposits.length > 0
+      ? ` — وتم تثبيت (${postedDeposits.length}) حركة إيداع في حساب البنك تلقائياً`
+      : '';
     if (banner) {
       banner.style.display = 'flex';
       banner.style.background = '#ecfdf5';
       banner.style.color = '#065f46';
       banner.style.border = '1px solid #a7f3d0';
       if (bannerText) {
-        bannerText.innerHTML = `✅ <b>تم تعديل الدفتر وحفظ التعديلات بنجاح</b>`;
+        bannerText.innerHTML = `✅ <b>تم حفظ اليومية وتعديلاتك بنجاح${postedBanksNote}</b>`;
       }
       if (bannerDate) {
         bannerDate.innerHTML = `<b>تاريخ ووقت التعديل:</b> ${nowFormatted}`;
@@ -2630,7 +2707,9 @@ async function saveSheet(isManual = true) {
     }
 
     if (statusEl) {
-      statusEl.textContent = 'تم حفظ اليومية بنجاح';
+      statusEl.textContent = postedDeposits.length > 0
+        ? `تم الحفظ وتثبيت ${postedDeposits.length} إيداع بنكي`
+        : 'تم حفظ اليومية بنجاح';
       statusEl.style.color = '#059669';
     }
 
@@ -2659,7 +2738,11 @@ async function saveSheet(isManual = true) {
       (window as any).loadSoldItemsLedger();
     }
 
-    showToast('تم حفظ اليومية بنجاح!');
+    showToast(
+      postedDeposits.length > 0
+        ? `✅ تم حفظ اليومية وتثبيت ${postedDeposits.length} حركة إيداع بنكي في الحساب المودع فيه!`
+        : 'تم حفظ اليومية بنجاح!'
+    );
     return true;
   } catch (err) {
     console.error(err);

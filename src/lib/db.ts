@@ -607,6 +607,9 @@ async function initSchema() {
         debit_description TEXT DEFAULT '',
         linked_expense_type TEXT DEFAULT '',
         linked_expense_category TEXT DEFAULT '',
+        daily_sheet_id INTEGER NULL,
+        daily_item_id INTEGER NULL,
+        source_type TEXT DEFAULT 'manual',
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
       CREATE INDEX IF NOT EXISTS idx_bank_tx_account_date ON bank_transactions(account_id, tx_date);
@@ -668,6 +671,12 @@ async function initSchema() {
         UPDATE checks SET status = 'collected' WHERE amount > 0 AND COALESCE(paid_amount, 0) >= amount AND status = 'pending';
         ALTER TABLE check_payments ADD COLUMN IF NOT EXISTS daily_sheet_id INTEGER;
         CREATE INDEX IF NOT EXISTS idx_check_payments_daily_sheet_id ON check_payments(daily_sheet_id);
+        ALTER TABLE bank_transactions ADD COLUMN IF NOT EXISTS daily_sheet_id INTEGER;
+        ALTER TABLE bank_transactions ADD COLUMN IF NOT EXISTS daily_item_id INTEGER;
+        ALTER TABLE bank_transactions ADD COLUMN IF NOT EXISTS source_type TEXT DEFAULT 'manual';
+        UPDATE bank_transactions SET source_type = 'manual' WHERE source_type IS NULL OR source_type = '';
+        CREATE INDEX IF NOT EXISTS idx_bank_tx_daily_sheet ON bank_transactions(daily_sheet_id);
+        CREATE INDEX IF NOT EXISTS idx_bank_tx_daily_item ON bank_transactions(daily_item_id);
       `);
     } catch (migErr) {
       console.warn('PostgreSQL column migration note:', migErr.message);
@@ -680,6 +689,7 @@ async function initSchema() {
 
     await seedDefaultAccounts(defaultBranchId);
     await ensureDefaultBankAccounts(defaultBranchId);
+    await syncExistingDailyBankDeposits();
     await seedModuleData(defaultBranchId);
     await seedHistoricalSales(false, defaultBranchId);
     schemaInitialized = true;
@@ -2193,7 +2203,7 @@ async function getDailySheet(sheetDate) {
 async function saveDailySheet(data) {
   await initSchema();
   const branchId = await resolveBranchId();
-  return await withTransaction(async (tx) => {
+  const txResult = await withTransaction(async (tx) => {
     let sheet = await tx.get('SELECT id FROM daily_sheets WHERE branch_id = ? AND sheet_date = ?', [branchId, data.sheet_date]);
     let sheetId;
 
@@ -2321,24 +2331,83 @@ async function saveDailySheet(data) {
 
     const newDailyByCheck = new Map();
 
+    // Clear previously auto-posted bank deposit transactions for this daily sheet so edits/deletes stay 100% synced
+    await tx.run(
+      "DELETE FROM bank_transactions WHERE daily_sheet_id = ? AND (source_type = 'daily_deposit' OR daily_item_id IS NOT NULL)",
+      [sheetId]
+    );
+    const branchBankAccounts = await tx.all(
+      'SELECT id, name, linked_deposit_field FROM bank_accounts WHERE branch_id = ? ORDER BY id ASC',
+      [branchId]
+    );
+    const postedBankDeposits = [];
+
     if (data.items) {
       for (const cat of categories) {
         const rows = data.items[cat] || [];
         const singular = categorySingularMap[cat] || cat;
         for (const r of rows) {
-          const col1 = r.col1 || '';
-          const col2 = r.col2 || '';
-          const col3 = r.col3 || '';
+          let col1 = r.col1 || '';
+          let col2 = r.col2 || '';
+          let col3 = r.col3 || '';
           const col4 = r.col4 || '';
           const col5 = r.col5 || '';
           const amount1 = Number(r.amount1 || 0);
           const amount2 = Number(r.amount2 || 0);
 
+          let matchedBankAccount = null;
+          if (cat === 'bank_deposits' && amount1 > 0) {
+            if (!String(col2 || '').trim()) {
+              col2 = String(data.sheet_date || '').trim();
+            }
+            matchedBankAccount = resolveBankDepositAccount(col3, col1, branchBankAccounts);
+            if (matchedBankAccount) {
+              col1 = matchedBankAccount.name;
+              col3 = `bank:${matchedBankAccount.id}`;
+            }
+          }
+
           if (col1 || col2 || col3 || col4 || col5 || amount1 || amount2) {
-            await tx.run(
+            const insItemRes = await tx.run(
               'INSERT INTO daily_sheet_items (sheet_id, category, col1, col2, col3, col4, col5, amount1, amount2) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
               [sheetId, singular, col1, col2, col3, col4, col5, amount1, amount2]
             );
+            const insertedItemId = insItemRes?.lastInsertRowid ? Number(insItemRes.lastInsertRowid) : null;
+
+            // تثبيت حركة الإيداع البنكي تلقائياً في جدول حركات الحساب البنكي المودع فيه بنفس اليوم
+            if (cat === 'bank_deposits' && amount1 > 0 && matchedBankAccount) {
+              const depositAmt = Math.round(amount1 * 100) / 100;
+              const depositTxDate = String(col2 || '').trim() || String(data.sheet_date || '').trim();
+              const depositDayName = getArabicDayName(depositTxDate) || data.day_name || '';
+              const creditDesc = depositTxDate === String(data.sheet_date || '').trim()
+                ? `إيداع بنكي (${matchedBankAccount.name}) من دفتر اليومية — يومية ${data.sheet_date}${depositDayName ? ' (' + depositDayName + ')' : ''}`
+                : `إيداع بنكي (${matchedBankAccount.name}) من دفتر اليومية — يومية ${data.sheet_date} (تاريخ الإيداع ${depositTxDate})`;
+
+              const bankTxRes = await tx.run(
+                `INSERT INTO bank_transactions (
+                  account_id, tx_date, day_name, credit, credit_description,
+                  debit, debit_description, linked_expense_type, linked_expense_category,
+                  daily_sheet_id, daily_item_id, source_type
+                ) VALUES (?, ?, ?, ?, ?, 0, '', '', '', ?, ?, 'daily_deposit')`,
+                [
+                  matchedBankAccount.id,
+                  depositTxDate,
+                  depositDayName,
+                  depositAmt,
+                  creditDesc,
+                  sheetId,
+                  insertedItemId
+                ]
+              );
+              postedBankDeposits.push({
+                transaction_id: bankTxRes?.lastInsertRowid ? Number(bankTxRes.lastInsertRowid) : null,
+                account_id: Number(matchedBankAccount.id),
+                account_name: matchedBankAccount.name,
+                tx_date: depositTxDate,
+                day_name: depositDayName,
+                amount: depositAmt
+              });
+            }
 
             // Sync supplier_payment linked to a specific Check (شيك) or Promissory Note (كمبيالة)
             if (
@@ -2392,8 +2461,14 @@ async function saveDailySheet(data) {
       );
     }
 
-    return await getDailySheet(data.sheet_date);
+    return { sheetId, postedBankDeposits };
   });
+
+  const savedSheet = await getDailySheet(data.sheet_date);
+  return {
+    ...savedSheet,
+    posted_bank_deposits: txResult.postedBankDeposits || []
+  };
 }
 
 async function getDailySheetsHistory(limit = 500) {
@@ -2457,6 +2532,10 @@ async function clearAllDailySheets() {
         await tx.run('UPDATE checks SET paid_amount = ?, status = ? WHERE id = ?', [nextPaid, nextStatus, cid]);
       }
     }
+    await tx.run(
+      "DELETE FROM bank_transactions WHERE daily_sheet_id IN (SELECT id FROM daily_sheets WHERE branch_id = ?) AND (source_type = 'daily_deposit' OR daily_item_id IS NOT NULL)",
+      [branchId]
+    );
     await tx.run('DELETE FROM daily_sheet_items WHERE sheet_id IN (SELECT id FROM daily_sheets WHERE branch_id = ?)', [branchId]);
     await tx.run('DELETE FROM daily_sheets WHERE branch_id = ?', [branchId]);
     return { success: true, branch_id: branchId, message: 'تم تصفير جميع دفاتر اليومية للفرع النشط بنجاح' };
@@ -5924,6 +6003,99 @@ async function ensureDefaultBankAccounts(explicitBranchId = null) {
   }
 }
 
+function resolveBankDepositAccount(col3, col1, branchAccounts) {
+  const list = Array.isArray(branchAccounts) ? branchAccounts : [];
+  if (list.length === 0) return null;
+
+  const key = String(col3 || '').trim();
+  const label = String(col1 || '').trim();
+
+  if (key.startsWith('bank:')) {
+    const idNum = parseInt(key.slice(5), 10);
+    if (Number.isInteger(idNum) && idNum > 0) {
+      const byId = list.find(b => Number(b.id) === idNum);
+      if (byId) return byId;
+    }
+  }
+
+  if (key === 'owner_hand' || key === 'deposit_owner_hand') {
+    const byOwner = list.find(b => String(b.linked_deposit_field || '').trim() === 'deposit_owner_hand');
+    if (byOwner) return byOwner;
+    return null;
+  }
+
+  if (key === 'deposit_personal' || key === 'deposit_business') {
+    const byLink = list.find(b => String(b.linked_deposit_field || '').trim() === key);
+    if (byLink) return byLink;
+  }
+
+  if (label) {
+    const exact = list.find(b => String(b.name || '').trim() === label);
+    if (exact) return exact;
+    const normLabel = normalizeArabicText(label);
+    if (normLabel) {
+      const byNorm = list.find(b => normalizeArabicText(b.name || '') === normLabel);
+      if (byNorm) return byNorm;
+    }
+  }
+
+  return null;
+}
+
+async function syncExistingDailyBankDeposits() {
+  try {
+    const pendingRows = await all(`
+      SELECT
+        i.id as item_id,
+        i.sheet_id,
+        i.col1,
+        i.col2,
+        i.col3,
+        i.amount1 as amount,
+        s.branch_id,
+        s.sheet_date,
+        s.day_name
+      FROM daily_sheet_items i
+      INNER JOIN daily_sheets s ON s.id = i.sheet_id
+      LEFT JOIN bank_transactions bt ON bt.daily_item_id = i.id
+      WHERE i.category IN ('bank_deposit', 'bank_deposits')
+        AND COALESCE(i.amount1, 0) > 0
+        AND bt.id IS NULL
+      ORDER BY s.sheet_date ASC, i.id ASC
+    `);
+    if (!pendingRows || pendingRows.length === 0) return;
+
+    const accountsByBranch = new Map();
+    for (const row of pendingRows) {
+      const bId = Number(row.branch_id || 0);
+      if (!accountsByBranch.has(bId)) {
+        const list = await all('SELECT id, name, linked_deposit_field FROM bank_accounts WHERE branch_id = ? ORDER BY id ASC', [bId]);
+        accountsByBranch.set(bId, list);
+      }
+      const targetBank = resolveBankDepositAccount(row.col3, row.col1, accountsByBranch.get(bId));
+      if (!targetBank) continue;
+
+      const amt = Math.round(Number(row.amount || 0) * 100) / 100;
+      const effDate = String(row.col2 || '').trim() || String(row.sheet_date || '').trim();
+      const dayName = getArabicDayName(effDate) || row.day_name || '';
+      const creditDesc = effDate === String(row.sheet_date || '').trim()
+        ? `إيداع بنكي (${targetBank.name}) من دفتر اليومية — يومية ${row.sheet_date}${dayName ? ' (' + dayName + ')' : ''}`
+        : `إيداع بنكي (${targetBank.name}) من دفتر اليومية — يومية ${row.sheet_date} (تاريخ الإيداع ${effDate})`;
+
+      await run(
+        `INSERT INTO bank_transactions (
+          account_id, tx_date, day_name, credit, credit_description,
+          debit, debit_description, linked_expense_type, linked_expense_category,
+          daily_sheet_id, daily_item_id, source_type
+        ) VALUES (?, ?, ?, ?, ?, 0, '', '', '', ?, ?, 'daily_deposit')`,
+        [targetBank.id, effDate, dayName, amt, creditDesc, row.sheet_id, row.item_id]
+      );
+    }
+  } catch (err) {
+    console.warn('Sync existing daily bank deposits note:', err.message);
+  }
+}
+
 async function getBankAccountMovements(accountId) {
   await initSchema();
   const branchId = await resolveBranchId();
@@ -5931,8 +6103,14 @@ async function getBankAccountMovements(accountId) {
   if (!account) return null;
 
   const accBranchId = Number(account.branch_id || branchId);
-  const [manualTxs, expenseDefs] = await Promise.all([
-    all('SELECT * FROM bank_transactions WHERE account_id = ? ORDER BY tx_date ASC, id ASC', [account.id]),
+  const [storedTxs, expenseDefs] = await Promise.all([
+    all(`
+      SELECT bt.*, ds.sheet_date as linked_sheet_date
+      FROM bank_transactions bt
+      LEFT JOIN daily_sheets ds ON ds.id = bt.daily_sheet_id
+      WHERE bt.account_id = ?
+      ORDER BY bt.tx_date ASC, bt.id ASC
+    `, [account.id]),
     getExpenseDefinitions(accBranchId)
   ]);
 
@@ -5958,7 +6136,61 @@ async function getBankAccountMovements(accountId) {
     });
   }
 
-  // 1. نقل الإيداعات تلقائياً من دفتر اليومية بحسب الحساب المحدد داخل نفس الفرع
+  // 1. الحركات المثبّتة في جدول حركات البنك (إيداعات اليومية المثبّتة + الحركات اليدوية)
+  const postedDailyItemIds = new Set();
+  const dynamicSheetDates = new Set();
+
+  for (const tx of storedTxs) {
+    const c = Math.round(Number(tx.credit || 0) * 100) / 100;
+    const d = Math.round(Number(tx.debit || 0) * 100) / 100;
+    const isPostedDaily = String(tx.source_type || '').trim() === 'daily_deposit' || Boolean(tx.daily_sheet_id);
+
+    if (isPostedDaily) {
+      if (tx.daily_item_id) postedDailyItemIds.add(Number(tx.daily_item_id));
+      const sheetDate = String(tx.linked_sheet_date || tx.tx_date || '').trim();
+      if (sheetDate) dynamicSheetDates.add(sheetDate);
+      movements.push({
+        id: tx.id,
+        source: 'daily_deposit',
+        tx_date: tx.tx_date,
+        day_name: tx.day_name || getArabicDayName(tx.tx_date),
+        credit: c,
+        credit_description: tx.credit_description || `إيداع بنكي (${account.name}) من دفتر اليومية (يومية ${sheetDate})`,
+        debit: d,
+        debit_description: tx.debit_description || '',
+        running_balance: 0,
+        matched_expense: false,
+        matched_expense_type: '',
+        matched_expense_category: '',
+        sheet_date: sheetDate,
+        can_delete: false
+      });
+    } else {
+      const expMatch = d > 0
+        ? matchBankDebitToExpense(tx.debit_description || '', expenseDefs, tx.linked_expense_type || '', tx.linked_expense_category || '')
+        : { matched: false, expense_type: '', category_name: '', match_mode: 'none' };
+
+      movements.push({
+        id: tx.id,
+        source: 'manual',
+        tx_date: tx.tx_date,
+        day_name: tx.day_name || getArabicDayName(tx.tx_date),
+        credit: c,
+        credit_description: tx.credit_description || '',
+        debit: d,
+        debit_description: tx.debit_description || '',
+        running_balance: 0,
+        matched_expense: expMatch.matched,
+        matched_expense_type: expMatch.expense_type,
+        matched_expense_category: expMatch.category_name,
+        matched_expense_mode: expMatch.match_mode,
+        sheet_date: '',
+        can_delete: true
+      });
+    }
+  }
+
+  // 2. شبكة أمان لأي إيداعات يومية قديمة غير مُرحّلة بعد لجدول bank_transactions (بدون تكرار مطلقاً)
   const isOwnerHandAccount = String(account.linked_deposit_field || '').trim() === 'deposit_owner_hand';
   const dynamicDepositRows = await all(`
     SELECT
@@ -5982,11 +6214,11 @@ async function getBankAccountMovements(accountId) {
     ORDER BY COALESCE(NULLIF(TRIM(i.col2), ''), s.sheet_date) ASC, i.id ASC
   `, [accBranchId, `bank:${account.id}`, String(account.name || '').trim(), isOwnerHandAccount ? 1 : 0]);
 
-  const dynamicSheetIds = new Set();
   for (const d of dynamicDepositRows) {
+    if (postedDailyItemIds.has(Number(d.id))) continue;
     const amt = Math.round(Number(d.amount || 0) * 100) / 100;
     const effDate = (d.col2 && String(d.col2).trim()) ? String(d.col2).trim() : d.sheet_date;
-    dynamicSheetIds.add(d.sheet_date);
+    dynamicSheetDates.add(d.sheet_date);
     movements.push({
       id: 'daily_dyn_' + d.id,
       source: 'daily_deposit',
@@ -6005,7 +6237,7 @@ async function getBankAccountMovements(accountId) {
     });
   }
 
-  // ب) الربط التلقائي مع الحقول المرتبطة (المبيعات بالفيزا/كليك أو الإيداعات القديمة قبل الترحيل)
+  // 3. الربط التلقائي مع الحقول المرتبطة (المبيعات بالفيزا/كليك أو الإيداعات القديمة قبل الترحيل)
   const linkedKey = String(account.linked_deposit_field || '').trim();
   const linkMeta = BANK_LINKED_FIELDS[linkedKey];
   if (linkMeta) {
@@ -6027,7 +6259,7 @@ async function getBankAccountMovements(accountId) {
     `, [accBranchId]);
 
     for (const d of depositRows) {
-      if (isLegacyDepositField && (Number(d.has_dynamic_deposits || 0) > 0 || dynamicSheetIds.has(d.sheet_date))) {
+      if (isLegacyDepositField && (Number(d.has_dynamic_deposits || 0) > 0 || dynamicSheetDates.has(d.sheet_date))) {
         continue;
       }
       const amt = Math.round(Number(d.amount || 0) * 100) / 100;
@@ -6049,33 +6281,6 @@ async function getBankAccountMovements(accountId) {
         can_delete: false
       });
     }
-  }
-
-  // 2. الحركات المسجلة مباشرة في صفحة البنوك
-  for (const tx of manualTxs) {
-    const c = Math.round(Number(tx.credit || 0) * 100) / 100;
-    const d = Math.round(Number(tx.debit || 0) * 100) / 100;
-    const expMatch = d > 0
-      ? matchBankDebitToExpense(tx.debit_description || '', expenseDefs, tx.linked_expense_type || '', tx.linked_expense_category || '')
-      : { matched: false, expense_type: '', category_name: '', match_mode: 'none' };
-
-    movements.push({
-      id: tx.id,
-      source: 'manual',
-      tx_date: tx.tx_date,
-      day_name: tx.day_name || getArabicDayName(tx.tx_date),
-      credit: c,
-      credit_description: tx.credit_description || '',
-      debit: d,
-      debit_description: tx.debit_description || '',
-      running_balance: 0,
-      matched_expense: expMatch.matched,
-      matched_expense_type: expMatch.expense_type,
-      matched_expense_category: expMatch.category_name,
-      matched_expense_mode: expMatch.match_mode,
-      sheet_date: '',
-      can_delete: true
-    });
   }
 
   // الترتيب الزمني التصاعدي (الرصيد الافتتاحي أولاً ثم حسب التاريخ)
@@ -6224,8 +6429,9 @@ async function addBankTransaction(accountId, data) {
   const res = await run(
     `INSERT INTO bank_transactions (
       account_id, tx_date, day_name, credit, credit_description,
-      debit, debit_description, linked_expense_type, linked_expense_category
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      debit, debit_description, linked_expense_type, linked_expense_category,
+      source_type
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual')`,
     [acc.id, txDate, dayName, credit, creditDesc, debit, debitDesc, linkedExpType, linkedExpCat]
   );
 
@@ -6244,9 +6450,12 @@ async function deleteBankTransaction(txId) {
   await initSchema();
   const branchId = await resolveBranchId();
   const tx = await get(
-    'SELECT bt.account_id FROM bank_transactions bt JOIN bank_accounts ba ON ba.id = bt.account_id WHERE bt.id = ? AND ba.branch_id = ?',
+    'SELECT bt.account_id, bt.source_type, bt.daily_sheet_id FROM bank_transactions bt JOIN bank_accounts ba ON ba.id = bt.account_id WHERE bt.id = ? AND ba.branch_id = ?',
     [Number(txId), branchId]
   );
+  if (tx && (String(tx.source_type || '').trim() === 'daily_deposit' || tx.daily_sheet_id)) {
+    throw new Error('هذه الحركة مثبتة تلقائياً من دفتر اليومية — لتعديلها أو حذفها يرجى تعديلها من دفتر اليومية');
+  }
   if (tx) {
     await run('DELETE FROM bank_transactions WHERE id = ?', [Number(txId)]);
   }

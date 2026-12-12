@@ -641,7 +641,13 @@ app.post('/api/modules/banks/:id/transactions', async (c) => {
     return c.json({ error: err.message }, 400);
   }
 });
-app.delete('/api/modules/banks/transactions/:txId', async (c) => c.json(await db.deleteBankTransaction(parseInt(c.req.param('txId'), 10))));
+app.delete('/api/modules/banks/transactions/:txId', async (c) => {
+  try {
+    return c.json(await db.deleteBankTransaction(parseInt(c.req.param('txId'), 10)));
+  } catch (err) {
+    return c.json({ error: err.message }, 400);
+  }
+});
 
 // 2.6 Sold Items Ledger (جدول عدد القطع المباعة - فرع المصاريف الثابتة)
 app.get('/api/modules/sold-items-ledger', async (c) => c.json(await db.getSoldItemsLedger()));
