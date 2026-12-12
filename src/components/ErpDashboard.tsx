@@ -1,6 +1,6 @@
 'use client';
 // @ts-nocheck
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import HeaderSection from './HeaderSection';
 import DailyJournalSection from './DailyJournalSection';
 import SalesModuleSection from './SalesModuleSection';
@@ -11,6 +11,7 @@ import BanksSection from './BanksSection';
 import SettingsSection from './SettingsSection';
 import SystemCommandsSection from './SystemCommandsSection';
 import ModalsSection from './ModalsSection';
+import AuthLoginScreen from './AuthLoginScreen';
 import { mountImageCompressor } from '@/lib/imageCompressor';
 import { mountModulesController } from '@/controllers/modulesController';
 import { mountDailyController } from '@/controllers/dailyController';
@@ -19,11 +20,27 @@ import {
   installBranchFetchInterceptor,
   loadBranchesFromServer
 } from '@/lib/branchClient';
+import {
+  applyAuthPermissionsToDom,
+  AUTH_EXPIRED_EVENT,
+  canAccessPage,
+  ClientErpUser,
+  fetchCurrentSessionUser,
+  getFirstAllowedPage,
+  setCurrentErpUser
+} from '@/lib/authClient';
 
-export default function ErpDashboard() {
+function ErpWorkspaceShell({ user }: { user: ClientErpUser }) {
   useEffect(() => {
-    // 0. Install global multi-branch fetch interceptor BEFORE mounting controllers
+    // 0. Install global multi-branch + auth interceptor BEFORE mounting controllers
     installBranchFetchInterceptor();
+
+    // 0.5 Apply role/page/action permissions to DOM BEFORE controllers boot
+    applyAuthPermissionsToDom(user);
+    if (!canAccessPage('daily', user)) {
+      const dailyEl = document.getElementById('tabDailyView');
+      if (dailyEl) dailyEl.style.display = 'none';
+    }
 
     // 1. Mount TypeScript ERP Controllers & Smart WebP Image Compression Engine
     mountImageCompressor();
@@ -56,19 +73,21 @@ export default function ErpDashboard() {
           revenue: 'إيرادات',
           expense: 'مصروفات'
         };
-        data.forEach((acc: any) => {
-          const tr = document.createElement('tr');
-          tr.innerHTML = `
-            <td style="font-weight:700;">${acc.code}</td>
-            <td style="font-weight:600;">${acc.name}</td>
-            <td>${typeNames[acc.type] || acc.type}</td>
-            <td><span class="badge">${acc.nature === 'debit' ? 'مدين' : 'دائن'}</span></td>
-            <td style="text-align:left; direction:ltr;">${(acc.total_debit || 0).toFixed(2)}</td>
-            <td style="text-align:left; direction:ltr;">${(acc.total_credit || 0).toFixed(2)}</td>
-            <td style="text-align:left; direction:ltr; font-weight:700; color:#1e3a8a;">${(acc.current_balance || 0).toFixed(2)}</td>
-          `;
-          tbody.appendChild(tr);
-        });
+        if (Array.isArray(data)) {
+          data.forEach((acc: any) => {
+            const tr = document.createElement('tr');
+            tr.innerHTML = `
+              <td style="font-weight:700;">${acc.code}</td>
+              <td style="font-weight:600;">${acc.name}</td>
+              <td>${typeNames[acc.type] || acc.type}</td>
+              <td><span class="badge">${acc.nature === 'debit' ? 'مدين' : 'دائن'}</span></td>
+              <td style="text-align:left; direction:ltr;">${(acc.total_debit || 0).toFixed(2)}</td>
+              <td style="text-align:left; direction:ltr;">${(acc.total_credit || 0).toFixed(2)}</td>
+              <td style="text-align:left; direction:ltr; font-weight:700; color:#1e3a8a;">${(acc.current_balance || 0).toFixed(2)}</td>
+            `;
+            tbody.appendChild(tr);
+          });
+        }
       } catch (e) {
         tbody.innerHTML = '<tr><td colspan="7" style="color:red; text-align:center;">خطأ في تحميل الحسابات</td></tr>';
       }
@@ -78,13 +97,11 @@ export default function ErpDashboard() {
 
     // 4. Listen for Branch Switches: reset open details/caches immediately & reload active view
     const handleBranchChanged = async () => {
-      // Close any open modals
       document.querySelectorAll('.modal-overlay.active, .modal.active').forEach((m) => {
         m.classList.remove('active');
         (m as HTMLElement).style.display = 'none';
       });
 
-      // Reset open detail subviews in modules controller (supplier detail, employee detail, caches)
       if (typeof (window as any).resetModuleBranchState === 'function') {
         (window as any).resetModuleBranchState();
       }
@@ -92,7 +109,6 @@ export default function ErpDashboard() {
         (window as any).resetDailyBranchState();
       }
 
-      // Reload branch-scoped settings (expense definitions, custom sales field names, company/branch branding)
       if (typeof (window as any).loadCompanySystemSettings === 'function') {
         await (window as any).loadCompanySystemSettings(true);
       }
@@ -105,24 +121,24 @@ export default function ErpDashboard() {
         (window as any).applyCustomFieldNames();
       }
 
-      // Determine currently active tab and reload its data
       const activeTabEl = document.querySelector('.nav-tab.active') as HTMLElement | null;
-      const activeTab = activeTabEl?.dataset?.tab || 'daily';
+      const activeTab = activeTabEl?.dataset?.tab || getFirstAllowedPage(user);
 
-      if (activeTab === 'daily') {
+      if (activeTab === 'daily' && canAccessPage('daily', user)) {
         if (typeof (window as any).reloadDailyJournalForBranch === 'function') {
           await (window as any).reloadDailyJournalForBranch();
         } else if (typeof (window as any).initDailyJournal === 'function') {
           await (window as any).initDailyJournal();
         }
       } else if (typeof (window as any).switchTab === 'function') {
-        (window as any).switchTab(activeTab);
+        (window as any).switchTab(canAccessPage(activeTab, user) ? activeTab : getFirstAllowedPage(user));
       }
+      applyAuthPermissionsToDom(user);
     };
 
     window.addEventListener(BRANCH_CHANGED_EVENT, handleBranchChanged);
 
-    // 5. Boot sequence: resolve active branch from server first, then hydrate settings & daily journal
+    // 5. Boot sequence: resolve active branch from server first, then hydrate settings & first allowed tab
     (async () => {
       await loadBranchesFromServer(false);
       if (typeof (window as any).loadCompanySystemSettings === 'function') {
@@ -133,15 +149,27 @@ export default function ErpDashboard() {
       } else if (typeof (window as any).applyCustomFieldNames === 'function') {
         (window as any).applyCustomFieldNames();
       }
-      if (typeof (window as any).initDailyJournal === 'function') {
-        (window as any).initDailyJournal();
+
+      const firstTab = getFirstAllowedPage(user);
+      if (firstTab === 'daily') {
+        if (typeof (window as any).initDailyJournal === 'function') {
+          await (window as any).initDailyJournal();
+        }
+      } else if (typeof (window as any).switchTab === 'function') {
+        (window as any).switchTab(firstTab);
       }
+      applyAuthPermissionsToDom(user);
     })();
 
     return () => {
       window.removeEventListener(BRANCH_CHANGED_EVENT, handleBranchChanged);
+      (window as any).__dailyJournalMounted = false;
     };
-  }, []);
+  }, [user.id]);
+
+  useEffect(() => {
+    applyAuthPermissionsToDom(user);
+  }, [user]);
 
   return (
     <div className="erp-nextjs-root" style={{ display: 'contents' }}>
@@ -159,4 +187,74 @@ export default function ErpDashboard() {
       <ModalsSection />
     </div>
   );
+}
+
+export default function ErpDashboard() {
+  const [authStatus, setAuthStatus] = useState<'checking' | 'unauthenticated' | 'authenticated'>('checking');
+  const [currentUser, setCurrentUser] = useState<ClientErpUser | null>(null);
+  const [expiredReason, setExpiredReason] = useState('');
+
+  useEffect(() => {
+    let mounted = true;
+    fetchCurrentSessionUser().then((u) => {
+      if (!mounted) return;
+      if (u) {
+        setCurrentUser(u);
+        setAuthStatus('authenticated');
+      } else {
+        setCurrentUser(null);
+        setAuthStatus('unauthenticated');
+      }
+    });
+
+    const handleExpired = (ev: Event) => {
+      const msg = (ev as CustomEvent)?.detail?.message || 'انتهت جلسة الدخول — يرجى تسجيل الدخول مجدداً';
+      setCurrentErpUser(null);
+      setCurrentUser(null);
+      setExpiredReason(msg);
+      setAuthStatus('unauthenticated');
+    };
+
+    window.addEventListener(AUTH_EXPIRED_EVENT, handleExpired);
+    return () => {
+      mounted = false;
+      window.removeEventListener(AUTH_EXPIRED_EVENT, handleExpired);
+    };
+  }, []);
+
+  if (authStatus === 'checking') {
+    return (
+      <div
+        dir="rtl"
+        style={{
+          minHeight: '100vh',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: '0.85rem',
+          background: 'linear-gradient(135deg, #0f172a 0%, #1e293b 100%)',
+          color: '#ffffff'
+        }}
+      >
+        <div style={{ fontSize: '2.2rem' }}>🔐</div>
+        <div style={{ fontSize: '1.05rem', fontWeight: 800 }}>جاري التحقق من جلسة الدخول والصلاحيات...</div>
+      </div>
+    );
+  }
+
+  if (authStatus !== 'authenticated' || !currentUser) {
+    return (
+      <AuthLoginScreen
+        expiredReason={expiredReason}
+        onSuccess={(u) => {
+          setExpiredReason('');
+          setCurrentUser(u);
+          setAuthStatus('authenticated');
+        }}
+      />
+    );
+  }
+
+  return <ErpWorkspaceShell key={currentUser.id} user={currentUser} />;
 }

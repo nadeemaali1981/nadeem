@@ -3,9 +3,154 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import db from './db';
 import * as attendanceDb from './attendanceDb';
+import * as authDb from './authDb';
+import { ErpPageKey } from './authPermissions';
+import { getAmmanDateString } from './ammanTime';
 import { generateEmployeeDeviceId, verifyEmployeeSessionToken } from './attendanceCrypto';
 
 export const app = new Hono();
+
+function parseCookieValue(cookieHeader: string, key: string): string {
+  if (!cookieHeader) return '';
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    if (k === key) {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return part.slice(idx + 1).trim();
+      }
+    }
+  }
+  return '';
+}
+
+function extractErpSessionToken(c: any): string {
+  const cookieToken = parseCookieValue(String(c.req.header('cookie') || ''), authDb.AUTH_COOKIE_NAME);
+  if (cookieToken && cookieToken.startsWith('USR1_')) return cookieToken;
+  const authHeader = String(c.req.header('authorization') || '').trim();
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    const t = authHeader.slice(7).trim();
+    if (t.startsWith('USR1_')) return t;
+  }
+  return '';
+}
+
+function buildAuthCookieHeader(c: any, token: string, rememberMe: boolean = true): string {
+  const proto = String(c.req.header('x-forwarded-proto') || '').toLowerCase();
+  const isSecure = proto === 'https' || String(c.req.url || '').startsWith('https://');
+  const maxAge = rememberMe ? 30 * 24 * 60 * 60 : 24 * 60 * 60;
+  return `${authDb.AUTH_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${isSecure ? '; Secure' : ''}`;
+}
+
+function buildClearAuthCookieHeader(c: any): string {
+  const proto = String(c.req.header('x-forwarded-proto') || '').toLowerCase();
+  const isSecure = proto === 'https' || String(c.req.url || '').startsWith('https://');
+  return `${authDb.AUTH_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${isSecure ? '; Secure' : ''}`;
+}
+
+function isPublicOrIndependentApiRoute(path: string, method: string, c: any): boolean {
+  if (method === 'OPTIONS') return true;
+  if (
+    path === '/api/auth/public-info' ||
+    path === '/api/auth/login' ||
+    path === '/api/auth/logout' ||
+    path === '/api/auth/me'
+  ) {
+    return true;
+  }
+  // Shop QR Terminal endpoints (protected by terminal PIN / device token)
+  if (path === '/api/terminal/authorize' || path === '/api/terminal/token') {
+    return true;
+  }
+  // Employee QR Phone App endpoints (protected by personal device-bound token & PIN)
+  if (
+    path.startsWith('/api/attendance/') &&
+    !path.startsWith('/api/attendance/admin/')
+  ) {
+    return true;
+  }
+  // Public display company branding for /terminal, /employee/attendance & Login Screen
+  if (path === '/api/settings/company' && method === 'GET') {
+    return true;
+  }
+  // Active branch picker for /terminal setup screen
+  if (
+    path === '/api/branches' &&
+    method === 'GET' &&
+    (c.req.query('activeOnly') === '1' || c.req.query('activeOnly') === 'true')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function getAllowedPagesForApiRoute(path: string, method: string): ErpPageKey[] | null {
+  const isGet = method === 'GET';
+  // Auth self routes
+  if (path === '/api/auth/change-password' || path === '/api/auth/me' || path === '/api/auth/logout') {
+    return null;
+  }
+  // Shared read-only lookups needed across pages
+  if (isGet) {
+    if (
+      path === '/api/branches' ||
+      path === '/api/settings/company' ||
+      path === '/api/settings/sales-field-names' ||
+      path === '/api/settings/expense-definitions' ||
+      path.startsWith('/api/media')
+    ) {
+      return null;
+    }
+    if (path === '/api/modules/banks') return ['banks', 'daily', 'checks', 'suppliers', 'expenses'];
+    if (path === '/api/modules/employees') return ['employees', 'daily', 'settings'];
+    if (path === '/api/modules/suppliers') return ['suppliers', 'daily', 'checks'];
+    if (path === '/api/settings/cash-movements' || path === '/api/settings/extra-revenue-movements') {
+      return ['settings', 'daily'];
+    }
+  }
+  if (path.startsWith('/api/media')) return null;
+
+  if (path.startsWith('/api/daily-sheet') || path.startsWith('/api/daily-sheets')) return ['daily'];
+  if (path.startsWith('/api/modules/sales-summary')) return ['sales', 'daily'];
+  if (path.startsWith('/api/modules/expenses') || path.startsWith('/api/modules/sold-items-ledger')) return ['expenses', 'daily'];
+  if (path.startsWith('/api/modules/suppliers')) return ['suppliers'];
+  if (path.startsWith('/api/modules/employees') || path.startsWith('/api/modules/employee-')) return ['employees'];
+  if (path.startsWith('/api/modules/receivables')) return ['receivables'];
+  if (path.startsWith('/api/modules/checks')) return ['checks'];
+  if (path.startsWith('/api/modules/banks')) return ['banks'];
+  if (path.startsWith('/api/modules/partners')) return ['partners'];
+  if (path.startsWith('/api/modules/investments')) return ['investments'];
+  if (path.startsWith('/api/modules/imports')) return ['imports'];
+  if (path.startsWith('/api/modules/profit-loss') || path === '/api/reports/branches-consolidated') return ['profit-loss'];
+  if (
+    path.startsWith('/api/accounts') ||
+    path.startsWith('/api/journal') ||
+    path.startsWith('/api/invoices') ||
+    path.startsWith('/api/vouchers') ||
+    path.startsWith('/api/contacts') ||
+    path.startsWith('/api/dashboard') ||
+    path.startsWith('/api/reports/')
+  ) {
+    return ['accounts', 'profit-loss'];
+  }
+  if (path.startsWith('/api/attendance/admin/employees/') || path.startsWith('/api/attendance/admin/early-requests/')) {
+    return ['settings', 'employees'];
+  }
+  if (
+    path.startsWith('/api/settings/') ||
+    path.startsWith('/api/branches') ||
+    path.startsWith('/api/attendance/admin/') ||
+    path.startsWith('/api/terminal/devices') ||
+    path === '/api/seed-historical'
+  ) {
+    return ['settings'];
+  }
+  return null;
+}
 
 app.use('/api/*', cors({
   origin: '*',
@@ -13,8 +158,87 @@ app.use('/api/*', cors({
   allowHeaders: ['Content-Type', 'Authorization', 'X-Device-Token', 'X-Employee-Token', 'X-Employee-Device-Id', 'X-Branch-Id']
 }));
 
-// Multi-Branch Request Context Middleware (reads X-Branch-Id header or ?branchId= and ?scope=all)
+// Auth + Role/Permissions + Multi-Branch Request Context Middleware
 app.use('/api/*', async (c, next) => {
+  const path = new URL(c.req.url).pathname;
+  const method = c.req.method.toUpperCase();
+
+  // Resolve ERP user session if present
+  const sessionToken = extractErpSessionToken(c);
+  const currentUser = sessionToken ? await authDb.resolveUserFromSessionToken(sessionToken) : null;
+  c.set('erpUser', currentUser);
+
+  if (!isPublicOrIndependentApiRoute(path, method, c)) {
+    if (!currentUser) {
+      return c.json(
+        {
+          success: false,
+          auth_required: true,
+          error: 'يرجى تسجيل الدخول للوصول إلى النظام'
+        },
+        401
+      );
+    }
+
+    const isOwner = currentUser.role === 'owner';
+    const perms = currentUser.permissions;
+
+    // 1. User Management Routes
+    if (path.startsWith('/api/auth/users')) {
+      if (!isOwner && !perms.actions.can_manage_users) {
+        return c.json(
+          { success: false, forbidden: true, error: '⛔ ليس لديك صلاحية إدارة المستخدمين وتفويض الصلاحيات' },
+          403
+        );
+      }
+    }
+
+    // 2. Backup / Export Route
+    if (path === '/api/backup') {
+      if (!isOwner && !perms.actions.can_view_reports_summary) {
+        return c.json(
+          { success: false, forbidden: true, error: '⛔ ليس لديك صلاحية تحميل النسخ الاحتياطية والتقارير' },
+          403
+        );
+      }
+    }
+
+    // 3. Page Permission Check
+    if (!isOwner && !path.startsWith('/api/auth/')) {
+      const requiredAnyPage = getAllowedPagesForApiRoute(path, method);
+      if (requiredAnyPage && requiredAnyPage.length > 0) {
+        const hasAccess = requiredAnyPage.some((p) => perms.pages.includes(p));
+        if (!hasAccess) {
+          return c.json(
+            { success: false, forbidden: true, error: '⛔ ليس لديك صلاحية للوصول إلى هذا القسم أو هذه الصفحة' },
+            403
+          );
+        }
+      }
+
+      // 4. Action Restrictions (Delete vs Create/Edit)
+      if (method === 'DELETE' || path === '/api/daily-sheets/clear-all') {
+        if (!perms.actions.can_delete) {
+          return c.json(
+            { success: false, forbidden: true, error: '⛔ ليس لديك صلاحية حذف السجلات في النظام' },
+            403
+          );
+        }
+      } else if (
+        (method === 'POST' || method === 'PUT' || method === 'PATCH') &&
+        !path.startsWith('/api/auth/')
+      ) {
+        if (!perms.actions.can_create_edit) {
+          return c.json(
+            { success: false, forbidden: true, error: '⛔ حسابك في وضع العرض فقط — ليس لديك صلاحية الإضافة أو التعديل' },
+            403
+          );
+        }
+      }
+    }
+  }
+
+  // Multi-Branch Request Context (with User Branch Scope Enforcement!)
   const rawHeader = String(c.req.header('x-branch-id') || '').trim();
   const rawQuery = String(c.req.query('branchId') || c.req.query('branch_id') || '').trim();
   const rawScope = String(c.req.query('scope') || '').trim().toLowerCase();
@@ -29,6 +253,30 @@ app.use('/api/*', async (c, next) => {
     }
   }
 
+  if (currentUser && currentUser.role !== 'owner' && !path.startsWith('/api/auth/')) {
+    const perms = currentUser.permissions;
+    const restrictedBranches = !perms.all_branches && perms.allowed_branch_ids.length > 0;
+
+    if (scope === 'all' && (restrictedBranches || !perms.actions.can_switch_branches)) {
+      return c.json(
+        { success: false, forbidden: true, error: '⛔ ليس لديك صلاحية عرض الملخص المجمّع لجميع الفروع' },
+        403
+      );
+    }
+
+    if (restrictedBranches) {
+      if (branchId && !perms.allowed_branch_ids.includes(branchId)) {
+        return c.json(
+          { success: false, forbidden: true, error: '⛔ ليس لديك صلاحية الوصول إلى هذا الفرع' },
+          403
+        );
+      }
+      if (!branchId) {
+        branchId = perms.allowed_branch_ids[0];
+      }
+    }
+  }
+
   await db.runWithBranchContext(branchId, scope, async () => {
     await next();
   });
@@ -39,11 +287,158 @@ app.onError((err, c) => {
   return c.json({ error: err.message || 'حدث خطأ في الخادم' }, 500);
 });
 
+// =========================================================================
+// 0. AUTHENTICATION & PERMISSIONS DELEGATION (نظام الدخول وتفويض الصلاحيات)
+// =========================================================================
+app.get('/api/auth/public-info', async (c) => {
+  try {
+    const info = await authDb.getAuthPublicInfo();
+    c.header('Cache-Control', 'no-store');
+    return c.json({ success: true, ...info });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر تحميل معلومات النظام' }, 500);
+  }
+});
+
+app.get('/api/auth/me', async (c) => {
+  try {
+    const user = c.get('erpUser');
+    c.header('Cache-Control', 'no-store');
+    if (!user) {
+      return c.json({ authenticated: false, user: null });
+    }
+    return c.json({ authenticated: true, user });
+  } catch (err: any) {
+    return c.json({ authenticated: false, user: null, error: err?.message }, 500);
+  }
+});
+
+app.post('/api/auth/login', async (c) => {
+  try {
+    const body = await c.req.json();
+    const rememberMe = body?.rememberMe !== false;
+    const res = await authDb.loginErpUser({
+      username: String(body?.username || ''),
+      password: String(body?.password || ''),
+      rememberMe
+    });
+    if (!res.success || !res.token || !res.user) {
+      return c.json({ success: false, error: res.error || 'فشل تسجيل الدخول' }, res.status as any);
+    }
+    c.header('Set-Cookie', buildAuthCookieHeader(c, res.token, rememberMe));
+    return c.json({ success: true, user: res.user });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر تسجيل الدخول' }, 500);
+  }
+});
+
+app.post('/api/auth/logout', async (c) => {
+  c.header('Set-Cookie', buildClearAuthCookieHeader(c));
+  return c.json({ success: true });
+});
+
+app.post('/api/auth/change-password', async (c) => {
+  try {
+    const user = c.get('erpUser');
+    if (!user) return c.json({ success: false, auth_required: true, error: 'يرجى تسجيل الدخول أولاً' }, 401);
+    const body = await c.req.json();
+    const res = await authDb.changeOwnPassword({
+      userId: user.id,
+      currentPassword: String(body?.currentPassword || ''),
+      newPassword: String(body?.newPassword || '')
+    });
+    c.header('Set-Cookie', buildAuthCookieHeader(c, res.token, true));
+    return c.json({ success: true, user: res.user, message: 'تم تغيير كلمة المرور بنجاح' });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر تغيير كلمة المرور' }, 400);
+  }
+});
+
+app.get('/api/auth/users', async (c) => {
+  try {
+    const [users, branches, empRes] = await Promise.all([
+      authDb.listErpUsers(),
+      db.getBranches(true),
+      db.pool.query(
+        `SELECT e.id, e.employee_id, e.name, e.job_title, e.branch_id, COALESCE(b.name, '') AS branch_name
+         FROM employees e
+         LEFT JOIN branches b ON b.id = e.branch_id
+         WHERE COALESCE(TRIM(e.employment_status), 'على رأس عمله') <> 'منقطع عن العمل'
+         ORDER BY e.branch_id ASC, e.id ASC`
+      )
+    ]);
+    c.header('Cache-Control', 'no-store');
+    return c.json({
+      success: true,
+      users,
+      branches,
+      employees: empRes.rows || []
+    });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر جلب قائمة المستخدمين' }, 500);
+  }
+});
+
+app.post('/api/auth/users', async (c) => {
+  try {
+    const body = await c.req.json();
+    const user = await authDb.createErpUser(body || {});
+    return c.json({ success: true, user }, 201);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر إنشاء المستخدم' }, 400);
+  }
+});
+
+app.put('/api/auth/users/:id', async (c) => {
+  try {
+    const actor = c.get('erpUser');
+    const id = parseInt(c.req.param('id'), 10);
+    const body = await c.req.json();
+    const user = await authDb.updateErpUser(id, body || {}, actor.id);
+    return c.json({ success: true, user });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر تحديث بيانات المستخدم' }, 400);
+  }
+});
+
+app.delete('/api/auth/users/:id', async (c) => {
+  try {
+    const actor = c.get('erpUser');
+    const id = parseInt(c.req.param('id'), 10);
+    await authDb.deleteErpUser(id, actor.id);
+    return c.json({ success: true });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر حذف المستخدم' }, 400);
+  }
+});
+
 // 0.0 Branches Management (إدارة الفروع والتقارير المجمّعة)
 app.get('/api/branches', async (c) => {
   try {
     const activeOnly = c.req.query('activeOnly') === '1' || c.req.query('activeOnly') === 'true';
-    const branches = await db.getBranches(!activeOnly);
+    const currentUser = c.get('erpUser');
+    let branches = await db.getBranches(!activeOnly);
+
+    if (!currentUser) {
+      // Minimal safe info for /terminal branch selector
+      branches = branches
+        .filter((b: any) => b.is_active)
+        .map((b: any) => ({
+          id: b.id,
+          code: b.code,
+          name: b.name,
+          is_default: b.is_default,
+          is_active: b.is_active
+        }));
+    } else if (
+      currentUser.role !== 'owner' &&
+      !currentUser.permissions.all_branches &&
+      currentUser.permissions.allowed_branch_ids.length > 0
+    ) {
+      const allowedSet = new Set(currentUser.permissions.allowed_branch_ids);
+      branches = branches.filter((b: any) => allowedSet.has(Number(b.id)));
+    }
+
     const activeBranchId = await db.resolveBranchId();
     c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
     return c.json({ success: true, branches, active_branch_id: activeBranchId });
@@ -124,6 +519,21 @@ app.get('/api/daily-sheet', async (c) => {
 
 app.post('/api/daily-sheet', async (c) => {
   const body = await c.req.json();
+  const currentUser = c.get('erpUser');
+  if (currentUser && currentUser.role !== 'owner' && !currentUser.permissions.actions.can_edit_past_days) {
+    const todayAmman = getAmmanDateString();
+    const sheetDate = String(body?.sheet_date || '').trim();
+    if (sheetDate && /^\d{4}-\d{2}-\d{2}$/.test(sheetDate) && sheetDate < todayAmman) {
+      return c.json(
+        {
+          success: false,
+          forbidden: true,
+          error: '⛔ ليس لديك صلاحية تعديل دفاتر الأيام السابقة — صلاحيتك مقتصرة على اليوم الحالي فقط'
+        },
+        403
+      );
+    }
+  }
   return c.json(await db.saveDailySheet(body));
 });
 

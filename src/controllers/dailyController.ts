@@ -123,6 +123,9 @@ let autoSaveTimer = null;
 // Initialize on Load (supports both React useEffect mount and standard DOMContentLoaded)
 function initDailyJournal() {
   if (!document.getElementById('sheetDateInput')) return;
+  if (typeof (window as any).__erpCanAccessPage === 'function' && !(window as any).__erpCanAccessPage('daily')) {
+    return;
+  }
   if (window.__dailyJournalMounted) return;
   window.__dailyJournalMounted = true;
   setupEventListeners();

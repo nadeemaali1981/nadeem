@@ -160,6 +160,7 @@ export function installBranchFetchInterceptor(): void {
 
       if (isSameOriginApi) {
         const activeId = getActiveBranchId();
+        let nextInit: RequestInit | undefined = init;
         if (activeId && activeId > 0) {
           const hasExplicitQuery = /[?&](branchId|branch_id)=/i.test(urlStr);
           const headers = new Headers(
@@ -168,9 +169,35 @@ export function installBranchFetchInterceptor(): void {
           if (!headers.has('X-Branch-Id') && !hasExplicitQuery) {
             headers.set('X-Branch-Id', String(activeId));
           }
-          const nextInit: RequestInit = { ...(init || {}), headers };
-          return rawFetch(input, nextInit);
+          nextInit = { ...(init || {}), headers };
         }
+
+        const isAuthEndpoint = urlStr.includes('/api/auth/login') || urlStr.includes('/api/auth/me') || urlStr.includes('/api/auth/public-info');
+        const responsePromise = rawFetch(input, nextInit);
+        if (!isAuthEndpoint) {
+          responsePromise
+            .then(async (res) => {
+              if (res.status === 401) {
+                const cloned = res.clone();
+                const payload = await cloned.json().catch(() => null);
+                if (payload?.auth_required) {
+                  window.dispatchEvent(
+                    new CustomEvent('erp:auth-expired', {
+                      detail: { message: payload.error || 'انتهت جلسة الدخول — يرجى تسجيل الدخول مجدداً' }
+                    })
+                  );
+                }
+              } else if (res.status === 403) {
+                const cloned = res.clone();
+                const payload = await cloned.json().catch(() => null);
+                if (payload?.forbidden && payload?.error && typeof (window as any).showToast === 'function') {
+                  (window as any).showToast(payload.error);
+                }
+              }
+            })
+            .catch(() => {});
+        }
+        return responsePromise;
       }
     } catch {
       // Fallback safely to original fetch

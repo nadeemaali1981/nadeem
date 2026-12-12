@@ -2697,3 +2697,21 @@ select[disabled].erp-locked-field {
     scroll-snap-align: start;
   }
 }
+
+/* Role & Permissions UI Restrictions */
+body.erp-no-delete .btn-del-row,
+body.erp-no-delete [data-perm-delete="true"] {
+  display: none !important;
+}
+
+body.erp-read-only #btnSaveManual,
+body.erp-read-only #btnEditSheet,
+body.erp-read-only .btn-add-row,
+body.erp-read-only .btn-del-row {
+  display: none !important;
+}
+
+body.erp-no-print #btnPrint {
+  display: none !important;
+}
+

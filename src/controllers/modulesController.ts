@@ -6510,6 +6510,15 @@ async function loadProfitLossTab() {
 
 // Master Tab Switcher
 window.switchTab = function(targetTab) {
+  if (
+    typeof (window as any).__erpCanAccessPage === 'function' &&
+    !(window as any).__erpCanAccessPage(targetTab)
+  ) {
+    if (typeof (window as any).showToast === 'function') {
+      (window as any).showToast('⛔ ليس لديك صلاحية للوصول إلى هذه الصفحة');
+    }
+    return;
+  }
   modulesState.activeTab = targetTab;
 
   // Update tabs highlight
@@ -6691,6 +6700,18 @@ window.showSettingsSection = function(secId, btnEl) {
   }
   if (secId === 'sec_expenses' && typeof window.renderExpenseSettingsTables === 'function') {
     window.renderExpenseSettingsTables();
+  }
+  if (secId === 'sec_users_permissions') {
+    if (
+      typeof (window as any).__erpCanPerformAction === 'function' &&
+      !(window as any).__erpCanPerformAction('can_manage_users')
+    ) {
+      if (typeof (window as any).showToast === 'function') {
+        (window as any).showToast('⛔ ليس لديك صلاحية إدارة المستخدمين وتفويض الصلاحيات');
+      }
+      return;
+    }
+    window.dispatchEvent(new CustomEvent('users-permissions-opened'));
   }
   if (secId === 'sec_attendance_qr') {
     window.dispatchEvent(new CustomEvent('attendance-settings-opened'));
