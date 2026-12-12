@@ -6103,16 +6103,54 @@ async function getBankAccountMovements(accountId) {
   if (!account) return null;
 
   const accBranchId = Number(account.branch_id || branchId);
-  const [storedTxs, expenseDefs] = await Promise.all([
+  const [storedTxs, expenseDefs, depositSlipAssets] = await Promise.all([
     all(`
-      SELECT bt.*, ds.sheet_date as linked_sheet_date
+      SELECT bt.*, ds.sheet_date as linked_sheet_date, dsi.col4 as daily_slip_key
       FROM bank_transactions bt
       LEFT JOIN daily_sheets ds ON ds.id = bt.daily_sheet_id
+      LEFT JOIN daily_sheet_items dsi ON dsi.id = bt.daily_item_id
       WHERE bt.account_id = ?
       ORDER BY bt.tx_date ASC, bt.id ASC
     `, [account.id]),
-    getExpenseDefinitions(accBranchId)
+    getExpenseDefinitions(accBranchId),
+    all(`
+      SELECT id, entity_id, title
+      FROM media_assets
+      WHERE branch_id = ? AND entity_type = 'deposit_slip'
+      ORDER BY id DESC
+    `, [accBranchId])
   ]);
+
+  const slipMapByEntityId = new Map();
+  for (const s of (depositSlipAssets || [])) {
+    const eid = String(s.entity_id || '').trim();
+    if (eid && !slipMapByEntityId.has(eid)) {
+      slipMapByEntityId.set(eid, s);
+    }
+  }
+
+  const sanitizeSlipKey = (val) => String(val || '').replace(/[^a-zA-Z0-9_:-]/g, '_');
+  const resolveDepositSlip = (candidates, defaultEntityId) => {
+    for (const cand of candidates) {
+      const clean = String(cand || '').trim();
+      if (!clean) continue;
+      const found = slipMapByEntityId.get(clean);
+      if (found) {
+        return {
+          slip_entity_id: clean,
+          has_deposit_slip: true,
+          deposit_slip_id: Number(found.id),
+          deposit_slip_title: found.title || ''
+        };
+      }
+    }
+    return {
+      slip_entity_id: defaultEntityId,
+      has_deposit_slip: false,
+      deposit_slip_id: null,
+      deposit_slip_title: ''
+    };
+  };
 
   const movements = [];
   const openingBal = Number(account.opening_balance || 0);
@@ -6149,6 +6187,14 @@ async function getBankAccountMovements(accountId) {
       if (tx.daily_item_id) postedDailyItemIds.add(Number(tx.daily_item_id));
       const sheetDate = String(tx.linked_sheet_date || tx.tx_date || '').trim();
       if (sheetDate) dynamicSheetDates.add(sheetDate);
+      const customSlipKey = String(tx.daily_slip_key || '').trim();
+      const defaultSlipId = `${sheetDate || tx.tx_date}_bank:${account.id}`;
+      const slipInfo = c > 0 ? resolveDepositSlip([
+        customSlipKey ? `${sheetDate}_${sanitizeSlipKey(customSlipKey)}` : '',
+        `${sheetDate}_bank:${account.id}`,
+        tx.tx_date && tx.tx_date !== sheetDate ? `${tx.tx_date}_bank:${account.id}` : '',
+        account.linked_deposit_field ? `${sheetDate}_${sanitizeSlipKey(account.linked_deposit_field)}` : ''
+      ], defaultSlipId) : { slip_entity_id: '', has_deposit_slip: false, deposit_slip_id: null, deposit_slip_title: '' };
       movements.push({
         id: tx.id,
         source: 'daily_deposit',
@@ -6163,12 +6209,18 @@ async function getBankAccountMovements(accountId) {
         matched_expense_type: '',
         matched_expense_category: '',
         sheet_date: sheetDate,
-        can_delete: false
+        can_delete: false,
+        ...slipInfo
       });
     } else {
       const expMatch = d > 0
         ? matchBankDebitToExpense(tx.debit_description || '', expenseDefs, tx.linked_expense_type || '', tx.linked_expense_category || '')
         : { matched: false, expense_type: '', category_name: '', match_mode: 'none' };
+      const manualSlipId = `${tx.tx_date}_bank_tx_${tx.id}`;
+      const slipInfo = c > 0 ? resolveDepositSlip([
+        manualSlipId,
+        `bank_tx_${tx.id}`
+      ], manualSlipId) : { slip_entity_id: '', has_deposit_slip: false, deposit_slip_id: null, deposit_slip_title: '' };
 
       movements.push({
         id: tx.id,
@@ -6185,7 +6237,8 @@ async function getBankAccountMovements(accountId) {
         matched_expense_category: expMatch.category_name,
         matched_expense_mode: expMatch.match_mode,
         sheet_date: '',
-        can_delete: true
+        can_delete: true,
+        ...slipInfo
       });
     }
   }
@@ -6198,6 +6251,7 @@ async function getBankAccountMovements(accountId) {
       i.col1,
       i.col2,
       i.col3,
+      i.col4,
       i.amount1 as amount,
       s.sheet_date,
       s.day_name
@@ -6219,6 +6273,13 @@ async function getBankAccountMovements(accountId) {
     const amt = Math.round(Number(d.amount || 0) * 100) / 100;
     const effDate = (d.col2 && String(d.col2).trim()) ? String(d.col2).trim() : d.sheet_date;
     dynamicSheetDates.add(d.sheet_date);
+    const customKey = String(d.col4 || '').trim();
+    const slipInfo = resolveDepositSlip([
+      customKey ? `${d.sheet_date}_${sanitizeSlipKey(customKey)}` : '',
+      `${d.sheet_date}_bank:${account.id}`,
+      effDate && effDate !== d.sheet_date ? `${effDate}_bank:${account.id}` : '',
+      account.linked_deposit_field ? `${d.sheet_date}_${sanitizeSlipKey(account.linked_deposit_field)}` : ''
+    ], `${d.sheet_date}_bank:${account.id}`);
     movements.push({
       id: 'daily_dyn_' + d.id,
       source: 'daily_deposit',
@@ -6233,7 +6294,8 @@ async function getBankAccountMovements(accountId) {
       matched_expense_type: '',
       matched_expense_category: '',
       sheet_date: d.sheet_date,
-      can_delete: false
+      can_delete: false,
+      ...slipInfo
     });
   }
 
@@ -6264,6 +6326,10 @@ async function getBankAccountMovements(accountId) {
       }
       const amt = Math.round(Number(d.amount || 0) * 100) / 100;
       const effDate = d.effective_date || d.sheet_date;
+      const slipInfo = resolveDepositSlip([
+        `${d.sheet_date}_${sanitizeSlipKey(linkedKey)}`,
+        `${d.sheet_date}_bank:${account.id}`
+      ], `${d.sheet_date}_${sanitizeSlipKey(linkedKey)}`);
       movements.push({
         id: 'daily_' + d.id + '_' + linkedKey,
         source: 'daily_deposit',
@@ -6278,7 +6344,8 @@ async function getBankAccountMovements(accountId) {
         matched_expense_type: '',
         matched_expense_category: '',
         sheet_date: d.sheet_date,
-        can_delete: false
+        can_delete: false,
+        ...slipInfo
       });
     }
   }

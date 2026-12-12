@@ -248,6 +248,9 @@ export function mountImageCompressor() {
         if (typeof (window as any).checkDepositSlipBadges === 'function') {
           (window as any).checkDepositSlipBadges();
         }
+        if (typeof (window as any).refreshBankDepositSlipBadges === 'function') {
+          (window as any).refreshBankDepositSlipBadges();
+        }
       } catch (err) {
         statusBox.style.background = '#fef2f2';
         statusBox.style.color = '#991b1b';
@@ -332,6 +335,9 @@ export function mountImageCompressor() {
     await loadGalleryItems(ctx.entity_type, ctx.entity_id);
     if (typeof (window as any).checkDepositSlipBadges === 'function') {
       (window as any).checkDepositSlipBadges();
+    }
+    if (typeof (window as any).refreshBankDepositSlipBadges === 'function') {
+      (window as any).refreshBankDepositSlipBadges();
     }
   }
 

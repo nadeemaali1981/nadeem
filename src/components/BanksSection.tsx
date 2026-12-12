@@ -35,6 +35,10 @@ interface BankMovement {
   matched_expense_mode?: string;
   sheet_date: string;
   can_delete: boolean;
+  slip_entity_id?: string;
+  has_deposit_slip?: boolean;
+  deposit_slip_id?: number | null;
+  deposit_slip_title?: string;
 }
 
 interface ExpenseDefOption {
@@ -262,6 +266,11 @@ function BanksContent() {
         loadBanksData(accountId);
       }
     };
+    (window as any).refreshBankDepositSlipBadges = () => {
+      if (activeAccountId !== 'overview') {
+        loadAccountMovements(activeAccountId);
+      }
+    };
     const onBranchChanged = () => {
       setActiveAccountId('overview');
       setActiveAccountDetails(null);
@@ -273,7 +282,7 @@ function BanksContent() {
     return () => {
       window.removeEventListener(BRANCH_CHANGED_EVENT, onBranchChanged);
     };
-  }, [loadBanksData]);
+  }, [activeAccountId, loadAccountMovements, loadBanksData]);
 
   // Live auto-match preview for Debit Description
   const liveExpenseMatch = useMemo(() => {
@@ -610,6 +619,39 @@ function BanksContent() {
     }
   };
 
+  const openDepositSlipsArchive = () => {
+    const engine = (window as any).ERPImageEngine;
+    if (engine && typeof engine.openGalleryModal === 'function') {
+      engine.openGalleryModal({
+        entity_type: 'deposit_slip',
+        entity_id: '',
+        title: 'أرشيف جميع فيش الإيداع البنكي',
+      });
+    } else if (typeof (window as any).openDepositSlip === 'function') {
+      (window as any).openDepositSlip('all', 'جميع فيش الإيداع');
+    }
+  };
+
+  const openMovementDepositSlip = (m: BankMovement) => {
+    const engine = (window as any).ERPImageEngine;
+    const accLabel = activeAccountDetails?.account?.name || 'حساب بنكي';
+    const refDate = m.sheet_date || m.tx_date || '';
+    const fallbackEntityId =
+      m.source === 'daily_deposit' && activeAccountDetails?.account?.id
+        ? `${refDate}_bank:${activeAccountDetails.account.id}`
+        : `${refDate}_bank_tx_${m.id}`;
+    const entityId = String(m.slip_entity_id || fallbackEntityId).trim();
+    const title = `فيشة إيداع - ${accLabel} - ${refDate}`;
+
+    if (engine && typeof engine.openGalleryModal === 'function') {
+      engine.openGalleryModal({
+        entity_type: 'deposit_slip',
+        entity_id: entityId,
+        title,
+      });
+    }
+  };
+
   const activeAccount = activeAccountDetails?.account || null;
 
   return (
@@ -637,6 +679,15 @@ function BanksContent() {
           إدارة البنوك والحسابات البنكية
         </span>
         <div style={{ display: 'flex', gap: '0.45rem', alignItems: 'center', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={openDepositSlipsArchive}
+            style={{ color: '#0284c7', background: '#f0f9ff', borderColor: '#bae6fd', fontWeight: 700 }}
+            title="عرض أرشيف جميع فيش الإيداع البنكي"
+          >
+            📷 أرشيف فيش الإيداع
+          </button>
           <button
             type="button"
             className="btn btn-secondary btn-sm"
@@ -1319,12 +1370,23 @@ function BanksContent() {
               <span className="card-title">
                 📋 جدول حركات الحساب البنكي — {activeAccount.name} ({filteredMovements.length} حركة)
               </span>
-              <span className="mod-header-total-pill">
-                الترتيب: من الأقدم إلى الأحدث
-              </span>
+              <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={openDepositSlipsArchive}
+                  style={{ color: '#0284c7', background: '#ffffff', borderColor: '#bae6fd', fontWeight: 700 }}
+                  title="عرض أرشيف جميع فيش الإيداع البنكي"
+                >
+                  📷 أرشيف فيش الإيداع
+                </button>
+                <span className="mod-header-total-pill">
+                  الترتيب: من الأقدم إلى الأحدث
+                </span>
+              </div>
             </div>
             <div className="table-responsive" style={{ maxHeight: '68vh', overflowY: 'auto' }}>
-              <table className="custom-table" style={{ minWidth: '940px' }}>
+              <table className="custom-table" style={{ minWidth: '1040px' }}>
                 <thead style={{ position: 'sticky', top: 0, zIndex: 5 }}>
                   <tr>
                     <th style={{ width: '48px' }}>#</th>
@@ -1335,20 +1397,21 @@ function BanksContent() {
                     <th style={{ width: '120px' }}>مدين (-)</th>
                     <th>البيان (مدين)</th>
                     <th style={{ width: '130px' }}>الرصيد التراكمي</th>
-                    <th style={{ width: '130px' }}>المصدر</th>
+                    <th style={{ width: '125px' }}>المصدر</th>
+                    <th style={{ width: '132px' }}>فيشة الإيداع</th>
                     <th style={{ width: '85px' }}>إجراء</th>
                   </tr>
                 </thead>
                 <tbody>
                   {loading && filteredMovements.length === 0 ? (
                     <tr>
-                      <td colSpan={10} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                      <td colSpan={11} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
                         جاري تحميل حركات الحساب البنكي...
                       </td>
                     </tr>
                   ) : filteredMovements.length === 0 ? (
                     <tr>
-                      <td colSpan={10} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                      <td colSpan={11} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
                         لا توجد حركات مسجلة تطابق الفلاتر الحالية.
                       </td>
                     </tr>
@@ -1470,6 +1533,37 @@ function BanksContent() {
                               </span>
                             )}
                           </td>
+                          <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
+                            {!isOpening && m.credit > 0 ? (
+                              <button
+                                type="button"
+                                onClick={() => openMovementDepositSlip(m)}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'center',
+                                  gap: '4px',
+                                  padding: '3px 8px',
+                                  fontSize: '0.73rem',
+                                  fontWeight: 800,
+                                  borderRadius: '6px',
+                                  cursor: 'pointer',
+                                  background: m.has_deposit_slip ? '#ecfdf5' : '#f0f9ff',
+                                  border: m.has_deposit_slip ? '1px solid #10b981' : '1px solid #bae6fd',
+                                  color: m.has_deposit_slip ? '#047857' : '#0284c7',
+                                }}
+                                title={
+                                  m.has_deposit_slip
+                                    ? `عرض صورة فيشة الإيداع المرفقة (${m.deposit_slip_title || 'فيشة إيداع'})`
+                                    : 'إرفاق أو استعراض صورة فيشة الإيداع لهذه الحركة'
+                                }
+                              >
+                                {m.has_deposit_slip ? '📷 عرض الفيشة ✓' : '📷 إرفاق فيشة'}
+                              </button>
+                            ) : (
+                              <span style={{ color: '#cbd5e1', fontSize: '0.72rem' }}>-</span>
+                            )}
+                          </td>
                           <td style={{ textAlign: 'center' }}>
                             {isDaily && m.sheet_date ? (
                               <button
@@ -1530,7 +1624,7 @@ function BanksContent() {
                       <td style={{ textAlign: 'center', color: '#1e40af', background: '#dbeafe', direction: 'ltr' }}>
                         {formatMoneyNum(activeAccountDetails.summary.current_balance)}
                       </td>
-                      <td colSpan={2}></td>
+                      <td colSpan={3}></td>
                     </tr>
                   </tfoot>
                 )}
