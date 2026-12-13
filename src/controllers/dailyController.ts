@@ -2451,12 +2451,24 @@ function recalculateAll() {
   }
 
   setText('kpiTotalCashInSafe', formatMoney(totalCashInSafe));
+  const kpiTotalSafeSub = document.getElementById('kpiTotalCashInSafeSub');
+  if (kpiTotalSafeSub) {
+    if (usedFromCustody > 0) {
+      kpiTotalSafeSub.textContent = `مغطّى من العهدة: ${formatMoney(usedFromCustody)} (قبل العهدة: ${formatMoney(rawTotalCashInSafe)})`;
+      kpiTotalSafeSub.style.color = '#b45309';
+    } else {
+      kpiTotalSafeSub.textContent = 'المتبقي التراكمي الفعلي في الصندوق';
+      kpiTotalSafeSub.style.color = '';
+    }
+  }
   const kpiTotalSafeCard = document.getElementById('kpiTotalSafeCard');
   if (kpiTotalSafeCard) {
-    if (totalCashInSafe >= 0) {
-      kpiTotalSafeCard.style.borderRightColor = '#059669';
-    } else {
+    if (totalCashInSafe < 0) {
       kpiTotalSafeCard.style.borderRightColor = '#ef4444';
+    } else if (usedFromCustody > 0) {
+      kpiTotalSafeCard.style.borderRightColor = '#d97706';
+    } else {
+      kpiTotalSafeCard.style.borderRightColor = '#059669';
     }
   }
 }
