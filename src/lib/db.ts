@@ -2058,13 +2058,14 @@ async function getCumulativeStats(sheetDate) {
 async function getDailySheet(sheetDate) {
   await initSchema();
   const branchId = await resolveBranchId();
-  const [sheet, priorUndeposited, priorExtraRev, cumStats, cashSummary, extraRevSummary] = await Promise.all([
+  const [sheet, priorUndeposited, priorExtraRev, cumStats, cashSummary, extraRevSummary, cashCustody] = await Promise.all([
     get('SELECT * FROM daily_sheets WHERE branch_id = ? AND sheet_date = ?', [branchId, sheetDate]),
     getPriorUndepositedCash(sheetDate),
     getPriorExtraRevenues(sheetDate),
     getCumulativeStats(sheetDate),
     getCashOpeningSummary(),
-    getExtraRevenueOpeningSummary()
+    getExtraRevenueOpeningSummary(),
+    getCashCustodyOpeningBalance(branchId)
   ]);
 
   if (!sheet) {
@@ -2078,6 +2079,7 @@ async function getDailySheet(sheetDate) {
       day_name: dayName,
       prior_undeposited_cash: priorUndeposited,
       cash_opening_balance: Number(cashSummary?.net_balance || 0),
+      cash_custody_opening: Number(cashCustody?.amount || 0),
       extra_revenue_opening_balance: Number(extraRevSummary?.net_balance || 0),
       prior_extra_revenues: priorExtraRev,
       cum_stats: cumStats,
@@ -2194,6 +2196,7 @@ async function getDailySheet(sheetDate) {
     ...sheet,
     prior_undeposited_cash: priorUndeposited,
     cash_opening_balance: Number(cashSummary?.net_balance || 0),
+    cash_custody_opening: Number(cashCustody?.amount || 0),
     extra_revenue_opening_balance: Number(extraRevSummary?.net_balance || 0),
     prior_extra_revenues: priorExtraRev,
     cum_stats: cumStats,
@@ -5653,6 +5656,57 @@ initSchema().catch(err => {
 
 
 // ----------------------------------------------------
+// Cash Custody Opening Balance (رصيد افتتاحي عهدة الكاش)
+// ----------------------------------------------------
+async function getCashCustodyOpeningBalance(explicitBranchId = null) {
+  await ensureSettingsTable();
+  const branchId = await resolveBranchId(explicitBranchId);
+  const row = await get(
+    'SELECT setting_value, updated_at FROM app_settings WHERE setting_key = ?',
+    [`cash_custody_opening:branch:${branchId}`]
+  );
+  let amount = 0;
+  if (row && row.setting_value !== undefined && row.setting_value !== null) {
+    try {
+      const parsed = JSON.parse(row.setting_value);
+      const rawAmt = typeof parsed === 'object' && parsed !== null ? parsed.amount : parsed;
+      const n = Number(rawAmt);
+      if (Number.isFinite(n) && n >= 0) {
+        amount = Math.round(n * 100) / 100;
+      }
+    } catch {
+      const n = Number(row.setting_value);
+      if (Number.isFinite(n) && n >= 0) {
+        amount = Math.round(n * 100) / 100;
+      }
+    }
+  }
+  return {
+    branch_id: branchId,
+    amount,
+    updated_at: row?.updated_at ? String(row.updated_at) : null
+  };
+}
+
+async function saveCashCustodyOpeningBalance(amountVal: any = 0, explicitBranchId = null) {
+  await ensureSettingsTable();
+  const branchId = await resolveBranchId(explicitBranchId);
+  const parsed = Number(amountVal);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new Error('يرجى إدخال قيمة صحيحة غير سالبة لرصيد افتتاحي عهدة الكاش');
+  }
+  const amount = Math.round(parsed * 100) / 100;
+  await pool.query(`
+    INSERT INTO app_settings (setting_key, setting_value, updated_at)
+    VALUES ($1, $2, CURRENT_TIMESTAMP)
+    ON CONFLICT (setting_key) DO UPDATE SET
+      setting_value = EXCLUDED.setting_value,
+      updated_at = CURRENT_TIMESTAMP
+  `, [`cash_custody_opening:branch:${branchId}`, JSON.stringify({ amount })]);
+  return { success: true, branch_id: branchId, amount };
+}
+
+// ----------------------------------------------------
 // Cash Opening Movements (رصيد وحركات الصندوق الافتتاحي)
 // ----------------------------------------------------
 async function getCashOpeningSummary() {
@@ -6784,6 +6838,8 @@ const db = {
   getCashOpeningMovements,
   addCashOpeningMovement,
   deleteCashOpeningMovement,
+  getCashCustodyOpeningBalance,
+  saveCashCustodyOpeningBalance,
   getExtraRevenueOpeningSummary,
   getExtraRevenueOpeningMovements,
   addExtraRevenueOpeningMovement,

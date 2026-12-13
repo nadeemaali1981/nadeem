@@ -327,6 +327,8 @@ input, select, textarea, button {
   text-align: center;
 }
 
+.kpi-card.cash-custody { border-right-color: #0284c7; background: #f0f9ff; }
+.kpi-card.cash-custody .kpi-value { color: #0369a1; }
 .kpi-card.sales { border-right-color: #1e3a5f; }
 .kpi-card.expenses { border-right-color: #881c2b; background: #fffafa; }
 .kpi-card.expenses .kpi-value { color: #881c2b; }

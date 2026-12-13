@@ -81,6 +81,7 @@ let state = {
   notes: '',
   priorUndepositedCash: 0,
   cashOpeningBalance: 0,
+  cashCustodyOpening: 0,
   extraRevOpeningBalance: 0,
   priorExtraRevenues: 0,
   items: {
@@ -456,6 +457,7 @@ async function loadSheet(dateStr) {
     state.notes = data.notes || '';
     state.priorUndepositedCash = Number(data.prior_undeposited_cash || 0);
       state.cashOpeningBalance = Number(data.cash_opening_balance || 0);
+    state.cashCustodyOpening = Math.max(0, Number(data.cash_custody_opening || 0));
     state.extraRevOpeningBalance = Number(data.extra_revenue_opening_balance || 0);
     state.priorExtraRevenues = Number(data.prior_extra_revenues || 0);
     state.cum_stats = data.cum_stats || { cum_sales: 0, cum_items: 0, year_sales: 0, year_items: 0 };
@@ -2403,10 +2405,51 @@ function recalculateAll() {
     }
   }
 
-  // 2. إجمالي الصندوق (التراكمي لجميع الأيام غير المودعة):
-  // جمع جميع قيم الصندوق الحالي التي لم يتم إيداعها (المتبقي من الأيام السابقة + حركة الصندوق لليوم - إيداعات اليوم)
-  // 2. إجمالي الصندوق (التراكمي لجميع الأيام غير المودعة + رصيد وحركات الصندوق الافتتاحي في الإعدادات)
-  const totalCashInSafe = (state.priorUndepositedCash || 0) + (state.cashOpeningBalance || 0) + (netCashRemaining - totalDeposits);
+  // 2. إجمالي الصندوق التراكمي + عهدة الكاش الحالية:
+  // الصافي الخام للصندوق قبل فصل عهدة الكاش:
+  const rawTotalCashInSafe = Math.round(((state.priorUndepositedCash || 0) + (state.cashOpeningBalance || 0) + (netCashRemaining - totalDeposits)) * 100) / 100;
+  const openingCashCustody = Math.max(0, Math.round((state.cashCustodyOpening || 0) * 100) / 100);
+
+  let usedFromCustody = 0;
+  let currentCashCustody = openingCashCustody;
+  let totalCashInSafe = rawTotalCashInSafe;
+
+  if (openingCashCustody > 0 && rawTotalCashInSafe < 0) {
+    usedFromCustody = Math.min(openingCashCustody, Math.abs(rawTotalCashInSafe));
+    currentCashCustody = Math.round((openingCashCustody - usedFromCustody) * 100) / 100;
+    totalCashInSafe = Math.round((rawTotalCashInSafe + usedFromCustody) * 100) / 100;
+    if (Math.abs(totalCashInSafe) < 0.005) totalCashInSafe = 0;
+  }
+
+  setText('kpiCurrentCashCustody', formatMoney(currentCashCustody));
+  const kpiCashCustodySub = document.getElementById('kpiCashCustodySub');
+  if (kpiCashCustodySub) {
+    if (openingCashCustody <= 0) {
+      kpiCashCustodySub.textContent = 'الرصيد الافتتاحي: 0:00';
+    } else if (usedFromCustody > 0) {
+      kpiCashCustodySub.textContent = `مستخدم: ${formatMoney(usedFromCustody)} من ${formatMoney(openingCashCustody)}`;
+    } else {
+      kpiCashCustodySub.textContent = `الرصيد الافتتاحي: ${formatMoney(openingCashCustody)}`;
+    }
+  }
+  const kpiCashCustodyCard = document.getElementById('kpiCashCustodyCard');
+  const kpiCashCustodyValEl = document.getElementById('kpiCurrentCashCustody');
+  if (kpiCashCustodyCard) {
+    if (openingCashCustody > 0 && currentCashCustody <= 0) {
+      kpiCashCustodyCard.style.borderRightColor = '#ef4444';
+      kpiCashCustodyCard.style.background = '#fef2f2';
+      if (kpiCashCustodyValEl) kpiCashCustodyValEl.style.color = '#b91c1c';
+    } else if (usedFromCustody > 0) {
+      kpiCashCustodyCard.style.borderRightColor = '#d97706';
+      kpiCashCustodyCard.style.background = '#fffbeb';
+      if (kpiCashCustodyValEl) kpiCashCustodyValEl.style.color = '#b45309';
+    } else {
+      kpiCashCustodyCard.style.borderRightColor = '#0284c7';
+      kpiCashCustodyCard.style.background = '#f0f9ff';
+      if (kpiCashCustodyValEl) kpiCashCustodyValEl.style.color = '#0369a1';
+    }
+  }
+
   setText('kpiTotalCashInSafe', formatMoney(totalCashInSafe));
   const kpiTotalSafeCard = document.getElementById('kpiTotalSafeCard');
   if (kpiTotalSafeCard) {
@@ -2659,6 +2702,9 @@ async function saveSheet(isManual = true) {
     }
     if (savedData && savedData.cash_opening_balance !== undefined) {
       state.cashOpeningBalance = Number(savedData.cash_opening_balance || 0);
+    }
+    if (savedData && savedData.cash_custody_opening !== undefined) {
+      state.cashCustodyOpening = Math.max(0, Number(savedData.cash_custody_opening || 0));
     }
     if (savedData && savedData.prior_extra_revenues !== undefined) {
       state.priorExtraRevenues = Number(savedData.prior_extra_revenues || 0);
@@ -2972,6 +3018,10 @@ function showToast(msg) {
   (window as any).clearCurrentSheetFields = clearCurrentSheetFields;
     (window as any).updateCashOpeningBalanceInDaily = function(newBalance) {
       state.cashOpeningBalance = Number(newBalance || 0);
+      recalculateAll();
+    };
+    (window as any).updateCashCustodyOpeningInDaily = function(newCustody) {
+      state.cashCustodyOpening = Math.max(0, Number(newCustody || 0));
       recalculateAll();
     };
     (window as any).updateExtraRevOpeningBalanceInDaily = function(newBalance) {

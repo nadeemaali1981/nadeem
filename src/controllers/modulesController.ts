@@ -7660,9 +7660,18 @@ async function loadCashMovements() {
 
     cashMovementsCache = Array.isArray(data.movements) ? data.movements : [];
     const summary = data.summary || { total_credit: 0, total_debit: 0, net_balance: 0, count: 0 };
+    const cashCustodyOpening = Math.max(0, Number(data.cash_custody_opening || 0));
 
     // Update KPI Cards
     const curSym = getCompanyCurrencySymbol();
+    const custodyKpiEl = document.getElementById('kpiCashCustodyOpening');
+    if (custodyKpiEl) custodyKpiEl.textContent = formatCurrency(cashCustodyOpening) + ' ' + curSym;
+
+    const custodyInput = document.getElementById('inputCashCustodyOpening') as HTMLInputElement | null;
+    if (custodyInput) {
+      custodyInput.value = cashCustodyOpening > 0 ? String(cashCustodyOpening) : '0';
+    }
+
     const netEl = document.getElementById('kpiCashOpeningNet');
     if (netEl) netEl.textContent = formatCurrency(summary.net_balance) + ' ' + curSym;
 
@@ -7678,6 +7687,9 @@ async function loadCashMovements() {
     // Sync with Daily Journal if loaded
     if (typeof (window as any).updateCashOpeningBalanceInDaily === 'function') {
       (window as any).updateCashOpeningBalanceInDaily(summary.net_balance);
+    }
+    if (typeof (window as any).updateCashCustodyOpeningInDaily === 'function') {
+      (window as any).updateCashCustodyOpeningInDaily(cashCustodyOpening);
     }
 
     // Render Table
@@ -7809,8 +7821,55 @@ async function deleteCashMovement(id) {
   }
 }
 
+async function handleCashCustodySubmit(e) {
+  if (e && typeof e.preventDefault === 'function') e.preventDefault();
+
+  const custodyInput = document.getElementById('inputCashCustodyOpening') as HTMLInputElement | null;
+  const saveBtn = document.getElementById('btnSaveCashCustodyOpening') as HTMLButtonElement | null;
+  const rawVal = custodyInput ? custodyInput.value.trim() : '0';
+  const amount = rawVal === '' ? 0 : parseFloat(rawVal);
+
+  if (isNaN(amount) || amount < 0) {
+    alert('يرجى إدخال قيمة صحيحة (0 أو أكبر) لرصيد افتتاحي عهدة الكاش');
+    return;
+  }
+
+  try {
+    if (saveBtn) saveBtn.disabled = true;
+    const res = await fetch('/api/settings/cash-custody', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ amount })
+    });
+    const result = await res.json();
+    if (!result.success) throw new Error(result.error || 'فشل حفظ رصيد افتتاحي عهدة الكاش');
+
+    const savedAmt = Math.max(0, Number(result.amount || 0));
+    const curSym = getCompanyCurrencySymbol();
+    const custodyKpiEl = document.getElementById('kpiCashCustodyOpening');
+    if (custodyKpiEl) custodyKpiEl.textContent = formatCurrency(savedAmt) + ' ' + curSym;
+    if (custodyInput) custodyInput.value = String(savedAmt);
+
+    if (typeof (window as any).updateCashCustodyOpeningInDaily === 'function') {
+      (window as any).updateCashCustodyOpeningInDaily(savedAmt);
+    }
+
+    if (typeof (window as any).showToast === 'function') {
+      (window as any).showToast('تم حفظ رصيد افتتاحي عهدة الكاش بنجاح');
+    } else {
+      alert('تم حفظ رصيد افتتاحي عهدة الكاش بنجاح');
+    }
+  } catch (err: any) {
+    console.error('Error saving cash custody opening balance:', err);
+    alert('خطأ أثناء حفظ رصيد عهدة الكاش: ' + (err?.message || err));
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
 (window as any).loadCashMovements = loadCashMovements;
 (window as any).handleCashMovementSubmit = handleCashMovementSubmit;
+(window as any).handleCashCustodySubmit = handleCashCustodySubmit;
 (window as any).deleteCashMovement = deleteCashMovement;
 
   (window as any).formatCurrency = formatCurrency;

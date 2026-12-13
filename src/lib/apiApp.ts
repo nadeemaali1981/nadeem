@@ -108,7 +108,11 @@ function getAllowedPagesForApiRoute(path: string, method: string): ErpPageKey[] 
     if (path === '/api/modules/banks') return ['banks', 'daily', 'checks', 'suppliers', 'expenses'];
     if (path === '/api/modules/employees') return ['employees', 'daily', 'settings'];
     if (path === '/api/modules/suppliers') return ['suppliers', 'daily', 'checks'];
-    if (path === '/api/settings/cash-movements' || path === '/api/settings/extra-revenue-movements') {
+    if (
+      path === '/api/settings/cash-movements' ||
+      path === '/api/settings/cash-custody' ||
+      path === '/api/settings/extra-revenue-movements'
+    ) {
       return ['settings', 'daily'];
     }
   }
@@ -559,11 +563,37 @@ app.all('/api/seed-historical', async (c) => {
 
 // Cash Opening Movements (رصيد وحركات الصندوق الافتتاحي)
 app.get('/api/settings/cash-movements', async (c) => {
-  const [movements, summary] = await Promise.all([
+  const [movements, summary, cashCustody] = await Promise.all([
     db.getCashOpeningMovements(),
-    db.getCashOpeningSummary()
+    db.getCashOpeningSummary(),
+    db.getCashCustodyOpeningBalance()
   ]);
-  return c.json({ success: true, movements, summary });
+  return c.json({
+    success: true,
+    movements,
+    summary,
+    cash_custody_opening: Number(cashCustody?.amount || 0)
+  });
+});
+
+app.get('/api/settings/cash-custody', async (c) => {
+  const cashCustody = await db.getCashCustodyOpeningBalance();
+  return c.json({
+    success: true,
+    amount: Number(cashCustody?.amount || 0),
+    branch_id: cashCustody?.branch_id,
+    updated_at: cashCustody?.updated_at || null
+  });
+});
+
+app.post('/api/settings/cash-custody', async (c) => {
+  try {
+    const body = await c.req.json();
+    const res = await db.saveCashCustodyOpeningBalance(body?.amount ?? 0);
+    return c.json(res);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'فشل حفظ رصيد افتتاحي عهدة الكاش' }, 400);
+  }
 });
 
 app.post('/api/settings/cash-movements', async (c) => {
@@ -619,7 +649,7 @@ app.get('/api/backup', async (c) => {
     const branchesData = [];
     for (const br of branches) {
       const data = await db.runWithBranchContext(br.id, 'branch', async () => {
-        const [sales, expenses, suppliers, employees, checks, banks, partners, investments, imports, accounts, soldItems, cashMovements, extraRevMovements, expenseDefinitions] = await Promise.all([
+        const [sales, expenses, suppliers, employees, checks, banks, partners, investments, imports, accounts, soldItems, cashMovements, cashCustody, extraRevMovements, expenseDefinitions] = await Promise.all([
           db.getSalesSummary({ scope: 'branch', branchId: br.id }),
           db.getExpensesSummary({ scope: 'branch', branchId: br.id }),
           db.getSuppliersList(),
@@ -632,6 +662,7 @@ app.get('/api/backup', async (c) => {
           db.getAccounts(),
           db.getSoldItemsLedger(),
           db.getCashOpeningMovements(),
+          db.getCashCustodyOpeningBalance(br.id),
           db.getExtraRevenueOpeningMovements(true),
           db.getExpenseDefinitions(br.id)
         ]);
@@ -649,6 +680,7 @@ app.get('/api/backup', async (c) => {
           accounts,
           sold_items: soldItems,
           cash_opening_movements: cashMovements,
+          cash_custody_opening: Number(cashCustody?.amount || 0),
           extra_revenue_opening_movements: extraRevMovements,
           expense_definitions: expenseDefinitions
         };
@@ -678,7 +710,7 @@ app.get('/api/backup', async (c) => {
 
   const branchId = await db.resolveBranchId();
   const activeBranch = await db.getBranchById(branchId);
-  const [companySettings, sales, expenses, suppliers, employees, checks, banks, partners, investments, imports, accounts, soldItems, cashMovements, extraRevMovements, expenseDefinitions] = await Promise.all([
+  const [companySettings, sales, expenses, suppliers, employees, checks, banks, partners, investments, imports, accounts, soldItems, cashMovements, cashCustody, extraRevMovements, expenseDefinitions] = await Promise.all([
     db.getCompanySettings(),
     db.getSalesSummary({ scope: 'branch', branchId }),
     db.getExpensesSummary({ scope: 'branch', branchId }),
@@ -692,6 +724,7 @@ app.get('/api/backup', async (c) => {
     db.getAccounts(),
     db.getSoldItemsLedger(),
     db.getCashOpeningMovements(),
+    db.getCashCustodyOpeningBalance(branchId),
     db.getExtraRevenueOpeningMovements(true),
     db.getExpenseDefinitions(branchId)
   ]);
@@ -714,6 +747,7 @@ app.get('/api/backup', async (c) => {
     accounts,
     sold_items: soldItems,
     cash_opening_movements: cashMovements,
+    cash_custody_opening: Number(cashCustody?.amount || 0),
     extra_revenue_opening_movements: extraRevMovements,
     expense_definitions: expenseDefinitions
   }, null, 2);
