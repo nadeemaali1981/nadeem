@@ -67,6 +67,82 @@ export function parseTimeToMinutes(hhmm: string | null | undefined): number | nu
   return h * 60 + m;
 }
 
+export function normalizeArrivalHHMM(hhmm: string | null | undefined): string {
+  const mins = parseTimeToMinutes(hhmm);
+  if (mins === null) return '';
+  const h = Math.floor(mins / 60);
+  const m = mins % 60;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
+
+export function getSuggestedArrivalTimes(
+  arrival1?: string | null,
+  arrival2?: string | null
+): string[] {
+  const result: string[] = [];
+  for (const raw of [arrival1, arrival2]) {
+    const norm = normalizeArrivalHHMM(raw);
+    if (norm && !result.includes(norm)) {
+      result.push(norm);
+    }
+  }
+  return result.length > 0 ? result : ['09:00'];
+}
+
+/**
+ * Picks whichever suggested arrival time (arrival1 or arrival2) is closest
+ * to the employee's actual check-in time.
+ * On an exact midpoint tie, prefers the arrival time that is >= check-in so
+ * the employee is not falsely marked as late.
+ */
+export function resolveClosestScheduledArrival(
+  checkInTime: string | number | null | undefined,
+  arrival1?: string | null,
+  arrival2?: string | null
+): string {
+  const candidates = getSuggestedArrivalTimes(arrival1, arrival2)
+    .map((time) => ({ time, mins: parseTimeToMinutes(time)! }))
+    .filter((c) => c.mins !== null);
+
+  if (candidates.length === 0) return '09:00';
+  if (candidates.length === 1) return candidates[0].time;
+
+  const checkInMins =
+    typeof checkInTime === 'number' && Number.isFinite(checkInTime)
+      ? Math.round(checkInTime)
+      : parseTimeToMinutes(typeof checkInTime === 'string' ? checkInTime : '');
+
+  if (checkInMins === null) return candidates[0].time;
+
+  let best = candidates[0];
+  let bestDist = Math.abs(checkInMins - best.mins);
+  for (let i = 1; i < candidates.length; i++) {
+    const cand = candidates[i];
+    const dist = Math.abs(checkInMins - cand.mins);
+    if (dist < bestDist || (dist === bestDist && cand.mins >= checkInMins && best.mins < checkInMins)) {
+      best = cand;
+      bestDist = dist;
+    }
+  }
+  return best.time;
+}
+
+export function isSuggestedOrDefaultArrival(
+  candidate: string | null | undefined,
+  arrival1?: string | null,
+  arrival2?: string | null,
+  extraKnownArrivals: Array<string | null | undefined> = []
+): boolean {
+  const norm = normalizeArrivalHHMM(candidate);
+  if (!norm) return true;
+  if (norm === '09:00') return true;
+  const known = new Set<string>([
+    ...getSuggestedArrivalTimes(arrival1, arrival2),
+    ...extraKnownArrivals.map((v) => normalizeArrivalHHMM(v)).filter(Boolean)
+  ]);
+  return known.has(norm);
+}
+
 export function getAmmanDayNameAr(date: Date = new Date()): string {
   return new Intl.DateTimeFormat('ar-JO', {
     timeZone: AMMAN_TIMEZONE,

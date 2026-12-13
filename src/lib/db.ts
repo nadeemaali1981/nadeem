@@ -2,6 +2,11 @@
 import historicalData from "./historicalData";
 import { calculateMonthlyPayroll, calculatePayrollRates, computeNextEmployeeNumber, computeNextEmployeeNumberDetails } from "./payroll";
 import { normalizeCompanySettings } from "./companySettings";
+import {
+  normalizeArrivalHHMM,
+  resolveClosestScheduledArrival,
+  isSuggestedOrDefaultArrival
+} from "./ammanTime";
 export { calculateMonthlyPayroll, calculatePayrollRates, computeNextEmployeeNumber, computeNextEmployeeNumberDetails };
 export type { PayrollCalculationInput, PayrollCalculationResult } from "./payroll";
 import { Pool } from 'pg';
@@ -3974,7 +3979,12 @@ async function getEmployeeAttendance(empId) {
 async function createEmployeeAttendance(empId, data = {}) {
   await initSchema();
   const idNum = Number(empId);
-  const emp = await get('SELECT id FROM employees WHERE id = ?', [idNum]);
+  const emp = await get(
+    `SELECT id, COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
+            COALESCE(scheduled_arrival_time_2, '') AS scheduled_arrival_time_2
+     FROM employees WHERE id = ?`,
+    [idNum]
+  );
   if (!emp) throw new Error('الموظف غير موجود');
 
   const workDate = String(data.work_date || '').trim();
@@ -4004,8 +4014,16 @@ async function createEmployeeAttendance(empId, data = {}) {
     }
   }
 
-  const scheduledArrivalTime = String(data.scheduled_arrival_time || '').trim();
+  let scheduledArrivalTime = String(data.scheduled_arrival_time || '').trim();
   const checkIn = String(data.check_in || '').trim();
+  if (checkIn && (!scheduledArrivalTime || (emp.scheduled_arrival_time_2 && isSuggestedOrDefaultArrival(scheduledArrivalTime, emp.scheduled_arrival_time, emp.scheduled_arrival_time_2)))) {
+    if (!scheduledArrivalTime || data.scheduled_arrival_time === undefined) {
+      const closest = resolveClosestScheduledArrival(checkIn, emp.scheduled_arrival_time, emp.scheduled_arrival_time_2);
+      if (emp.scheduled_arrival_time_2 || scheduledArrivalTime) {
+        scheduledArrivalTime = closest;
+      }
+    }
+  }
   const breakOut = String(data.break_out || '').trim();
   const breakIn = String(data.break_in || '').trim();
   const lunchOut = String(data.lunch_out || '').trim();
@@ -4086,8 +4104,26 @@ async function updateEmployeeAttendance(attId, data = {}) {
   if (!existing) throw new Error('سجل الدوام غير موجود');
 
   const workDate = data.work_date !== undefined ? String(data.work_date).trim() : (existing.work_date || '');
-  const scheduledArrivalTime = data.scheduled_arrival_time !== undefined ? String(data.scheduled_arrival_time).trim() : (existing.scheduled_arrival_time || '');
+  let scheduledArrivalTime = data.scheduled_arrival_time !== undefined ? String(data.scheduled_arrival_time).trim() : (existing.scheduled_arrival_time || '');
   const checkIn = data.check_in !== undefined ? String(data.check_in).trim() : (existing.check_in || '');
+  if (data.check_in !== undefined && checkIn && data.scheduled_arrival_time === undefined) {
+    const empSched = await get(
+      `SELECT COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
+              COALESCE(scheduled_arrival_time_2, '') AS scheduled_arrival_time_2
+       FROM employees WHERE id = ?`,
+      [existing.employee_id]
+    );
+    if (
+      empSched?.scheduled_arrival_time_2 &&
+      isSuggestedOrDefaultArrival(scheduledArrivalTime, empSched.scheduled_arrival_time, empSched.scheduled_arrival_time_2)
+    ) {
+      scheduledArrivalTime = resolveClosestScheduledArrival(
+        checkIn,
+        empSched.scheduled_arrival_time,
+        empSched.scheduled_arrival_time_2
+      );
+    }
+  }
   const breakOut = data.break_out !== undefined ? String(data.break_out).trim() : (existing.break_out || '');
   const breakIn = data.break_in !== undefined ? String(data.break_in).trim() : (existing.break_in || '');
   const lunchOut = data.lunch_out !== undefined ? String(data.lunch_out).trim() : (existing.lunch_out || '');
@@ -4666,6 +4702,33 @@ async function updateEmployee(id, data) {
       "UPDATE daily_sheet_items SET col1 = ? WHERE sheet_id IN (SELECT id FROM daily_sheets WHERE branch_id = ?) AND col1 = ? AND category IN ('employee_advance', 'employee_advances', 'employee_sale', 'employee_sales')",
       [newName, empBranchId, existing.name]
     );
+  }
+
+  if (
+    normalizeArrivalHHMM(newScheduledArrivalTime) !== normalizeArrivalHHMM(existing.scheduled_arrival_time) ||
+    normalizeArrivalHHMM(newScheduledArrivalTime2) !== normalizeArrivalHHMM(existing.scheduled_arrival_time_2)
+  ) {
+    const attRows = await all(
+      `SELECT id, scheduled_arrival_time, check_in
+       FROM employee_attendance
+       WHERE employee_id = ? AND COALESCE(TRIM(check_in), '') <> ''`,
+      [Number(id)]
+    );
+    for (const r of (attRows || [])) {
+      const curSched = normalizeArrivalHHMM(r.scheduled_arrival_time);
+      const closest = resolveClosestScheduledArrival(r.check_in, newScheduledArrivalTime, newScheduledArrivalTime2);
+      const shouldUpdate =
+        closest !== curSched &&
+        ((curSched === '' && Boolean(normalizeArrivalHHMM(newScheduledArrivalTime2))) ||
+          (curSched !== '' &&
+            isSuggestedOrDefaultArrival(curSched, newScheduledArrivalTime, newScheduledArrivalTime2, [
+              existing.scheduled_arrival_time,
+              existing.scheduled_arrival_time_2
+            ])));
+      if (shouldUpdate) {
+        await run('UPDATE employee_attendance SET scheduled_arrival_time = ? WHERE id = ?', [closest, Number(r.id)]);
+      }
+    }
   }
 
   return {

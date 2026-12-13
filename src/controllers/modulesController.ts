@@ -6,7 +6,12 @@ import {
   COMPANY_SETTINGS_BROADCAST_CHANNEL,
   COMPANY_SETTINGS_STORAGE_EVENT_KEY
 } from '../lib/terminalSync';
-import { getAmmanYearNumber } from '../lib/ammanTime';
+import {
+  getAmmanYearNumber,
+  normalizeArrivalHHMM,
+  resolveClosestScheduledArrival,
+  isSuggestedOrDefaultArrival
+} from '../lib/ammanTime';
 import {
   applyActiveBranchBranding,
   branchStorageKey,
@@ -5046,8 +5051,8 @@ function renderEmployeeAttendanceTable() {
   }
 
   const activeEmpObj = (currentEmployeesList || []).find((e: any) => Number(e.id) === Number(activeEmployeeDetailId));
-  const defaultEmpArrival = String(activeEmpObj?.scheduled_arrival_time || '09:00').trim() || '09:00';
-  const defaultEmpArrival2 = String(activeEmpObj?.scheduled_arrival_time_2 || '').trim();
+  const defaultEmpArrival = normalizeArrivalHHMM(activeEmpObj?.scheduled_arrival_time || '09:00') || '09:00';
+  const defaultEmpArrival2 = normalizeArrivalHHMM(activeEmpObj?.scheduled_arrival_time_2 || '');
   const lunchAllowed = isActiveEmployeeLunchAllowed();
   const effectiveLunchFreeMins = getActiveEmployeeLunchFreeMinutes();
   const autoArrivalBadge = document.getElementById('empAutoArrivalSummaryBadge');
@@ -5056,7 +5061,7 @@ function renderEmployeeAttendanceTable() {
       ? `🍽️ استراحة غداء مجانية: ${effectiveLunchFreeMins} د`
       : '🚫 استراحة غداء: غير مصرّح';
     autoArrivalBadge.textContent = defaultEmpArrival2
-      ? `⏰ مواعيد الوصول المعتمدة (تلقائي): ${defaultEmpArrival}  |  ${defaultEmpArrival2}  •  ${lunchSummaryText}`
+      ? `⏰ مواعيد الوصول المعتمدة (تلقائي — الأقرب للدخول): ${defaultEmpArrival}  |  ${defaultEmpArrival2}  •  ${lunchSummaryText}`
       : `⏰ موعد الوصول المعتمد (تلقائي): ${defaultEmpArrival}  •  ${lunchSummaryText}`;
   }
 
@@ -5101,9 +5106,16 @@ function renderEmployeeAttendanceTable() {
     }
     const offHol = String(row.official_holiday || '').trim();
     const lvStat = String(row.leave_status || '').trim();
-    const rowSched = String(row.scheduled_arrival_time || '').trim();
-    const effectiveSched = rowSched || defaultEmpArrival;
-    const isCustomDaySched = Boolean(rowSched && rowSched !== defaultEmpArrival);
+    const rowSched = normalizeArrivalHHMM(row.scheduled_arrival_time || '');
+    const closestSuggested = row.check_in
+      ? resolveClosestScheduledArrival(row.check_in, defaultEmpArrival, defaultEmpArrival2)
+      : defaultEmpArrival;
+    const effectiveSched = rowSched || closestSuggested;
+    const isCustomDaySched = Boolean(
+      rowSched &&
+      rowSched !== defaultEmpArrival &&
+      (!defaultEmpArrival2 || rowSched !== defaultEmpArrival2)
+    );
 
     let arrivalBadgeHtml = '';
     const checkInMins = parseHHMM(row.check_in || '');
@@ -5317,6 +5329,7 @@ async function reloadActiveEmployeeAttendancePreservingFilters(silent: boolean =
   }
   if (Number(activeEmployeeDetailId) === targetId) {
     renderEmployeeAttendanceTable();
+    reloadActiveEmployeeAttendancePreservingFilters(true);
   }
 };
 
@@ -5609,6 +5622,15 @@ function onEmployeeAttendanceDateChange(workDate: string, field: string, rawValu
       if (workInp) workInp.value = '';
     }
     if (field === 'check_in') {
+      if (row.check_in) {
+        const activeEmpObj = (currentEmployeesList || []).find((e: any) => Number(e.id) === Number(activeEmployeeDetailId));
+        const def1 = normalizeArrivalHHMM(activeEmpObj?.scheduled_arrival_time || '09:00') || '09:00';
+        const def2 = normalizeArrivalHHMM(activeEmpObj?.scheduled_arrival_time_2 || '');
+        const curSched = normalizeArrivalHHMM(row.scheduled_arrival_time || '');
+        if (def2 && isSuggestedOrDefaultArrival(curSched, def1, def2)) {
+          row.scheduled_arrival_time = resolveClosestScheduledArrival(row.check_in, def1, def2);
+        }
+      }
       applyJordanOfficialHolidayAuto();
       renderEmployeeAttendanceTable();
     }
@@ -5712,6 +5734,9 @@ function onEmployeeAttendanceDateChange(workDate: string, field: string, rawValu
       base.holiday_hours = row.holiday_hours || 0;
     } else if (field === 'check_in') {
       base.check_in = row.check_in || '';
+      if (row.scheduled_arrival_time) {
+        base.scheduled_arrival_time = row.scheduled_arrival_time;
+      }
       base.work_hours = row.work_hours || 0;
       base.final_work_hours = row.final_work_hours || 0;
       base.official_holiday = row.official_holiday || '';

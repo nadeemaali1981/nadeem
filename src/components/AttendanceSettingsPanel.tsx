@@ -1176,7 +1176,12 @@ export default function AttendanceSettingsPanel() {
                   <thead>
                     <tr style={{ background: '#f1f5f9' }}>
                       <th>الموظف</th>
-                      <th style={{ textAlign: 'center', width: 220 }}>موعد الوصول (موعدان مقترحان)</th>
+                      <th style={{ textAlign: 'center', width: 220 }}>
+                        <div>موعد الوصول (موعدان مقترحان)</div>
+                        <div style={{ fontSize: '0.68rem', fontWeight: 700, color: '#047857', marginTop: 2 }}>
+                          يُعتمد تلقائياً الموعد الأقرب للدخول
+                        </div>
+                      </th>
                       <th style={{ textAlign: 'center', width: 105 }}>الساعات اليومية</th>
                       <th style={{ textAlign: 'center', width: 130 }}>العطلة الأسبوعية</th>
                       <th style={{ textAlign: 'center', width: 170 }}>استراحة غداء (د)</th>

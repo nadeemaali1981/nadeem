@@ -9,7 +9,8 @@ import {
   formatSecondsHoursMinutesAr,
   getAmmanMonthString,
   getAmmanShortTime,
-  parseTimeToMinutes
+  parseTimeToMinutes,
+  resolveClosestScheduledArrival
 } from '@/lib/ammanTime';
 import {
   broadcastAttendanceUpdated,
@@ -26,6 +27,8 @@ interface EmployeeUser {
   job_title: string;
   daily_working_hours: number;
   scheduled_arrival_time: string;
+  scheduled_arrival_time_1?: string;
+  scheduled_arrival_time_2?: string;
   weekly_off_day: string;
   lunch_break_allowed?: boolean;
   lunch_free_minutes: number;
@@ -2291,9 +2294,13 @@ export default function EmployeeAttendancePage() {
 
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.7rem' }}>
                     <div style={{ background: '#f8fafc', borderRadius: 12, padding: '0.8rem', border: '1px solid #e2e8f0' }}>
-                      <div style={{ fontSize: '0.75rem', color: '#64748b', fontWeight: 700 }}>موعد الوصول المعتمد</div>
-                      <div style={{ fontSize: '1.2rem', fontWeight: 900, color: '#1e3a5f', marginTop: 2 }}>
-                        {user.scheduled_arrival_time}
+                      <div style={{ fontSize: '0.75rem', color: '#64748b', fontWeight: 700 }}>
+                        {user.scheduled_arrival_time_2 ? 'مواعيد الوصول المعتمدة' : 'موعد الوصول المعتمد'}
+                      </div>
+                      <div style={{ fontSize: user.scheduled_arrival_time_2 ? '1.02rem' : '1.2rem', fontWeight: 900, color: '#1e3a5f', marginTop: 2, direction: 'ltr' }}>
+                        {user.scheduled_arrival_time_2
+                          ? `${user.scheduled_arrival_time_1 || user.scheduled_arrival_time} | ${user.scheduled_arrival_time_2}`
+                          : user.scheduled_arrival_time}
                       </div>
                     </div>
 
@@ -2444,9 +2451,15 @@ export default function EmployeeAttendancePage() {
                       </tr>
                     ) : (
                       monthlyLogs.map((log) => {
-                        const schedStr = log.scheduled_arrival_time || user?.scheduled_arrival_time || '09:00';
-                        const schedMins = parseTimeToMinutes(schedStr);
                         const inShort = log.check_in_at ? getAmmanShortTime(new Date(log.check_in_at)) : '';
+                        const schedStr =
+                          log.scheduled_arrival_time ||
+                          resolveClosestScheduledArrival(
+                            inShort,
+                            user?.scheduled_arrival_time_1 || user?.scheduled_arrival_time,
+                            user?.scheduled_arrival_time_2
+                          );
+                        const schedMins = parseTimeToMinutes(schedStr);
                         const inMins = parseTimeToMinutes(inShort);
                         const diffMins = schedMins !== null && inMins !== null ? inMins - schedMins : null;
 
@@ -2460,12 +2473,17 @@ export default function EmployeeAttendancePage() {
                             <div>{formatAmmanShortTime12Ar(log.check_in_at)}</div>
                             {diffMins !== null && diffMins > 0 && (
                               <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#b91c1c', background: '#fee2e2', borderRadius: 6, padding: '1px 6px', display: 'inline-block', marginTop: 2 }}>
-                                ⚠️ متأخر {diffMins} د
+                                ⚠️ متأخر {formatSecondsHoursMinutesAr(diffMins * 60)}
                               </div>
                             )}
                             {diffMins !== null && diffMins < 0 && (
                               <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#1d4ed8', background: '#dbeafe', borderRadius: 6, padding: '1px 6px', display: 'inline-block', marginTop: 2 }}>
-                                ⏰ مبكر {Math.abs(diffMins)} د
+                                ⏰ مبكر {formatSecondsHoursMinutesAr(Math.abs(diffMins) * 60)}
+                              </div>
+                            )}
+                            {diffMins === 0 && (
+                              <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#047857', background: '#dcfce7', borderRadius: 6, padding: '1px 6px', display: 'inline-block', marginTop: 2 }}>
+                                ✅ في الموعد
                               </div>
                             )}
                           </td>
