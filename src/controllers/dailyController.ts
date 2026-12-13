@@ -2425,11 +2425,17 @@ function recalculateAll() {
   const kpiCashCustodySub = document.getElementById('kpiCashCustodySub');
   if (kpiCashCustodySub) {
     if (openingCashCustody <= 0) {
-      kpiCashCustodySub.textContent = 'الرصيد الافتتاحي: 0:00';
+      kpiCashCustodySub.textContent = '';
+      kpiCashCustodySub.classList.remove('kpi-sub-visible');
+      kpiCashCustodySub.style.color = '';
     } else if (usedFromCustody > 0) {
       kpiCashCustodySub.textContent = `مستخدم: ${formatMoney(usedFromCustody)} من ${formatMoney(openingCashCustody)}`;
+      kpiCashCustodySub.classList.add('kpi-sub-visible');
+      kpiCashCustodySub.style.color = currentCashCustody <= 0 ? '#b91c1c' : '#b45309';
     } else {
-      kpiCashCustodySub.textContent = `الرصيد الافتتاحي: ${formatMoney(openingCashCustody)}`;
+      kpiCashCustodySub.textContent = `الافتتاحي: ${formatMoney(openingCashCustody)}`;
+      kpiCashCustodySub.classList.add('kpi-sub-visible');
+      kpiCashCustodySub.style.color = '#0369a1';
     }
   }
   const kpiCashCustodyCard = document.getElementById('kpiCashCustodyCard');
@@ -2454,21 +2460,30 @@ function recalculateAll() {
   const kpiTotalSafeSub = document.getElementById('kpiTotalCashInSafeSub');
   if (kpiTotalSafeSub) {
     if (usedFromCustody > 0) {
-      kpiTotalSafeSub.textContent = `مغطّى من العهدة: ${formatMoney(usedFromCustody)} (قبل العهدة: ${formatMoney(rawTotalCashInSafe)})`;
+      kpiTotalSafeSub.textContent = `مغطّى من العهدة: ${formatMoney(usedFromCustody)} (صافي: ${formatMoney(rawTotalCashInSafe)})`;
+      kpiTotalSafeSub.classList.add('kpi-sub-visible');
       kpiTotalSafeSub.style.color = '#b45309';
     } else {
       kpiTotalSafeSub.textContent = 'المتبقي التراكمي الفعلي في الصندوق';
+      kpiTotalSafeSub.classList.remove('kpi-sub-visible');
       kpiTotalSafeSub.style.color = '';
     }
   }
   const kpiTotalSafeCard = document.getElementById('kpiTotalSafeCard');
+  const kpiTotalSafeValEl = document.getElementById('kpiTotalCashInSafe');
   if (kpiTotalSafeCard) {
     if (totalCashInSafe < 0) {
       kpiTotalSafeCard.style.borderRightColor = '#ef4444';
+      kpiTotalSafeCard.style.background = '#fef2f2';
+      if (kpiTotalSafeValEl) kpiTotalSafeValEl.style.color = '#b91c1c';
     } else if (usedFromCustody > 0) {
       kpiTotalSafeCard.style.borderRightColor = '#d97706';
+      kpiTotalSafeCard.style.background = '#fffbeb';
+      if (kpiTotalSafeValEl) kpiTotalSafeValEl.style.color = '#b45309';
     } else {
       kpiTotalSafeCard.style.borderRightColor = '#059669';
+      kpiTotalSafeCard.style.background = '';
+      if (kpiTotalSafeValEl) kpiTotalSafeValEl.style.color = '';
     }
   }
 }

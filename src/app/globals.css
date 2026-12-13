@@ -378,6 +378,18 @@ input, select, textarea, button {
   display: none;
 }
 
+.kpi-subtitle.kpi-sub-visible {
+  display: block;
+  font-size: clamp(7.5pt, 0.66vw, 8.6pt);
+  font-weight: 700;
+  line-height: 1.25;
+  margin-top: 2px;
+  text-align: center;
+  width: 100%;
+  white-space: normal;
+  word-break: break-word;
+}
+
 /* Operational Grid - Stacked Full Width (Matches KPI Area Width) */
 .operational-grid {
   display: flex;
