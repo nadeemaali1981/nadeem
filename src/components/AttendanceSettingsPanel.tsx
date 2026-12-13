@@ -89,6 +89,8 @@ interface TodayLogRow {
   deductible_break_seconds: number;
   net_work_seconds: number;
   is_early_checkin?: boolean;
+  scheduled_arrival_time?: string;
+  arrival_diff_minutes?: number | null;
   employee_notes?: string;
 }
 
@@ -1537,7 +1539,75 @@ export default function AttendanceSettingsPanel() {
                             <div style={{ fontSize: '0.74rem', color: '#64748b' }}>{log.employee_code}</div>
                           </td>
                           <td style={{ textAlign: 'center', fontWeight: 700 }}>{log.work_date}</td>
-                          <td style={{ textAlign: 'center' }}>{formatAmmanShortTime12Ar(log.check_in_at)}</td>
+                          <td style={{ textAlign: 'center' }}>
+                            <div style={{ fontWeight: 700 }}>{formatAmmanShortTime12Ar(log.check_in_at)}</div>
+                            {typeof log.arrival_diff_minutes === 'number' && log.arrival_diff_minutes > 0 && (
+                              <div
+                                title={
+                                  log.scheduled_arrival_time
+                                    ? `متأخر عن موعد الوصول المعتمد (${log.scheduled_arrival_time})`
+                                    : undefined
+                                }
+                                style={{
+                                  display: 'inline-block',
+                                  marginTop: 3,
+                                  padding: '1px 7px',
+                                  borderRadius: 999,
+                                  fontSize: '0.7rem',
+                                  fontWeight: 800,
+                                  background: '#fee2e2',
+                                  color: '#b91c1c',
+                                  border: '1px solid #fca5a5'
+                                }}
+                              >
+                                ⚠️ متأخر {formatSecondsHoursMinutesAr(log.arrival_diff_minutes * 60)}
+                              </div>
+                            )}
+                            {typeof log.arrival_diff_minutes === 'number' && log.arrival_diff_minutes < 0 && (
+                              <div
+                                title={
+                                  log.scheduled_arrival_time
+                                    ? `مبكر عن موعد الوصول المعتمد (${log.scheduled_arrival_time})`
+                                    : undefined
+                                }
+                                style={{
+                                  display: 'inline-block',
+                                  marginTop: 3,
+                                  padding: '1px 7px',
+                                  borderRadius: 999,
+                                  fontSize: '0.7rem',
+                                  fontWeight: 800,
+                                  background: '#dbeafe',
+                                  color: '#1d4ed8',
+                                  border: '1px solid #93c5fd'
+                                }}
+                              >
+                                ⏰ مبكر {formatSecondsHoursMinutesAr(Math.abs(log.arrival_diff_minutes) * 60)}
+                              </div>
+                            )}
+                            {log.arrival_diff_minutes === 0 && (
+                              <div
+                                title={
+                                  log.scheduled_arrival_time
+                                    ? `وصل في الموعد المعتمد (${log.scheduled_arrival_time})`
+                                    : undefined
+                                }
+                                style={{
+                                  display: 'inline-block',
+                                  marginTop: 3,
+                                  padding: '1px 7px',
+                                  borderRadius: 999,
+                                  fontSize: '0.7rem',
+                                  fontWeight: 800,
+                                  background: '#dcfce7',
+                                  color: '#047857',
+                                  border: '1px solid #86efac'
+                                }}
+                              >
+                                ✅ في الموعد
+                              </div>
+                            )}
+                          </td>
                           <td style={{ textAlign: 'center' }}>
                             {log.check_out_at ? formatAmmanShortTime12Ar(log.check_out_at) : '—'}
                           </td>

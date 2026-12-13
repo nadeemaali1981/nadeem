@@ -2282,6 +2282,11 @@ export async function getAttendanceAdminOverview(explicitBranchId?: number | nul
     ),
     pool.query(
       `SELECT l.*, e.name AS employee_name, e.employee_id AS employee_code, e.job_title,
+              COALESCE(NULLIF(e.scheduled_arrival_time, ''), '09:00') AS emp_scheduled_arrival_time,
+              COALESCE(e.scheduled_arrival_time_2, '') AS emp_scheduled_arrival_time_2,
+              NULLIF((SELECT ea.scheduled_arrival_time FROM employee_attendance ea
+                      WHERE ea.employee_id = l.employee_id AND ea.work_date = l.work_date
+                      ORDER BY ea.id ASC LIMIT 1), '') AS ea_scheduled_arrival_time,
               (SELECT b.break_type FROM attendance_breaks b
                WHERE b.attendance_log_id = l.id AND b.returned_at IS NULL
                LIMIT 1) AS active_break_type
@@ -2321,13 +2326,25 @@ export async function getAttendanceAdminOverview(explicitBranchId?: number | nul
         if (!bId) return -1;
         return aId.localeCompare(bId, undefined, { numeric: true, sensitivity: 'base' });
       }),
-    today_logs: todayLogsRes.rows.map((l) => ({
-      ...l,
-      employee_notes: String(l.employee_notes || ''),
-      total_shift_seconds: Number(l.total_shift_seconds || 0),
-      deductible_break_seconds: Number(l.deductible_break_seconds || 0),
-      net_work_seconds: Number(l.net_work_seconds || 0)
-    }))
+    today_logs: todayLogsRes.rows.map((l) => {
+      const inShort = l.check_in_at ? getAmmanShortTime(new Date(l.check_in_at)) : '';
+      const eaSched = normalizeArrivalHHMM(l.ea_scheduled_arrival_time);
+      const effectiveSched =
+        eaSched ||
+        resolveClosestScheduledArrival(inShort, l.emp_scheduled_arrival_time, l.emp_scheduled_arrival_time_2);
+      const inMins = parseTimeToMinutes(inShort);
+      const schedMins = parseTimeToMinutes(effectiveSched);
+      const arrivalDiffMinutes = inMins !== null && schedMins !== null ? inMins - schedMins : null;
+      return {
+        ...l,
+        scheduled_arrival_time: effectiveSched,
+        arrival_diff_minutes: arrivalDiffMinutes,
+        employee_notes: String(l.employee_notes || ''),
+        total_shift_seconds: Number(l.total_shift_seconds || 0),
+        deductible_break_seconds: Number(l.deductible_break_seconds || 0),
+        net_work_seconds: Number(l.net_work_seconds || 0)
+      };
+    })
   };
 }
 
