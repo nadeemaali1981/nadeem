@@ -1,5 +1,5 @@
 // @ts-nocheck
-import { calculateMonthlyPayroll, calculatePayrollRates, computeNextEmployeeNumber } from '../lib/payroll';
+import { calculateMonthlyPayroll, calculatePayrollRates, computeNextEmployeeNumber, computeNextEmployeeNumberDetails } from '../lib/payroll';
 import { COMPANY_SETTINGS_LOCAL_KEY, normalizeCompanySettings } from '../lib/companySettings';
 import {
   broadcastCompanySettingsUpdated,
@@ -6072,6 +6072,24 @@ window.openEditEmployeeModal = function(empId: number, source?: string) {
 
   const nameInput = form.querySelector('[name="name"]') as HTMLInputElement;
   const empIdInput = form.querySelector('[name="employee_id"]') as HTMLInputElement;
+  const empIdModeWrap = document.getElementById('empFormIdModeWrap');
+  const empIdModeHidden = document.getElementById('empFormEmployeeIdMode') as HTMLInputElement | null;
+  const empIdHint = document.getElementById('empFormEmployeeIdHint');
+  if (empIdModeWrap) empIdModeWrap.style.display = 'none';
+  if (empIdModeHidden) empIdModeHidden.value = '';
+  if (empIdHint) {
+    empIdHint.style.display = 'none';
+    empIdHint.textContent = '';
+  }
+  if (empIdInput) {
+    empIdInput.readOnly = false;
+    empIdInput.required = false;
+    empIdInput.style.background = '';
+    empIdInput.style.borderColor = '';
+    empIdInput.style.color = '';
+    empIdInput.style.fontWeight = '';
+    empIdInput.title = '';
+  }
   const dailyHoursInput = form.querySelector('[name="daily_working_hours"]') as HTMLInputElement;
   const monthlyHoursInput = form.querySelector('[name="monthly_working_hours"]') as HTMLInputElement;
   const phoneInput = form.querySelector('[name="phone"]') as HTMLInputElement;
@@ -7246,7 +7264,7 @@ window.onExpenseSettingInputBlur = function() {
   }, 120);
 };
 
-function getNextEmployeeNumberFromCache(): string {
+function getNextEmployeeNumberDetailsFromCache(): { next_employee_id: string; last_employee_id: string } {
   const codes: Array<string | number | null | undefined> = [];
   if (Array.isArray(currentEmployeesList)) {
     currentEmployeesList.forEach((emp: any) => {
@@ -7258,8 +7276,121 @@ function getNextEmployeeNumberFromCache(): string {
       if (row && row.employeeId) codes.push(row.employeeId);
     });
   }
-  return computeNextEmployeeNumber(codes);
+  return computeNextEmployeeNumberDetails(codes);
 }
+
+function getNextEmployeeNumberFromCache(): string {
+  return getNextEmployeeNumberDetailsFromCache().next_employee_id;
+}
+
+let empFormIdMode: 'auto' | 'manual' = 'auto';
+let empFormAutoNextId = 'EMP-001';
+let empFormLastExistingId = '';
+let empFormManualIdDraft = '';
+
+function findDuplicateEmployeeByCode(codeStr: string) {
+  const clean = String(codeStr || '').trim();
+  if (!clean || !Array.isArray(currentEmployeesList)) return null;
+  return currentEmployeesList.find((emp: any) => String(emp?.employee_id || '').trim() === clean) || null;
+}
+
+function updateEmpFormEmployeeIdHint() {
+  const hintEl = document.getElementById('empFormEmployeeIdHint');
+  const empIdInput = document.getElementById('empFormEmployeeId') as HTMLInputElement | null;
+  if (!hintEl) return;
+
+  if (empFormIdMode === 'auto') {
+    hintEl.style.color = '#1d4ed8';
+    hintEl.textContent = empFormLastExistingId
+      ? `تلقائي تسلسلي حسب آخر رقم وظيفي (${empFormLastExistingId})`
+      : 'أول رقم وظيفي تسلسلي تلقائي';
+    if (empIdInput) {
+      empIdInput.style.borderColor = '#93c5fd';
+    }
+    return;
+  }
+
+  const currentVal = String(empIdInput?.value || '').trim();
+  const dup = currentVal ? findDuplicateEmployeeByCode(currentVal) : null;
+  if (dup) {
+    hintEl.style.color = '#dc2626';
+    hintEl.textContent = `⚠️ هذا الرقم الوظيفي مستخدم مسبقاً للموظف: ${dup.name || ''}`;
+    if (empIdInput) {
+      empIdInput.style.borderColor = '#ef4444';
+    }
+  } else {
+    hintEl.style.color = '#475569';
+    hintEl.textContent = empFormLastExistingId
+      ? `أدخل الرقم الوظيفي يدوياً (آخر رقم مسجل: ${empFormLastExistingId})`
+      : 'أدخل الرقم الوظيفي يدوياً';
+    if (empIdInput) {
+      empIdInput.style.borderColor = '';
+    }
+  }
+}
+
+function setEmpFormIdMode(mode: 'auto' | 'manual', options?: { focusInput?: boolean }) {
+  empFormIdMode = mode === 'manual' ? 'manual' : 'auto';
+  const modeHidden = document.getElementById('empFormEmployeeIdMode') as HTMLInputElement | null;
+  const btnAuto = document.getElementById('btnEmpIdModeAuto') as HTMLButtonElement | null;
+  const btnManual = document.getElementById('btnEmpIdModeManual') as HTMLButtonElement | null;
+  const empIdInput = document.getElementById('empFormEmployeeId') as HTMLInputElement | null;
+
+  if (modeHidden) modeHidden.value = empFormIdMode;
+
+  const applyBtnStyle = (btn: HTMLButtonElement | null, active: boolean) => {
+    if (!btn) return;
+    btn.style.background = active ? '#2563eb' : '#ffffff';
+    btn.style.borderColor = active ? '#2563eb' : '#cbd5e1';
+    btn.style.color = active ? '#ffffff' : '#475569';
+  };
+  applyBtnStyle(btnAuto, empFormIdMode === 'auto');
+  applyBtnStyle(btnManual, empFormIdMode === 'manual');
+
+  if (empIdInput) {
+    if (empFormIdMode === 'auto') {
+      empIdInput.readOnly = true;
+      empIdInput.required = false;
+      empIdInput.value = empFormAutoNextId;
+      empIdInput.dataset.autoAssigned = empFormAutoNextId;
+      empIdInput.placeholder = empFormAutoNextId || 'EMP-001';
+      empIdInput.style.background = '#f0f7ff';
+      empIdInput.style.borderColor = '#93c5fd';
+      empIdInput.style.color = '#1e40af';
+      empIdInput.style.fontWeight = '700';
+      empIdInput.title = 'رقم وظيفي تسلسلي تلقائي حسب آخر رقم مسجل';
+    } else {
+      empIdInput.readOnly = false;
+      empIdInput.required = true;
+      empIdInput.value = empFormManualIdDraft;
+      empIdInput.placeholder = 'أدخل الرقم الوظيفي يدوياً...';
+      empIdInput.style.background = '#ffffff';
+      empIdInput.style.borderColor = '';
+      empIdInput.style.color = '';
+      empIdInput.style.fontWeight = '700';
+      empIdInput.title = 'إدخال الرقم الوظيفي يدوياً';
+      if (options?.focusInput !== false) {
+        setTimeout(() => {
+          empIdInput.focus();
+          empIdInput.select();
+        }, 20);
+      }
+    }
+  }
+
+  updateEmpFormEmployeeIdHint();
+}
+
+function handleEmpFormEmployeeIdInput(val: string) {
+  if (editingEmployeeId !== null) return;
+  if (empFormIdMode === 'manual') {
+    empFormManualIdDraft = String(val ?? '');
+    updateEmpFormEmployeeIdHint();
+  }
+}
+
+(window as any).setEmpFormIdMode = setEmpFormIdMode;
+(window as any).handleEmpFormEmployeeIdInput = handleEmpFormEmployeeIdInput;
 
 window.addEmployeeSettingRow = function() {
   if (!Array.isArray(expenseSettingsState.employees)) expenseSettingsState.employees = [];
@@ -7421,23 +7552,32 @@ window.openModal = function(modalId) {
     empEditModalQrUrl = '';
     const titleEl = modal?.querySelector('.modal-header h3');
     if (titleEl) titleEl.textContent = '+ إضافة موظف جديد';
+    const empIdModeWrap = document.getElementById('empFormIdModeWrap');
+    const empIdHint = document.getElementById('empFormEmployeeIdHint');
+    if (empIdModeWrap) empIdModeWrap.style.display = 'flex';
+    if (empIdHint) empIdHint.style.display = 'block';
     const empIdInput = form?.querySelector('[name="employee_id"]') as HTMLInputElement | null;
     if (empIdInput) {
-      const cachedNext = getNextEmployeeNumberFromCache();
-      empIdInput.value = cachedNext;
-      empIdInput.dataset.autoAssigned = cachedNext;
-      fetch('/api/modules/employees/next-number')
+      const cachedDetails = getNextEmployeeNumberDetailsFromCache();
+      empFormAutoNextId = cachedDetails.next_employee_id;
+      empFormLastExistingId = cachedDetails.last_employee_id;
+      empFormManualIdDraft = '';
+      setEmpFormIdMode('auto', { focusInput: false });
+      fetch('/api/modules/employees/next-number', { cache: 'no-store' })
         .then((r) => (r.ok ? r.json() : null))
         .then((resData) => {
           const serverNext = String(resData?.next_employee_id || '').trim();
-          if (
-            serverNext &&
-            editingEmployeeId === null &&
-            empIdInput.value === empIdInput.dataset.autoAssigned
-          ) {
+          const serverLast = String(resData?.last_employee_id || '').trim();
+          if (editingEmployeeId !== null) return;
+          if (serverNext) empFormAutoNextId = serverNext;
+          if (serverLast || resData?.last_employee_id === '') {
+            empFormLastExistingId = serverLast;
+          }
+          if (empFormIdMode === 'auto' && serverNext) {
             empIdInput.value = serverNext;
             empIdInput.dataset.autoAssigned = serverNext;
           }
+          updateEmpFormEmployeeIdHint();
         })
         .catch(() => {});
     }
@@ -7574,6 +7714,33 @@ window.submitAddEmployee = async function(e) {
       alert('حدث خطأ أثناء حفظ التعديلات');
     }
     return;
+  }
+
+  if (editingEmployeeId === null) {
+    const idMode = empFormIdMode === 'manual' ? 'manual' : 'auto';
+    data.employee_id_mode = idMode;
+    if (idMode === 'manual') {
+      const manualCode = String(data.employee_id || '').trim();
+      if (!manualCode) {
+        alert('يرجى إدخال الرقم الوظيفي يدوياً أو اختيار الترقيم التسلسلي');
+        const empIdInput = document.getElementById('empFormEmployeeId') as HTMLInputElement | null;
+        if (empIdInput) empIdInput.focus();
+        return;
+      }
+      const dupEmp = findDuplicateEmployeeByCode(manualCode);
+      if (dupEmp) {
+        alert(`⚠️ الرقم الوظيفي "${manualCode}" مستخدم مسبقاً للموظف (${dupEmp.name || ''})، يرجى إدخال رقم آخر`);
+        const empIdInput = document.getElementById('empFormEmployeeId') as HTMLInputElement | null;
+        if (empIdInput) {
+          empIdInput.focus();
+          empIdInput.select();
+        }
+        return;
+      }
+      data.employee_id = manualCode;
+    } else {
+      data.employee_id = empFormAutoNextId;
+    }
   }
 
   try {

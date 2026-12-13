@@ -852,7 +852,7 @@ app.delete('/api/modules/suppliers/:id', async (c) => {
   }
 });
 app.get('/api/modules/employees', async (c) => c.json(await db.getEmployeesList()));
-app.get('/api/modules/employees/next-number', async (c) => c.json({ next_employee_id: await db.getNextEmployeeNumber() }));
+app.get('/api/modules/employees/next-number', async (c) => c.json(await db.getNextEmployeeNumberInfo()));
 app.get('/api/modules/employees/transactions', async (c) => c.json(await db.getAllEmployeeTransactions()));
 app.get('/api/modules/employees/:id/statement', async (c) => {
   const id = parseInt(c.req.param('id'), 10);
@@ -1005,7 +1005,13 @@ app.delete('/api/modules/employee-social-security-history/:histId', async (c) =>
     return c.json({ error: err?.message || 'تعذر حذف سجل حالة الضمان' }, 400);
   }
 });
-app.post('/api/modules/employees', async (c) => c.json(await db.createEmployee(await c.req.json()), 201));
+app.post('/api/modules/employees', async (c) => {
+  try {
+    return c.json(await db.createEmployee(await c.req.json()), 201);
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر إضافة الموظف' }, 400);
+  }
+});
 app.put('/api/modules/employees/:id', async (c) => c.json(await db.updateEmployee(parseInt(c.req.param('id'), 10), await c.req.json())));
 app.patch('/api/modules/employees/:id', async (c) => c.json(await db.updateEmployee(parseInt(c.req.param('id'), 10), await c.req.json())));
 app.delete('/api/modules/employees/:id', async (c) => c.json(await db.deleteEmployee(parseInt(c.req.param('id'), 10))));

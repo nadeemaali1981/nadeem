@@ -1,8 +1,8 @@
 // @ts-nocheck
 import historicalData from "./historicalData";
-import { calculateMonthlyPayroll, calculatePayrollRates, computeNextEmployeeNumber } from "./payroll";
+import { calculateMonthlyPayroll, calculatePayrollRates, computeNextEmployeeNumber, computeNextEmployeeNumberDetails } from "./payroll";
 import { normalizeCompanySettings } from "./companySettings";
-export { calculateMonthlyPayroll, calculatePayrollRates, computeNextEmployeeNumber };
+export { calculateMonthlyPayroll, calculatePayrollRates, computeNextEmployeeNumber, computeNextEmployeeNumberDetails };
 export type { PayrollCalculationInput, PayrollCalculationResult } from "./payroll";
 import { Pool } from 'pg';
 import fs from 'node:fs';
@@ -4438,20 +4438,44 @@ async function deleteEmployeeFile(fileId) {
   return { success: true };
 }
 
-async function getNextEmployeeNumber(explicitBranchId = null) {
+async function getNextEmployeeNumberInfo(explicitBranchId = null) {
   await initSchema();
   const branchId = await resolveBranchId(explicitBranchId);
   const rows = await all('SELECT employee_id FROM employees WHERE branch_id = ?', [branchId]);
-  return computeNextEmployeeNumber((rows || []).map((r) => r?.employee_id));
+  return computeNextEmployeeNumberDetails((rows || []).map((r) => r?.employee_id));
+}
+
+async function getNextEmployeeNumber(explicitBranchId = null) {
+  const info = await getNextEmployeeNumberInfo(explicitBranchId);
+  return info.next_employee_id;
 }
 
 async function createEmployee(data) {
   await initSchema();
   const branchId = await resolveBranchId();
-  const requestedId = data.employee_id && String(data.employee_id).trim();
-  const nextId = requestedId
-    ? await resolveUniqueCodeInBranch('employees', 'employee_id', requestedId, branchId, 'EMP')
-    : await getNextEmployeeNumber(branchId);
+  const idMode = String(data.employee_id_mode || '').trim().toLowerCase();
+  const requestedId = data.employee_id !== undefined && data.employee_id !== null
+    ? String(data.employee_id).trim()
+    : '';
+
+  let nextId = '';
+  if (idMode === 'manual') {
+    if (!requestedId) {
+      throw new Error('يرجى إدخال الرقم الوظيفي يدوياً أو اختيار الإضافة التسلسلية');
+    }
+    const existingWithCode = await get(
+      'SELECT id, name FROM employees WHERE branch_id = ? AND TRIM(employee_id) = ? LIMIT 1',
+      [branchId, requestedId]
+    );
+    if (existingWithCode) {
+      throw new Error(`الرقم الوظيفي "${requestedId}" مستخدم مسبقاً للموظف (${existingWithCode.name || ''})، يرجى إدخال رقم آخر`);
+    }
+    nextId = requestedId;
+  } else if (idMode === 'auto' || !requestedId) {
+    nextId = await getNextEmployeeNumber(branchId);
+  } else {
+    nextId = await resolveUniqueCodeInBranch('employees', 'employee_id', requestedId, branchId, 'EMP');
+  }
   const hireDate = data.current_year_start_date || data.hire_date || new Date().toISOString().split('T')[0];
   const currentYearDate = data.current_year_start_date || hireDate;
   const officialHireDate = data.official_hire_date || '';
@@ -6802,6 +6826,7 @@ const db = {
   updateEmployeeSocialSecurityHistory,
   deleteEmployeeSocialSecurityHistory,
   getNextEmployeeNumber,
+  getNextEmployeeNumberInfo,
   createEmployee,
   updateEmployee,
   deleteEmployee,

@@ -226,10 +226,10 @@ export function calculateMonthlyPayroll(
   };
 }
 
-export function computeNextEmployeeNumber(
+export function computeNextEmployeeNumberDetails(
   existingCodes: Array<string | number | null | undefined>,
   defaultCode: string = 'EMP-001'
-): string {
+): { next_employee_id: string; last_employee_id: string } {
   const normalizeDigits = (raw: string) =>
     raw
       .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
@@ -238,9 +238,11 @@ export function computeNextEmployeeNumber(
   let bestNum = -1;
   let bestPrefix = '';
   let bestDigits = '';
+  let bestRaw = '';
 
   for (const item of existingCodes || []) {
-    const cleaned = normalizeDigits(String(item ?? '').trim());
+    const rawTrimmed = String(item ?? '').trim();
+    const cleaned = normalizeDigits(rawTrimmed);
     if (!cleaned) continue;
     const match = cleaned.match(/^(.*?)(\d+)$/);
     if (!match) continue;
@@ -250,10 +252,13 @@ export function computeNextEmployeeNumber(
       bestNum = numVal;
       bestPrefix = match[1];
       bestDigits = match[2];
+      bestRaw = rawTrimmed;
     }
   }
 
-  if (bestNum < 0) return defaultCode;
+  if (bestNum < 0) {
+    return { next_employee_id: defaultCode, last_employee_id: '' };
+  }
 
   const nextNum = bestNum + 1;
   const isZeroPadded = bestDigits.length > 1 && bestDigits.startsWith('0');
@@ -261,5 +266,15 @@ export function computeNextEmployeeNumber(
     ? String(nextNum).padStart(bestDigits.length, '0')
     : String(nextNum);
 
-  return `${bestPrefix}${nextDigits}`;
+  return {
+    next_employee_id: `${bestPrefix}${nextDigits}`,
+    last_employee_id: bestRaw
+  };
+}
+
+export function computeNextEmployeeNumber(
+  existingCodes: Array<string | number | null | undefined>,
+  defaultCode: string = 'EMP-001'
+): string {
+  return computeNextEmployeeNumberDetails(existingCodes, defaultCode).next_employee_id;
 }
