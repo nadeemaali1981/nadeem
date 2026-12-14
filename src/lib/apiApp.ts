@@ -645,7 +645,10 @@ app.get('/api/backup', async (c) => {
 
   if (isAllScope) {
     const branches = await db.getBranches(true);
-    const companySettings = await db.getCompanySettings();
+    const [companySettings, supplierInvoiceCatalog] = await Promise.all([
+      db.getCompanySettings(),
+      db.getSupplierInvoiceCatalog()
+    ]);
     const branchesData = [];
     for (const br of branches) {
       const data = await db.runWithBranchContext(br.id, 'branch', async () => {
@@ -694,6 +697,7 @@ app.get('/api/backup', async (c) => {
       backup_scope: 'all_branches',
       restore_scope_description: 'نسخة احتياطية شاملة لجميع الفروع في المؤسسة (كل فرع مفصول بسجلاته وحساباته).',
       company_settings: companySettings,
+      supplier_invoice_catalog: supplierInvoiceCatalog,
       branches_count: branches.length,
       branches: branchesData
     }, null, 2);
@@ -710,8 +714,9 @@ app.get('/api/backup', async (c) => {
 
   const branchId = await db.resolveBranchId();
   const activeBranch = await db.getBranchById(branchId);
-  const [companySettings, sales, expenses, suppliers, employees, checks, banks, partners, investments, imports, accounts, soldItems, cashMovements, cashCustody, extraRevMovements, expenseDefinitions] = await Promise.all([
+  const [companySettings, supplierInvoiceCatalog, sales, expenses, suppliers, employees, checks, banks, partners, investments, imports, accounts, soldItems, cashMovements, cashCustody, extraRevMovements, expenseDefinitions] = await Promise.all([
     db.getCompanySettings(),
+    db.getSupplierInvoiceCatalog(),
     db.getSalesSummary({ scope: 'branch', branchId }),
     db.getExpensesSummary({ scope: 'branch', branchId }),
     db.getSuppliersList(),
@@ -735,6 +740,7 @@ app.get('/api/backup', async (c) => {
     restore_scope_description: `نسخة احتياطية خاصة بالفرع (${activeBranch?.name || ''} - ${activeBranch?.code || branchId}) فقط ولا تؤثر على باقي الفروع عند الاستعادة.`,
     branch: activeBranch,
     company_settings: companySettings,
+    supplier_invoice_catalog: supplierInvoiceCatalog,
     sales,
     expenses,
     suppliers,
@@ -801,6 +807,28 @@ app.get('/api/modules/expenses-summary', async (c) => c.json(await db.getExpense
 app.post('/api/modules/expenses', async (c) => c.json(await db.createExpenseRecord(await c.req.json()), 201));
 app.delete('/api/modules/expenses/:id', async (c) => c.json(await db.deleteExpenseRecord(parseInt(c.req.param('id'), 10))));
 app.get('/api/modules/suppliers', async (c) => c.json(await db.getSuppliersList()));
+app.get('/api/modules/suppliers/catalog', async (c) => {
+  try {
+    c.header('Cache-Control', 'no-store');
+    return c.json(await db.getSupplierInvoiceCatalog());
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر جلب قوائم الفواتير' }, 500);
+  }
+});
+app.post('/api/modules/suppliers/catalog', async (c) => {
+  try {
+    return c.json(await db.saveSupplierInvoiceCatalog(await c.req.json()));
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر حفظ قوائم الفواتير' }, 400);
+  }
+});
+app.put('/api/modules/suppliers/catalog', async (c) => {
+  try {
+    return c.json(await db.saveSupplierInvoiceCatalog(await c.req.json()));
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر حفظ قوائم الفواتير' }, 400);
+  }
+});
 app.get('/api/modules/suppliers/payment-targets', async (c) => {
   try {
     const name = c.req.query('name') || '';
@@ -828,11 +856,25 @@ app.get('/api/modules/suppliers/:id/statement', async (c) => {
   const name = c.req.query('name') || '';
   return c.json(await db.getSupplierStatement(id, name));
 });
+app.get('/api/modules/suppliers/invoices/:id', async (c) => {
+  try {
+    return c.json(await db.getSupplierInvoiceById(parseInt(c.req.param('id'), 10)));
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر جلب تفاصيل الفاتورة' }, 404);
+  }
+});
 app.post('/api/modules/suppliers/invoices', async (c) => {
   try {
     return c.json(await db.createSupplierInvoice(await c.req.json()), 201);
   } catch (err) {
     return c.json({ error: err.message || 'تعذر حفظ الفاتورة' }, 400);
+  }
+});
+app.put('/api/modules/suppliers/invoices/:id', async (c) => {
+  try {
+    return c.json(await db.updateSupplierInvoice(parseInt(c.req.param('id'), 10), await c.req.json()));
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر تعديل الفاتورة' }, 400);
   }
 });
 app.delete('/api/modules/suppliers/invoices/:id', async (c) => {

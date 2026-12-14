@@ -2656,6 +2656,8 @@ select[disabled].erp-locked-field {
 
 /* 7. Modals Typography & Spacing (Non-Daily Modals) */
 #modalAddSupplierInvoice .modal-header,
+#modalSupplierInvoiceCatalog .modal-header,
+#modalViewSupplierInvoiceItems .modal-header,
 #modalAddSupplier .modal-header,
 #modalAddEmployee .modal-header,
 #modalAddPartner .modal-header,
@@ -2669,6 +2671,8 @@ select[disabled].erp-locked-field {
 }
 
 #modalAddSupplierInvoice .modal-header h3,
+#modalSupplierInvoiceCatalog .modal-header h3,
+#modalViewSupplierInvoiceItems .modal-header h3,
 #modalAddSupplier .modal-header h3,
 #modalAddEmployee .modal-header h3,
 #modalAddPartner .modal-header h3,
@@ -2681,6 +2685,8 @@ select[disabled].erp-locked-field {
 }
 
 #modalAddSupplierInvoice .modal-header .btn,
+#modalSupplierInvoiceCatalog .modal-header .btn,
+#modalViewSupplierInvoiceItems .modal-header .btn,
 #modalAddSupplier .modal-header .btn,
 #modalAddEmployee .modal-header .btn,
 #modalAddPartner .modal-header .btn,
@@ -2692,6 +2698,71 @@ select[disabled].erp-locked-field {
   border: 1px solid rgba(255, 255, 255, 0.4) !important;
   height: 30px !important;
   padding: 0 0.65rem !important;
+}
+
+/* Supplier Invoice Multi-Item Table & Catalog Manager */
+.supp-inv-items-table th {
+  font-size: 0.78rem !important;
+  padding: 0.48rem 0.4rem !important;
+  background: #f1f5f9 !important;
+  color: #1e293b !important;
+  white-space: nowrap;
+}
+
+.supp-inv-items-table td {
+  padding: 0.35rem 0.3rem !important;
+  vertical-align: middle;
+}
+
+.supp-inv-items-table .form-input {
+  height: 32px;
+  padding: 0.22rem 0.42rem;
+  font-size: 0.8rem;
+  width: 100%;
+  border-radius: 6px;
+}
+
+.supp-catalog-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  max-height: 310px;
+  overflow-y: auto;
+}
+
+.supp-catalog-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.42rem 0.65rem;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: #1e293b;
+}
+
+.supp-catalog-item button {
+  background: #fef2f2;
+  color: #dc2626;
+  border: 1px solid #fecaca;
+  border-radius: 6px;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  font-weight: 800;
+  font-size: 0.75rem;
+  flex-shrink: 0;
+}
+
+.supp-catalog-item button:hover {
+  background: #dc2626;
+  color: #ffffff;
 }
 
 @media (max-width: 768px) {

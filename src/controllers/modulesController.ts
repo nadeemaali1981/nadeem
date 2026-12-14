@@ -1734,6 +1734,7 @@ async function loadSupplierStatement(supplierId: any, supplierName: string) {
     }
     if (rowsCountEl) rowsCountEl.textContent = `${transactions.length} حركة مسجلة`;
 
+    currentSupplierStatementTxMap.clear();
     tbody.innerHTML = '';
     if (transactions.length === 0) {
       tbody.innerHTML = '<tr><td colspan="10" style="text-align:center; padding:1.5rem; color:#94a3b8;">لا توجد أي حركات أو فواتير مسجلة لهذا المورد حتى الآن.</td></tr>';
@@ -1741,6 +1742,9 @@ async function loadSupplierStatement(supplierId: any, supplierName: string) {
     }
 
     transactions.forEach((tx: any) => {
+      if (tx.type === 'invoice' && Number(tx.id) > 0) {
+        currentSupplierStatementTxMap.set(Number(tx.id), tx);
+      }
       const tr = document.createElement('tr');
       if (tx.type === 'opening') {
         tr.style.background = '#fefce8';
@@ -1752,6 +1756,8 @@ async function loadSupplierStatement(supplierId: any, supplierName: string) {
       const txReturn = roundSupplier2(tx.return_amount);
       const txPaid = roundSupplier2(tx.paid_amount);
       const txRunning = roundSupplier2(tx.running_balance);
+      const itemsCount = Number(tx.items_count || (Array.isArray(tx.items) ? tx.items.length : 0));
+      const totalPieces = Number(tx.total_pieces || 0);
 
       const openingDisplay = txOpening !== 0
         ? `<span style="font-weight:800; color:#b45309; direction:ltr; display:inline-block;">${formatCurrency(txOpening)}</span>`
@@ -1761,9 +1767,18 @@ async function loadSupplierStatement(supplierId: any, supplierName: string) {
         ? `<span style="font-weight:800; color:#1d4ed8;">${formatCurrency(txInvoice)}</span>`
         : '<span style="color:#94a3b8;">-</span>';
 
+      const invItemsMetaHtml = itemsCount > 0
+        ? `<div style="margin-top:3px;"><span style="font-size:0.7rem; font-weight:700; color:#0f766e; background:#f0fdfa; border:1px solid #99f6e4; border-radius:999px; padding:1px 6px; display:inline-block;">${itemsCount} بنود • ${totalPieces} قطعة</span></div>`
+        : '';
+
       const invNumDisplay = tx.invoice_number && tx.invoice_number !== '-'
-        ? `<span class="badge" style="background:#e0f2fe; color:#0369a1; font-weight:700;">${escapeHtml(tx.invoice_number)}</span>`
-        : '<span style="color:#94a3b8;">-</span>';
+        ? `${tx.type === 'invoice'
+            ? `<button type="button" onclick="openViewSupplierInvoiceModal(${tx.id})" title="اضغط لعرض تفاصيل وبنود الفاتورة" style="border:none; background:#e0f2fe; color:#0369a1; font-weight:800; padding:3px 9px; border-radius:999px; cursor:pointer; font-size:0.78rem;">${escapeHtml(tx.invoice_number)}</button>`
+            : `<span class="badge" style="background:#e0f2fe; color:#0369a1; font-weight:700;">${escapeHtml(tx.invoice_number)}</span>`
+          }${invItemsMetaHtml}`
+        : (itemsCount > 0
+            ? `<button type="button" onclick="openViewSupplierInvoiceModal(${tx.id})" title="عرض بنود الفاتورة" style="border:1px solid #99f6e4; background:#f0fdfa; color:#0f766e; font-weight:700; padding:2px 8px; border-radius:999px; cursor:pointer; font-size:0.74rem;">${itemsCount} بنود • ${totalPieces} قطعة</button>`
+            : '<span style="color:#94a3b8;">-</span>');
 
       const discountDisplay = txDiscount > 0
         ? `<span style="font-weight:800; color:#059669;">${formatCurrency(txDiscount)}</span>`
@@ -1781,9 +1796,13 @@ async function loadSupplierStatement(supplierId: any, supplierName: string) {
 
       let actionHtml = '';
       if (tx.can_delete) {
-        actionHtml = `<button type="button" class="btn-del-row" title="حذف الفاتورة" onclick="deleteModuleItem('/api/modules/suppliers/invoices/${tx.id}', () => reloadCurrentSupplierStatement())">
-             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18m-2 0v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6m3 0V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
-           </button>`;
+        actionHtml = `<div style="display:inline-flex; align-items:center; justify-content:center; gap:4px;">
+          <button type="button" class="btn btn-secondary btn-sm" style="padding:2px 6px; font-size:0.75rem; height:26px;" title="عرض تفاصيل وبنود الفاتورة" onclick="openViewSupplierInvoiceModal(${tx.id})">👁️</button>
+          <button type="button" class="btn btn-secondary btn-sm" style="padding:2px 6px; font-size:0.75rem; height:26px;" title="تعديل الفاتورة وبنودها" onclick="openModalEditSupplierInvoice(${tx.id})">✏️</button>
+          <button type="button" class="btn-del-row" title="حذف الفاتورة" onclick="deleteModuleItem('/api/modules/suppliers/invoices/${tx.id}', () => reloadCurrentSupplierStatement())">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18m-2 0v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6m3 0V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></svg>
+          </button>
+        </div>`;
       } else if (tx.type === 'payment' && tx.sheet_date) {
         actionHtml = `<button type="button" class="btn btn-secondary btn-sm" style="padding:2px 6px; font-size:0.72rem;" title="فتح دفتر اليومية لهذا التاريخ" onclick="selectHistoryDay('${escapeHtml(tx.sheet_date)}'); switchTab('daily');">اليومية</button>`;
       }
@@ -1845,6 +1864,370 @@ async function reloadCurrentSupplierStatement() {
 }
 (window as any).reloadCurrentSupplierStatement = reloadCurrentSupplierStatement;
 
+// =========================================================================
+// Supplier Invoice Catalog (الأصناف / وصف الخامة والقماش / الموسم) & Multi-Item Invoice Engine
+// =========================================================================
+let supplierInvoiceCatalog: { categories: string[]; fabrics: string[]; seasons: string[] } = {
+  categories: [],
+  fabrics: [],
+  seasons: []
+};
+let supplierInvoiceCatalogLoaded = false;
+let editingSupplierInvoiceId: number | null = null;
+const currentSupplierStatementTxMap = new Map<number, any>();
+
+async function loadSupplierInvoiceCatalog(force = false) {
+  if (supplierInvoiceCatalogLoaded && !force) return supplierInvoiceCatalog;
+  try {
+    const res = await fetch('/api/modules/suppliers/catalog', { cache: 'no-store' });
+    if (res.ok) {
+      const data = await res.json();
+      supplierInvoiceCatalog = {
+        categories: Array.isArray(data?.categories) ? data.categories : [],
+        fabrics: Array.isArray(data?.fabrics) ? data.fabrics : [],
+        seasons: Array.isArray(data?.seasons) ? data.seasons : []
+      };
+      supplierInvoiceCatalogLoaded = true;
+      refreshOpenInvoiceDropdowns();
+      renderSupplierInvoiceCatalogModal();
+    }
+  } catch (err) {
+    console.error('Error loading supplier invoice catalog:', err);
+  }
+  return supplierInvoiceCatalog;
+}
+(window as any).loadSupplierInvoiceCatalog = loadSupplierInvoiceCatalog;
+
+function buildCatalogSelectOptionsHtml(list: string[], placeholder: string, selectedValue: string) {
+  const cleanSelected = String(selectedValue || '').trim();
+  const options: string[] = [`<option value="">${escapeHtml(placeholder)}</option>`];
+  let matched = false;
+  for (const item of list) {
+    const clean = String(item || '').trim();
+    if (!clean) continue;
+    const isSel = cleanSelected !== '' && clean === cleanSelected;
+    if (isSel) matched = true;
+    options.push(`<option value="${escapeHtml(clean)}"${isSel ? ' selected' : ''}>${escapeHtml(clean)}</option>`);
+  }
+  if (cleanSelected && !matched) {
+    options.push(`<option value="${escapeHtml(cleanSelected)}" selected>${escapeHtml(cleanSelected)}</option>`);
+  }
+  return options.join('');
+}
+
+function refreshOpenInvoiceDropdowns() {
+  const tbody = document.getElementById('suppInvItemsBody');
+  if (!tbody) return;
+  const rows = tbody.querySelectorAll('tr[data-inv-item-row="1"]');
+  rows.forEach((tr) => {
+    const catSel = tr.querySelector('.supp-inv-item-category') as HTMLSelectElement | null;
+    const fabSel = tr.querySelector('.supp-inv-item-fabric') as HTMLSelectElement | null;
+    const seaSel = tr.querySelector('.supp-inv-item-season') as HTMLSelectElement | null;
+    if (catSel) {
+      const val = catSel.value;
+      catSel.innerHTML = buildCatalogSelectOptionsHtml(supplierInvoiceCatalog.categories, '-- اختر الصنف --', val);
+      catSel.value = val;
+    }
+    if (fabSel) {
+      const val = fabSel.value;
+      fabSel.innerHTML = buildCatalogSelectOptionsHtml(supplierInvoiceCatalog.fabrics, '-- اختر الخامة / القماش --', val);
+      fabSel.value = val;
+    }
+    if (seaSel) {
+      const val = seaSel.value;
+      seaSel.innerHTML = buildCatalogSelectOptionsHtml(supplierInvoiceCatalog.seasons, '-- اختر الموسم --', val);
+      seaSel.value = val;
+    }
+  });
+}
+
+function renderSupplierInvoiceCatalogModal() {
+  const sections: Array<{
+    key: 'categories' | 'fabrics' | 'seasons';
+    listId: string;
+    countId: string;
+    emptyText: string;
+  }> = [
+    { key: 'categories', listId: 'catalogCategoriesList', countId: 'catalogCategoriesCount', emptyText: 'لا توجد أصناف مضافة بعد' },
+    { key: 'fabrics', listId: 'catalogFabricsList', countId: 'catalogFabricsCount', emptyText: 'لا توجد خامات / أقمشة مضافة بعد' },
+    { key: 'seasons', listId: 'catalogSeasonsList', countId: 'catalogSeasonsCount', emptyText: 'لا توجد مواسم مضافة بعد' }
+  ];
+
+  sections.forEach((sec) => {
+    const list = supplierInvoiceCatalog[sec.key] || [];
+    const countEl = document.getElementById(sec.countId);
+    const listEl = document.getElementById(sec.listId);
+    if (countEl) countEl.textContent = String(list.length);
+    if (!listEl) return;
+
+    if (list.length === 0) {
+      listEl.innerHTML = `<div style="text-align:center; padding:1rem 0.5rem; color:#94a3b8; font-size:0.8rem; font-weight:600;">${sec.emptyText}</div>`;
+      return;
+    }
+
+    listEl.innerHTML = list.map((val, idx) => `
+      <div class="supp-catalog-item">
+        <span>${escapeHtml(val)}</span>
+        <button type="button" title="حذف من القائمة" onclick="removeSupplierCatalogEntry('${sec.key}', ${idx})">✕</button>
+      </div>
+    `).join('');
+  });
+}
+
+async function openModalSupplierInvoiceCatalog() {
+  renderSupplierInvoiceCatalogModal();
+  openModalSafe('modalSupplierInvoiceCatalog');
+  await loadSupplierInvoiceCatalog(true);
+  setTimeout(() => {
+    const inp = document.getElementById('inputCatalogCategory') as HTMLInputElement | null;
+    if (inp) inp.focus();
+  }, 50);
+}
+(window as any).openModalSupplierInvoiceCatalog = openModalSupplierInvoiceCatalog;
+
+async function persistSupplierInvoiceCatalog(nextCatalog: { categories: string[]; fabrics: string[]; seasons: string[] }) {
+  const res = await fetch('/api/modules/suppliers/catalog', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(nextCatalog)
+  });
+  const result = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(result?.error || 'تعذر حفظ القائمة');
+  }
+  supplierInvoiceCatalog = {
+    categories: Array.isArray(result?.categories) ? result.categories : nextCatalog.categories,
+    fabrics: Array.isArray(result?.fabrics) ? result.fabrics : nextCatalog.fabrics,
+    seasons: Array.isArray(result?.seasons) ? result.seasons : nextCatalog.seasons
+  };
+  supplierInvoiceCatalogLoaded = true;
+  renderSupplierInvoiceCatalogModal();
+  refreshOpenInvoiceDropdowns();
+}
+
+(window as any).addSupplierCatalogEntry = async function(kind: 'categories' | 'fabrics' | 'seasons') {
+  const inputMap: Record<string, string> = {
+    categories: 'inputCatalogCategory',
+    fabrics: 'inputCatalogFabric',
+    seasons: 'inputCatalogSeason'
+  };
+  const labelMap: Record<string, string> = {
+    categories: 'الصنف',
+    fabrics: 'وصف الخامة / القماش',
+    seasons: 'الموسم'
+  };
+  const inputEl = document.getElementById(inputMap[kind]) as HTMLInputElement | null;
+  const rawVal = String(inputEl?.value || '').trim().replace(/\s+/g, ' ');
+  if (!rawVal) {
+    notifyToastSafe(`يرجى كتابة ${labelMap[kind]} أولاً`);
+    inputEl?.focus();
+    return;
+  }
+
+  const currentList = supplierInvoiceCatalog[kind] || [];
+  if (currentList.some(v => v.toLowerCase() === rawVal.toLowerCase())) {
+    notifyToastSafe(`"${rawVal}" موجود مسبقاً في قائمة ${labelMap[kind]}`);
+    inputEl?.select();
+    return;
+  }
+
+  const nextCatalog = {
+    categories: [...supplierInvoiceCatalog.categories],
+    fabrics: [...supplierInvoiceCatalog.fabrics],
+    seasons: [...supplierInvoiceCatalog.seasons]
+  };
+  nextCatalog[kind].push(rawVal);
+
+  try {
+    await persistSupplierInvoiceCatalog(nextCatalog);
+    if (inputEl) {
+      inputEl.value = '';
+      inputEl.focus();
+    }
+    notifyToastSafe(`تمت إضافة "${rawVal}" إلى قائمة ${labelMap[kind]}`);
+  } catch (err: any) {
+    alert(err?.message || 'حدث خطأ أثناء الحفظ');
+  }
+};
+
+(window as any).removeSupplierCatalogEntry = async function(kind: 'categories' | 'fabrics' | 'seasons', index: number) {
+  const nextCatalog = {
+    categories: [...supplierInvoiceCatalog.categories],
+    fabrics: [...supplierInvoiceCatalog.fabrics],
+    seasons: [...supplierInvoiceCatalog.seasons]
+  };
+  if (index < 0 || index >= nextCatalog[kind].length) return;
+  const removed = nextCatalog[kind][index];
+  nextCatalog[kind].splice(index, 1);
+
+  try {
+    await persistSupplierInvoiceCatalog(nextCatalog);
+    notifyToastSafe(`تم حذف "${removed}" من القائمة`);
+  } catch (err: any) {
+    alert(err?.message || 'حدث خطأ أثناء الحذف');
+  }
+};
+
+function renumberSupplierInvoiceRows() {
+  const tbody = document.getElementById('suppInvItemsBody');
+  if (!tbody) return;
+  const rows = tbody.querySelectorAll('tr[data-inv-item-row="1"]');
+  rows.forEach((tr, idx) => {
+    const numCell = tr.querySelector('.supp-inv-row-num');
+    if (numCell) numCell.textContent = String(idx + 1);
+  });
+}
+
+function collectSupplierInvoiceItemsFromForm() {
+  const tbody = document.getElementById('suppInvItemsBody');
+  const nonEmptyItems: any[] = [];
+  let totalPieces = 0;
+  let grandTotal = 0;
+
+  if (!tbody) return { nonEmptyItems, totalPieces, grandTotal };
+
+  const rows = tbody.querySelectorAll('tr[data-inv-item-row="1"]');
+  rows.forEach((tr) => {
+    const item_category = String((tr.querySelector('.supp-inv-item-category') as HTMLSelectElement | null)?.value || '').trim();
+    const fabric_description = String((tr.querySelector('.supp-inv-item-fabric') as HTMLSelectElement | null)?.value || '').trim();
+    const model_description = String((tr.querySelector('.supp-inv-item-model-desc') as HTMLInputElement | null)?.value || '').trim();
+    const model_number = String((tr.querySelector('.supp-inv-item-model-num') as HTMLInputElement | null)?.value || '').trim();
+    const season = String((tr.querySelector('.supp-inv-item-season') as HTMLSelectElement | null)?.value || '').trim();
+    const qtyVal = Number((tr.querySelector('.supp-inv-item-qty') as HTMLInputElement | null)?.value || 0) || 0;
+    const priceVal = Number((tr.querySelector('.supp-inv-item-price') as HTMLInputElement | null)?.value || 0) || 0;
+    const lineTotal = roundSupplier2(Math.max(0, qtyVal) * Math.max(0, priceVal));
+
+    const totalCell = tr.querySelector('.supp-inv-item-total');
+    if (totalCell) totalCell.textContent = formatCurrency(lineTotal);
+
+    const hasAnyData = Boolean(item_category || fabric_description || model_description || model_number || season || qtyVal > 0 || priceVal > 0);
+    if (hasAnyData) {
+      nonEmptyItems.push({
+        item_category,
+        fabric_description,
+        model_description,
+        model_number,
+        season,
+        quantity: Math.round(Math.max(0, qtyVal) * 100) / 100,
+        unit_price: roundSupplier2(Math.max(0, priceVal)),
+        line_total: lineTotal
+      });
+      totalPieces = Math.round((totalPieces + Math.max(0, qtyVal)) * 100) / 100;
+      grandTotal = roundSupplier2(grandTotal + lineTotal);
+    }
+  });
+
+  return { nonEmptyItems, totalPieces, grandTotal };
+}
+
+function recalcSupplierInvoiceItems(preserveManualAmountIfEmpty = false) {
+  const { nonEmptyItems, totalPieces, grandTotal } = collectSupplierInvoiceItemsFromForm();
+
+  const piecesEl = document.getElementById('suppInvTotalPieces');
+  const grandEl = document.getElementById('suppInvItemsGrandTotal');
+  const pillEl = document.getElementById('suppInvItemsSummaryPill');
+  const invAmtInput = document.getElementById('suppInvAmount') as HTMLInputElement | null;
+  const hintEl = document.getElementById('suppInvAmountModeHint');
+
+  if (piecesEl) piecesEl.textContent = String(totalPieces);
+  if (grandEl) grandEl.textContent = formatCurrency(grandTotal);
+  if (pillEl) pillEl.textContent = `${nonEmptyItems.length} بنود • ${totalPieces} قطعة`;
+
+  if (invAmtInput) {
+    if (nonEmptyItems.length > 0) {
+      invAmtInput.value = grandTotal.toFixed(2);
+      invAmtInput.readOnly = true;
+      invAmtInput.dataset.autoFromItems = '1';
+      invAmtInput.style.background = '#eff6ff';
+      if (hintEl) hintEl.textContent = '(محسوبة تلقائياً من مجموع البنود)';
+    } else {
+      const wasAuto = invAmtInput.dataset.autoFromItems === '1';
+      invAmtInput.readOnly = false;
+      invAmtInput.dataset.autoFromItems = '0';
+      invAmtInput.style.background = '#ffffff';
+      if (wasAuto && !preserveManualAmountIfEmpty) {
+        invAmtInput.value = '0';
+      }
+      if (hintEl) hintEl.textContent = '(أو أدخل يدوياً إذا كانت حركة بدون بنود)';
+    }
+  }
+
+  updateSupplierInvoiceNetPreview();
+}
+(window as any).recalcSupplierInvoiceItems = recalcSupplierInvoiceItems;
+
+function addSupplierInvoiceItemRow(initial?: any, shouldFocus = false) {
+  const tbody = document.getElementById('suppInvItemsBody');
+  if (!tbody) return;
+
+  const catVal = String(initial?.item_category || '').trim();
+  const fabVal = String(initial?.fabric_description || '').trim();
+  const modDescVal = String(initial?.model_description || '').trim();
+  const modNumVal = String(initial?.model_number || '').trim();
+  const seaVal = String(initial?.season || '').trim();
+  const qtyVal = initial && initial.quantity !== undefined && initial.quantity !== null && Number(initial.quantity) !== 0
+    ? String(initial.quantity)
+    : '';
+  const priceVal = initial && initial.unit_price !== undefined && initial.unit_price !== null && Number(initial.unit_price) !== 0
+    ? String(initial.unit_price)
+    : '';
+  const lineTotal = roundSupplier2((Number(qtyVal) || 0) * (Number(priceVal) || 0));
+
+  const tr = document.createElement('tr');
+  tr.dataset.invItemRow = '1';
+  tr.innerHTML = `
+    <td class="supp-inv-row-num" style="text-align:center; font-weight:800; color:#64748b;">1</td>
+    <td>
+      <select class="form-input supp-inv-item-category" onchange="recalcSupplierInvoiceItems()">
+        ${buildCatalogSelectOptionsHtml(supplierInvoiceCatalog.categories, '-- اختر الصنف --', catVal)}
+      </select>
+    </td>
+    <td>
+      <select class="form-input supp-inv-item-fabric" onchange="recalcSupplierInvoiceItems()">
+        ${buildCatalogSelectOptionsHtml(supplierInvoiceCatalog.fabrics, '-- اختر الخامة / القماش --', fabVal)}
+      </select>
+    </td>
+    <td>
+      <input type="text" class="form-input supp-inv-item-model-desc" placeholder="وصف الموديل..." value="${escapeHtml(modDescVal)}" oninput="recalcSupplierInvoiceItems()">
+    </td>
+    <td>
+      <input type="text" class="form-input supp-inv-item-model-num" placeholder="رقم الموديل" value="${escapeHtml(modNumVal)}" oninput="recalcSupplierInvoiceItems()">
+    </td>
+    <td>
+      <select class="form-input supp-inv-item-season" onchange="recalcSupplierInvoiceItems()">
+        ${buildCatalogSelectOptionsHtml(supplierInvoiceCatalog.seasons, '-- اختر الموسم --', seaVal)}
+      </select>
+    </td>
+    <td>
+      <input type="number" min="0" step="any" class="form-input supp-inv-item-qty" placeholder="0" value="${escapeHtml(qtyVal)}" style="text-align:center; direction:ltr; font-weight:700;" oninput="recalcSupplierInvoiceItems()">
+    </td>
+    <td>
+      <input type="number" min="0" step="any" class="form-input supp-inv-item-price" placeholder="0.00" value="${escapeHtml(priceVal)}" style="text-align:center; direction:ltr; font-weight:700;" oninput="recalcSupplierInvoiceItems()">
+    </td>
+    <td class="supp-inv-item-total" style="text-align:center; font-weight:800; color:#1e3a8a; direction:ltr; background:#f8fafc;">${formatCurrency(lineTotal)}</td>
+    <td style="text-align:center;">
+      <button type="button" class="btn-del-row" title="حذف البند" onclick="removeSupplierInvoiceItemRow(this)">✕</button>
+    </td>
+  `;
+  tbody.appendChild(tr);
+  renumberSupplierInvoiceRows();
+  recalcSupplierInvoiceItems(true);
+
+  if (shouldFocus) {
+    const firstSelect = tr.querySelector('.supp-inv-item-category') as HTMLElement | null;
+    if (firstSelect) firstSelect.focus();
+  }
+}
+(window as any).addSupplierInvoiceItemRow = () => addSupplierInvoiceItemRow(undefined, true);
+
+function removeSupplierInvoiceItemRow(btn: HTMLElement) {
+  const tr = btn?.closest('tr');
+  if (tr) tr.remove();
+  renumberSupplierInvoiceRows();
+  recalcSupplierInvoiceItems();
+}
+(window as any).removeSupplierInvoiceItemRow = removeSupplierInvoiceItemRow;
+
 function updateSupplierInvoiceNetPreview() {
   const inv = Number((document.getElementById('suppInvAmount') as HTMLInputElement)?.value || 0) || 0;
   const disc = Number((document.getElementById('suppInvDiscount') as HTMLInputElement)?.value || 0) || 0;
@@ -1859,42 +2242,202 @@ function updateSupplierInvoiceNetPreview() {
 }
 (window as any).updateSupplierInvoiceNetPreview = updateSupplierInvoiceNetPreview;
 
-function openModalAddSupplierInvoice() {
-  if (!activeSupplierStatementName && !activeSupplierStatementId) {
+async function openModalAddSupplierInvoice(editInvoice?: any) {
+  if (!activeSupplierStatementName && !activeSupplierStatementId && !editInvoice) {
     alert('يرجى اختيار مورد أولاً لفتح كشف حسابه وإضافة الفاتورة.');
     return;
   }
 
+  await loadSupplierInvoiceCatalog();
+
   const form = document.getElementById('formAddSupplierInvoice') as HTMLFormElement | null;
   if (form) form.reset();
 
+  const formIdInput = document.getElementById('suppInvFormId') as HTMLInputElement | null;
   const idInput = document.getElementById('suppInvFormSupplierId') as HTMLInputElement | null;
   const nameInput = document.getElementById('suppInvFormSupplierName') as HTMLInputElement | null;
   const dateInput = document.getElementById('suppInvDate') as HTMLInputElement | null;
+  const numInput = document.getElementById('suppInvNumber') as HTMLInputElement | null;
+  const notesInput = document.getElementById('suppInvNotes') as HTMLInputElement | null;
   const invAmtInput = document.getElementById('suppInvAmount') as HTMLInputElement | null;
   const discInput = document.getElementById('suppInvDiscount') as HTMLInputElement | null;
   const retInput = document.getElementById('suppInvReturn') as HTMLInputElement | null;
   const paidInput = document.getElementById('suppInvPaid') as HTMLInputElement | null;
   const titleEl = document.getElementById('modalAddSupplierInvoiceTitle');
+  const submitBtn = document.getElementById('btnSubmitSupplierInvoice') as HTMLButtonElement | null;
+  const itemsBody = document.getElementById('suppInvItemsBody');
 
-  if (idInput) idInput.value = activeSupplierStatementId ? String(activeSupplierStatementId) : '';
-  if (nameInput) nameInput.value = activeSupplierStatementName || '';
-  if (dateInput) dateInput.value = formatLocalDateSafe(new Date());
-  if (invAmtInput) invAmtInput.value = '0';
-  if (discInput) discInput.value = '0';
-  if (retInput) retInput.value = '0';
-  if (paidInput) paidInput.value = '0';
-  if (titleEl) titleEl.textContent = `+ إضافة فاتورة / حركة للمورد (${activeSupplierStatementName})`;
+  if (itemsBody) itemsBody.innerHTML = '';
 
-  updateSupplierInvoiceNetPreview();
+  const isEdit = Boolean(editInvoice && Number(editInvoice.id) > 0);
+  editingSupplierInvoiceId = isEdit ? Number(editInvoice.id) : null;
+
+  const targetSupplierId = isEdit ? (editInvoice.supplier_id || activeSupplierStatementId) : activeSupplierStatementId;
+  const targetSupplierName = isEdit ? (editInvoice.supplier_name || activeSupplierStatementName) : activeSupplierStatementName;
+
+  if (formIdInput) formIdInput.value = isEdit ? String(editInvoice.id) : '';
+  if (idInput) idInput.value = targetSupplierId ? String(targetSupplierId) : '';
+  if (nameInput) nameInput.value = targetSupplierName || '';
+  if (dateInput) dateInput.value = isEdit ? (editInvoice.invoice_date || editInvoice.date || formatLocalDateSafe(new Date())) : formatLocalDateSafe(new Date());
+  if (numInput) numInput.value = isEdit ? (editInvoice.invoice_number === '-' ? '' : (editInvoice.invoice_number || '')) : '';
+  if (notesInput) notesInput.value = isEdit ? (editInvoice.notes || '') : '';
+  if (invAmtInput) {
+    invAmtInput.readOnly = false;
+    invAmtInput.dataset.autoFromItems = '0';
+    invAmtInput.value = isEdit ? String(roundSupplier2(editInvoice.invoice_amount)) : '0';
+  }
+  if (discInput) discInput.value = isEdit ? String(roundSupplier2(editInvoice.discount_amount)) : '0';
+  if (retInput) retInput.value = isEdit ? String(roundSupplier2(editInvoice.return_amount)) : '0';
+  if (paidInput) paidInput.value = isEdit ? String(roundSupplier2(editInvoice.paid_amount)) : '0';
+
+  if (titleEl) {
+    titleEl.textContent = isEdit
+      ? `✏️ تعديل فاتورة / حركة المورد (${targetSupplierName})`
+      : `+ إضافة فاتورة / حركة للمورد (${targetSupplierName})`;
+  }
+  if (submitBtn) {
+    submitBtn.textContent = isEdit ? '💾 حفظ التعديلات على الفاتورة' : '💾 حفظ الفاتورة وترحيلها لحساب التاجر';
+  }
+
+  if (isEdit && Array.isArray(editInvoice.items) && editInvoice.items.length > 0) {
+    editInvoice.items.forEach((it: any) => addSupplierInvoiceItemRow(it, false));
+  } else {
+    addSupplierInvoiceItemRow(undefined, false);
+  }
+
+  recalcSupplierInvoiceItems(true);
   openModalSafe('modalAddSupplierInvoice');
 
   setTimeout(() => {
-    const numInput = document.getElementById('suppInvNumber') as HTMLInputElement | null;
     if (numInput) numInput.focus();
   }, 50);
 }
-(window as any).openModalAddSupplierInvoice = openModalAddSupplierInvoice;
+(window as any).openModalAddSupplierInvoice = () => openModalAddSupplierInvoice(undefined);
+
+async function openModalEditSupplierInvoice(invoiceId: number) {
+  try {
+    let inv = currentSupplierStatementTxMap.get(Number(invoiceId));
+    const res = await fetch(`/api/modules/suppliers/invoices/${Number(invoiceId)}`, { cache: 'no-store' });
+    if (res.ok) {
+      inv = await res.json();
+    }
+    if (!inv) {
+      alert('تعذر العثور على بيانات الفاتورة.');
+      return;
+    }
+    closeModalSafe('modalViewSupplierInvoiceItems');
+    await openModalAddSupplierInvoice(inv);
+  } catch (err) {
+    console.error('Error opening edit invoice modal:', err);
+    alert('تعذر تحميل بيانات الفاتورة للتعديل');
+  }
+}
+(window as any).openModalEditSupplierInvoice = openModalEditSupplierInvoice;
+
+async function openViewSupplierInvoiceModal(invoiceId: number) {
+  const bodyEl = document.getElementById('viewSuppInvBody');
+  const titleEl = document.getElementById('viewSuppInvTitle');
+  const editBtn = document.getElementById('btnEditFromViewSuppInv') as HTMLButtonElement | null;
+  if (!bodyEl) return;
+
+  bodyEl.innerHTML = '<div style="text-align:center; padding:2rem; color:#64748b;">جاري تحميل تفاصيل وبنود الفاتورة...</div>';
+  openModalSafe('modalViewSupplierInvoiceItems');
+
+  try {
+    let inv = currentSupplierStatementTxMap.get(Number(invoiceId));
+    const res = await fetch(`/api/modules/suppliers/invoices/${Number(invoiceId)}`, { cache: 'no-store' });
+    if (res.ok) {
+      inv = await res.json();
+    }
+    if (!inv) {
+      bodyEl.innerHTML = '<div style="text-align:center; padding:2rem; color:#dc2626;">تعذر العثور على الفاتورة.</div>';
+      return;
+    }
+
+    const invNum = inv.invoice_number && inv.invoice_number !== '-' ? inv.invoice_number : 'بدون رقم';
+    const invDate = inv.invoice_date || inv.date || '-';
+    const items = Array.isArray(inv.items) ? inv.items : [];
+    const totalPieces = Math.round(items.reduce((s: number, it: any) => s + (Number(it.quantity) || 0), 0) * 100) / 100;
+    const itemsSum = roundSupplier2(items.reduce((s: number, it: any) => s + roundSupplier2(it.line_total), 0));
+
+    if (titleEl) {
+      titleEl.textContent = `📋 فاتورة رقم (${invNum}) — ${inv.supplier_name || activeSupplierStatementName || ''}`;
+    }
+    if (editBtn) {
+      editBtn.onclick = () => openModalEditSupplierInvoice(Number(inv.id));
+    }
+
+    const itemsRowsHtml = items.length > 0
+      ? items.map((it: any, i: number) => `
+          <tr>
+            <td style="text-align:center; font-weight:700; color:#64748b;">${i + 1}</td>
+            <td style="text-align:center; font-weight:700; color:#1e3a8a;">${escapeHtml(it.item_category || '-')}</td>
+            <td style="text-align:center; color:#334155;">${escapeHtml(it.fabric_description || '-')}</td>
+            <td style="text-align:right; color:#1e293b; font-weight:600;">${escapeHtml(it.model_description || '-')}</td>
+            <td style="text-align:center; font-weight:700; color:#0f766e;">${escapeHtml(it.model_number || '-')}</td>
+            <td style="text-align:center; color:#92400e; font-weight:600;">${escapeHtml(it.season || '-')}</td>
+            <td style="text-align:center; font-weight:800; color:#b45309; direction:ltr;">${Number(it.quantity || 0)}</td>
+            <td style="text-align:center; font-weight:700; color:#334155; direction:ltr;">${formatCurrency(it.unit_price)}</td>
+            <td style="text-align:center; font-weight:900; color:#1e3a8a; background:#eff6ff; direction:ltr;">${formatCurrency(it.line_total)}</td>
+          </tr>
+        `).join('')
+      : '<tr><td colspan="9" style="text-align:center; padding:1.5rem; color:#94a3b8;">لا توجد بنود تفصيلية مسجلة لهذه الحركة (حركة مالية مباشرة).</td></tr>';
+
+    bodyEl.innerHTML = `
+      <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap:0.65rem; margin-bottom:0.9rem;">
+        <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:0.55rem 0.75rem;">
+          <div style="font-size:0.75rem; color:#64748b; font-weight:700;">رقم الفاتورة</div>
+          <div style="font-size:0.98rem; font-weight:900; color:#0369a1;">${escapeHtml(invNum)}</div>
+        </div>
+        <div style="background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:0.55rem 0.75rem;">
+          <div style="font-size:0.75rem; color:#64748b; font-weight:700;">التاريخ</div>
+          <div style="font-size:0.95rem; font-weight:800; color:#1e293b;">${escapeHtml(invDate)}</div>
+        </div>
+        <div style="background:#eff6ff; border:1px solid #bfdbfe; border-radius:8px; padding:0.55rem 0.75rem;">
+          <div style="font-size:0.75rem; color:#1d4ed8; font-weight:700;">القيمة الإجمالية للفاتورة</div>
+          <div style="font-size:1.05rem; font-weight:900; color:#1e3a8a; direction:ltr; text-align:right;">${formatCurrency(inv.invoice_amount)}</div>
+        </div>
+        <div style="background:#f0fdf4; border:1px solid #bbf7d0; border-radius:8px; padding:0.55rem 0.75rem;">
+          <div style="font-size:0.75rem; color:#15803d; font-weight:700;">الخصم / المرتجع / المسدد</div>
+          <div style="font-size:0.84rem; font-weight:800; color:#166534;">خصم: ${formatCurrency(inv.discount_amount)} • مرتجع: ${formatCurrency(inv.return_amount)} • مسدد: ${formatCurrency(inv.paid_amount)}</div>
+        </div>
+      </div>
+      ${inv.notes ? `<div style="margin-bottom:0.85rem; padding:0.5rem 0.75rem; background:#fffbeb; border:1px solid #fde68a; border-radius:8px; font-size:0.84rem; font-weight:700; color:#78350f;">📝 ملاحظات: ${escapeHtml(inv.notes)}</div>` : ''}
+      <div class="table-responsive" style="border:1px solid #cbd5e1; border-radius:8px; overflow:auto;">
+        <table class="custom-table" style="margin:0; min-width:840px;">
+          <thead>
+            <tr>
+              <th style="width:40px; text-align:center;">#</th>
+              <th style="text-align:center;">1- الصنف</th>
+              <th style="text-align:center;">2- وصف الخامة / القماش</th>
+              <th style="text-align:center;">3- وصف الموديل</th>
+              <th style="text-align:center;">4- رقم الموديل</th>
+              <th style="text-align:center;">5- الموسم</th>
+              <th style="text-align:center;">6- العدد / قطعة</th>
+              <th style="text-align:center;">7- السعر الإفرادي</th>
+              <th style="text-align:center;">8- الإجمالي</th>
+            </tr>
+          </thead>
+          <tbody>${itemsRowsHtml}</tbody>
+          ${items.length > 0 ? `
+            <tfoot>
+              <tr style="background:#f1f5f9; font-weight:900; border-top:2px solid #cbd5e1;">
+                <td colspan="6" style="text-align:right; color:#1e293b;">الإجمالي (${items.length} بنود)</td>
+                <td style="text-align:center; color:#b45309; direction:ltr;">${totalPieces}</td>
+                <td style="text-align:center; color:#64748b;">—</td>
+                <td style="text-align:center; color:#1e3a8a; background:#dbeafe; font-size:0.96rem; direction:ltr;">${formatCurrency(itemsSum)}</td>
+              </tr>
+            </tfoot>
+          ` : ''}
+        </table>
+      </div>
+    `;
+  } catch (err) {
+    console.error('Error viewing supplier invoice:', err);
+    bodyEl.innerHTML = '<div style="text-align:center; padding:2rem; color:#dc2626;">تعذر تحميل تفاصيل الفاتورة.</div>';
+  }
+}
+(window as any).openViewSupplierInvoiceModal = openViewSupplierInvoiceModal;
 
 (window as any).submitAddSupplierInvoice = async function(e: any) {
   e.preventDefault();
@@ -1912,6 +2455,12 @@ function openModalAddSupplierInvoice() {
     data.supplier_name = activeSupplierStatementName;
   }
 
+  const { nonEmptyItems, grandTotal } = collectSupplierInvoiceItemsFromForm();
+  data.items = nonEmptyItems;
+  if (nonEmptyItems.length > 0) {
+    data.invoice_amount = grandTotal;
+  }
+
   const invAmt = Number(data.invoice_amount || 0);
   const discAmt = Number(data.discount_amount || 0);
   const retAmt = Number(data.return_amount || 0);
@@ -1922,9 +2471,15 @@ function openModalAddSupplierInvoice() {
     return;
   }
   if (invAmt === 0 && discAmt === 0 && retAmt === 0 && paidAmt === 0) {
-    alert('يرجى إدخال قيمة واحدة على الأقل (قيمة الفاتورة، الخصم، المرتجعات، أو المبلغ المسدد).');
+    alert('يرجى إدخال بنود الفاتورة (العدد والسعر الإفرادي) أو قيمة واحدة على الأقل (قيمة الفاتورة، الخصم، المرتجعات، أو المبلغ المسدد).');
     return;
   }
+
+  const isEdit = Boolean(editingSupplierInvoiceId && editingSupplierInvoiceId > 0);
+  const endpoint = isEdit
+    ? `/api/modules/suppliers/invoices/${editingSupplierInvoiceId}`
+    : '/api/modules/suppliers/invoices';
+  const method = isEdit ? 'PUT' : 'POST';
 
   if (submitBtn) {
     submitBtn.disabled = true;
@@ -1932,16 +2487,17 @@ function openModalAddSupplierInvoice() {
   }
 
   try {
-    const res = await fetch('/api/modules/suppliers/invoices', {
-      method: 'POST',
+    const res = await fetch(endpoint, {
+      method,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data)
     });
     const result = await res.json().catch(() => ({}));
     if (res.ok) {
       form.reset();
+      editingSupplierInvoiceId = null;
       closeModalSafe('modalAddSupplierInvoice');
-      notifyToastSafe('تمت إضافة فاتورة / حركة المورد بنجاح');
+      notifyToastSafe(isEdit ? 'تم تحديث الفاتورة وبنودها بنجاح' : 'تمت إضافة الفاتورة وترحيل قيمتها الإجمالية إلى حساب التاجر بنجاح');
       await reloadCurrentSupplierStatement();
     } else {
       alert(result.error || 'حدث خطأ أثناء حفظ الفاتورة');
@@ -1952,7 +2508,7 @@ function openModalAddSupplierInvoice() {
   } finally {
     if (submitBtn) {
       submitBtn.disabled = false;
-      submitBtn.textContent = 'حفظ الفاتورة';
+      submitBtn.textContent = isEdit ? '💾 حفظ التعديلات على الفاتورة' : '💾 حفظ الفاتورة وترحيلها لحساب التاجر';
     }
   }
 };

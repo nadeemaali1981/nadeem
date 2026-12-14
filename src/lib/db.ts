@@ -263,6 +263,22 @@ async function initSchema() {
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
 
+      CREATE TABLE IF NOT EXISTS supplier_invoice_items (
+        id SERIAL PRIMARY KEY,
+        invoice_id INTEGER NOT NULL REFERENCES supplier_invoices(id) ON DELETE CASCADE,
+        item_category TEXT DEFAULT '',
+        fabric_description TEXT DEFAULT '',
+        model_description TEXT DEFAULT '',
+        model_number TEXT DEFAULT '',
+        season TEXT DEFAULT '',
+        quantity NUMERIC DEFAULT 0,
+        unit_price NUMERIC DEFAULT 0,
+        line_total NUMERIC DEFAULT 0,
+        sort_order INTEGER DEFAULT 0,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_supplier_invoice_items_inv ON supplier_invoice_items(invoice_id);
+
       CREATE TABLE IF NOT EXISTS journal_entries (
         id SERIAL PRIMARY KEY,
         branch_id INTEGER REFERENCES branches(id),
@@ -3257,8 +3273,37 @@ async function getSupplierStatement(id, name) {
     });
   }
 
+  // Fetch itemized rows for all invoices of this supplier in one batch
+  const invoiceIds = invoices.map(inv => Number(inv.id)).filter(n => Number.isInteger(n) && n > 0);
+  const itemsByInvoiceId = new Map();
+  if (invoiceIds.length > 0) {
+    const placeholders = invoiceIds.map(() => '?').join(',');
+    const itemRows = await all(
+      `SELECT * FROM supplier_invoice_items WHERE invoice_id IN (${placeholders}) ORDER BY sort_order ASC, id ASC`,
+      invoiceIds
+    );
+    for (const it of itemRows) {
+      const invId = Number(it.invoice_id);
+      if (!itemsByInvoiceId.has(invId)) itemsByInvoiceId.set(invId, []);
+      itemsByInvoiceId.get(invId).push({
+        id: Number(it.id),
+        invoice_id: invId,
+        item_category: String(it.item_category || '').trim(),
+        fabric_description: String(it.fabric_description || '').trim(),
+        model_description: String(it.model_description || '').trim(),
+        model_number: String(it.model_number || '').trim(),
+        season: String(it.season || '').trim(),
+        quantity: Number(it.quantity || 0),
+        unit_price: roundSupplierMoney(it.unit_price),
+        line_total: roundSupplierMoney(it.line_total)
+      });
+    }
+  }
+
   // 2. Invoices entries
   for (const inv of invoices) {
+    const invItems = itemsByInvoiceId.get(Number(inv.id)) || [];
+    const totalPieces = invItems.reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
     transactions.push({
       id: inv.id,
       raw_id: Number(inv.id) || 0,
@@ -3271,6 +3316,9 @@ async function getSupplierStatement(id, name) {
       return_amount: roundSupplierMoney(inv.return_amount),
       paid_amount: roundSupplierMoney(inv.paid_amount),
       notes: String(inv.notes || '').trim(),
+      items: invItems,
+      items_count: invItems.length,
+      total_pieces: Math.round(totalPieces * 100) / 100,
       can_delete: true
     });
   }
@@ -3392,6 +3440,105 @@ async function getSupplierStatement(id, name) {
   };
 }
 
+function normalizeSupplierInvoiceItems(rawItems) {
+  if (!Array.isArray(rawItems)) {
+    return { items: [], itemsTotal: 0, totalPieces: 0 };
+  }
+  const items = [];
+  let itemsTotal = 0;
+  let totalPieces = 0;
+
+  for (let idx = 0; idx < rawItems.length; idx++) {
+    const raw = rawItems[idx] || {};
+    const item_category = String(raw.item_category || '').trim();
+    const fabric_description = String(raw.fabric_description || '').trim();
+    const model_description = String(raw.model_description || '').trim();
+    const model_number = String(raw.model_number || '').trim();
+    const season = String(raw.season || '').trim();
+    const qtyRaw = raw.quantity === '' || raw.quantity === null || raw.quantity === undefined ? 0 : Number(raw.quantity);
+    const priceRaw = raw.unit_price === '' || raw.unit_price === null || raw.unit_price === undefined ? 0 : Number(raw.unit_price);
+
+    if (Number.isNaN(qtyRaw) || qtyRaw < 0 || Number.isNaN(priceRaw) || priceRaw < 0) {
+      throw new Error('يجب أن يكون العدد والسعر الإفرادي في بنود الفاتورة أرقاماً غير سالبة');
+    }
+
+    const hasAnyText = Boolean(item_category || fabric_description || model_description || model_number || season);
+    if (!hasAnyText && qtyRaw === 0 && priceRaw === 0) {
+      continue;
+    }
+
+    const quantity = Math.round(qtyRaw * 100) / 100;
+    const unit_price = roundSupplierMoney(priceRaw);
+    const line_total = roundSupplierMoney(quantity * unit_price);
+
+    itemsTotal = roundSupplierMoney(itemsTotal + line_total);
+    totalPieces = Math.round((totalPieces + quantity) * 100) / 100;
+
+    items.push({
+      item_category,
+      fabric_description,
+      model_description,
+      model_number,
+      season,
+      quantity,
+      unit_price,
+      line_total,
+      sort_order: items.length
+    });
+  }
+
+  return { items, itemsTotal, totalPieces };
+}
+
+async function getSupplierInvoiceById(id) {
+  await initSchema();
+  const branchId = await resolveBranchId();
+  const numericId = parseInt(id, 10);
+  if (!Number.isInteger(numericId) || numericId <= 0) {
+    throw new Error('معرف الفاتورة غير صالح');
+  }
+  const inv = await get(
+    'SELECT * FROM supplier_invoices WHERE id = ? AND branch_id = ?',
+    [numericId, branchId]
+  );
+  if (!inv) {
+    throw new Error('الفاتورة غير موجودة');
+  }
+  const itemRows = await all(
+    'SELECT * FROM supplier_invoice_items WHERE invoice_id = ? ORDER BY sort_order ASC, id ASC',
+    [numericId]
+  );
+  const items = itemRows.map(it => ({
+    id: Number(it.id),
+    invoice_id: numericId,
+    item_category: String(it.item_category || '').trim(),
+    fabric_description: String(it.fabric_description || '').trim(),
+    model_description: String(it.model_description || '').trim(),
+    model_number: String(it.model_number || '').trim(),
+    season: String(it.season || '').trim(),
+    quantity: Number(it.quantity || 0),
+    unit_price: roundSupplierMoney(it.unit_price),
+    line_total: roundSupplierMoney(it.line_total)
+  }));
+  const total_pieces = Math.round(items.reduce((s, it) => s + (Number(it.quantity) || 0), 0) * 100) / 100;
+  return {
+    id: Number(inv.id),
+    branch_id: Number(inv.branch_id),
+    supplier_id: inv.supplier_id ? Number(inv.supplier_id) : null,
+    supplier_name: String(inv.supplier_name || '').trim(),
+    invoice_date: String(inv.invoice_date || '').trim(),
+    invoice_number: String(inv.invoice_number || '').trim(),
+    invoice_amount: roundSupplierMoney(inv.invoice_amount),
+    discount_amount: roundSupplierMoney(inv.discount_amount),
+    return_amount: roundSupplierMoney(inv.return_amount),
+    paid_amount: roundSupplierMoney(inv.paid_amount),
+    notes: String(inv.notes || '').trim(),
+    items,
+    items_count: items.length,
+    total_pieces
+  };
+}
+
 async function createSupplierInvoice(data) {
   await initSchema();
   const branchId = await resolveBranchId();
@@ -3418,7 +3565,8 @@ async function createSupplierInvoice(data) {
 
   const invoiceDate = String(data?.invoice_date || '').trim() || new Date().toISOString().split('T')[0];
   const invoiceNumber = String(data?.invoice_number || '').trim();
-  const rawInvoice = Number(data?.invoice_amount || 0);
+  const { items, itemsTotal, totalPieces } = normalizeSupplierInvoiceItems(data?.items);
+  const rawInvoice = items.length > 0 ? itemsTotal : Number(data?.invoice_amount || 0);
   const rawDiscount = Number(data?.discount_amount || 0);
   const rawReturn = Number(data?.return_amount || 0);
   const rawPaid = Number(data?.paid_amount || 0);
@@ -3434,16 +3582,28 @@ async function createSupplierInvoice(data) {
   const notes = String(data?.notes || '').trim();
 
   if (invoiceAmount === 0 && discountAmount === 0 && returnAmount === 0 && paidAmount === 0) {
-    throw new Error('يرجى إدخال قيمة واحدة على الأقل (قيمة الفاتورة، الخصم، المرتجعات، أو المبلغ المسدد)');
+    throw new Error('يرجى إدخال بنود الفاتورة (العدد والسعر الإفرادي) أو قيمة مالية واحدة على الأقل (قيمة الفاتورة، الخصم، المرتجعات، أو المبلغ المسدد)');
   }
 
-  const res = await run(
-    `INSERT INTO supplier_invoices (branch_id, supplier_id, supplier_name, invoice_date, invoice_number, invoice_amount, discount_amount, return_amount, paid_amount, notes)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [branchId, supplierId, supplierName, invoiceDate, invoiceNumber, invoiceAmount, discountAmount, returnAmount, paidAmount, notes]
-  );
+  const createdId = await withTransaction(async (tx) => {
+    const res = await tx.run(
+      `INSERT INTO supplier_invoices (branch_id, supplier_id, supplier_name, invoice_date, invoice_number, invoice_amount, discount_amount, return_amount, paid_amount, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [branchId, supplierId, supplierName, invoiceDate, invoiceNumber, invoiceAmount, discountAmount, returnAmount, paidAmount, notes]
+    );
+    const invId = Number(res.lastInsertRowid);
+    for (const it of items) {
+      await tx.run(
+        `INSERT INTO supplier_invoice_items (invoice_id, item_category, fabric_description, model_description, model_number, season, quantity, unit_price, line_total, sort_order)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [invId, it.item_category, it.fabric_description, it.model_description, it.model_number, it.season, it.quantity, it.unit_price, it.line_total, it.sort_order]
+      );
+    }
+    return invId;
+  });
+
   return {
-    id: res.lastInsertRowid,
+    id: createdId,
     branch_id: branchId,
     supplier_id: supplierId,
     supplier_name: supplierName,
@@ -3453,8 +3613,140 @@ async function createSupplierInvoice(data) {
     discount_amount: discountAmount,
     return_amount: returnAmount,
     paid_amount: paidAmount,
-    notes
+    notes,
+    items,
+    items_count: items.length,
+    total_pieces: totalPieces
   };
+}
+
+async function updateSupplierInvoice(id, data) {
+  await initSchema();
+  const branchId = await resolveBranchId();
+  const numericId = parseInt(id, 10);
+  if (!Number.isInteger(numericId) || numericId <= 0) {
+    throw new Error('معرف الفاتورة غير صالح');
+  }
+  const existing = await get(
+    'SELECT * FROM supplier_invoices WHERE id = ? AND branch_id = ?',
+    [numericId, branchId]
+  );
+  if (!existing) {
+    throw new Error('الفاتورة غير موجودة في هذا الفرع');
+  }
+
+  const invoiceDate = String(data?.invoice_date || existing.invoice_date || '').trim() || new Date().toISOString().split('T')[0];
+  const invoiceNumber = data?.invoice_number !== undefined ? String(data.invoice_number || '').trim() : String(existing.invoice_number || '').trim();
+  const hasItemsField = Array.isArray(data?.items);
+  const { items, itemsTotal, totalPieces } = hasItemsField
+    ? normalizeSupplierInvoiceItems(data.items)
+    : { items: [], itemsTotal: 0, totalPieces: 0 };
+
+  const rawInvoice = (hasItemsField && items.length > 0) ? itemsTotal : Number(data?.invoice_amount ?? existing.invoice_amount ?? 0);
+  const rawDiscount = Number(data?.discount_amount ?? existing.discount_amount ?? 0);
+  const rawReturn = Number(data?.return_amount ?? existing.return_amount ?? 0);
+  const rawPaid = Number(data?.paid_amount ?? existing.paid_amount ?? 0);
+
+  if ([rawInvoice, rawDiscount, rawReturn, rawPaid].some(v => Number.isNaN(v) || v < 0)) {
+    throw new Error('يجب أن تكون القيم المالية أرقاماً غير سالبة');
+  }
+
+  const invoiceAmount = roundSupplierMoney(rawInvoice);
+  const discountAmount = roundSupplierMoney(rawDiscount);
+  const returnAmount = roundSupplierMoney(rawReturn);
+  const paidAmount = roundSupplierMoney(rawPaid);
+  const notes = data?.notes !== undefined ? String(data.notes || '').trim() : String(existing.notes || '').trim();
+
+  if (invoiceAmount === 0 && discountAmount === 0 && returnAmount === 0 && paidAmount === 0) {
+    throw new Error('يرجى إدخال بنود الفاتورة (العدد والسعر الإفرادي) أو قيمة مالية واحدة على الأقل');
+  }
+
+  await withTransaction(async (tx) => {
+    await tx.run(
+      `UPDATE supplier_invoices
+       SET invoice_date = ?, invoice_number = ?, invoice_amount = ?, discount_amount = ?, return_amount = ?, paid_amount = ?, notes = ?
+       WHERE id = ? AND branch_id = ?`,
+      [invoiceDate, invoiceNumber, invoiceAmount, discountAmount, returnAmount, paidAmount, notes, numericId, branchId]
+    );
+    if (hasItemsField) {
+      await tx.run('DELETE FROM supplier_invoice_items WHERE invoice_id = ?', [numericId]);
+      for (const it of items) {
+        await tx.run(
+          `INSERT INTO supplier_invoice_items (invoice_id, item_category, fabric_description, model_description, model_number, season, quantity, unit_price, line_total, sort_order)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [numericId, it.item_category, it.fabric_description, it.model_description, it.model_number, it.season, it.quantity, it.unit_price, it.line_total, it.sort_order]
+        );
+      }
+    }
+  });
+
+  return {
+    id: numericId,
+    branch_id: branchId,
+    supplier_id: existing.supplier_id ? Number(existing.supplier_id) : null,
+    supplier_name: String(existing.supplier_name || '').trim(),
+    invoice_date: invoiceDate,
+    invoice_number: invoiceNumber,
+    invoice_amount: invoiceAmount,
+    discount_amount: discountAmount,
+    return_amount: returnAmount,
+    paid_amount: paidAmount,
+    notes,
+    items,
+    items_count: items.length,
+    total_pieces: totalPieces
+  };
+}
+
+function sanitizeCatalogList(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const raw of list) {
+    const clean = String(raw || '').trim().replace(/\s+/g, ' ');
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+async function getSupplierInvoiceCatalog() {
+  await ensureSettingsTable();
+  const row = await get('SELECT setting_value FROM app_settings WHERE setting_key = ?', ['supplier_invoice_catalog']);
+  if (!row || !row.setting_value) {
+    return { categories: [], fabrics: [], seasons: [] };
+  }
+  try {
+    const parsed = JSON.parse(row.setting_value);
+    return {
+      categories: sanitizeCatalogList(parsed?.categories),
+      fabrics: sanitizeCatalogList(parsed?.fabrics),
+      seasons: sanitizeCatalogList(parsed?.seasons)
+    };
+  } catch {
+    return { categories: [], fabrics: [], seasons: [] };
+  }
+}
+
+async function saveSupplierInvoiceCatalog(data = {}) {
+  await ensureSettingsTable();
+  const payload = {
+    categories: sanitizeCatalogList(data?.categories),
+    fabrics: sanitizeCatalogList(data?.fabrics),
+    seasons: sanitizeCatalogList(data?.seasons)
+  };
+  const jsonStr = JSON.stringify(payload);
+  await pool.query(`
+    INSERT INTO app_settings (setting_key, setting_value, updated_at)
+    VALUES ('supplier_invoice_catalog', $1, CURRENT_TIMESTAMP)
+    ON CONFLICT (setting_key) DO UPDATE SET
+      setting_value = EXCLUDED.setting_value,
+      updated_at = CURRENT_TIMESTAMP
+  `, [jsonStr]);
+  return { success: true, ...payload };
 }
 
 async function deleteSupplierInvoice(id) {
@@ -6862,8 +7154,12 @@ const db = {
   createSupplier,
   updateSupplier,
   getSupplierStatement,
+  getSupplierInvoiceById,
   createSupplierInvoice,
+  updateSupplierInvoice,
   deleteSupplierInvoice,
+  getSupplierInvoiceCatalog,
+  saveSupplierInvoiceCatalog,
   deleteSupplier,
   getEmployeesList,
   getAllEmployeeTransactions,
