@@ -1876,6 +1876,14 @@ let supplierInvoiceCatalogLoaded = false;
 let editingSupplierInvoiceId: number | null = null;
 const currentSupplierStatementTxMap = new Map<number, any>();
 
+function sortArabicCatalogList(list: any): string[] {
+  if (!Array.isArray(list)) return [];
+  return [...list]
+    .map(v => String(v || '').trim().replace(/\s+/g, ' '))
+    .filter(Boolean)
+    .sort((a, b) => a.localeCompare(b, 'ar', { sensitivity: 'base', numeric: true }));
+}
+
 async function loadSupplierInvoiceCatalog(force = false) {
   if (supplierInvoiceCatalogLoaded && !force) return supplierInvoiceCatalog;
   try {
@@ -1883,9 +1891,9 @@ async function loadSupplierInvoiceCatalog(force = false) {
     if (res.ok) {
       const data = await res.json();
       supplierInvoiceCatalog = {
-        categories: Array.isArray(data?.categories) ? data.categories : [],
-        fabrics: Array.isArray(data?.fabrics) ? data.fabrics : [],
-        seasons: Array.isArray(data?.seasons) ? data.seasons : []
+        categories: sortArabicCatalogList(data?.categories),
+        fabrics: sortArabicCatalogList(data?.fabrics),
+        seasons: sortArabicCatalogList(data?.seasons)
       };
       supplierInvoiceCatalogLoaded = true;
       refreshOpenInvoiceDropdowns();
@@ -1900,11 +1908,10 @@ async function loadSupplierInvoiceCatalog(force = false) {
 
 function buildCatalogSelectOptionsHtml(list: string[], placeholder: string, selectedValue: string) {
   const cleanSelected = String(selectedValue || '').trim();
+  const sortedList = sortArabicCatalogList(list);
   const options: string[] = [`<option value="">${escapeHtml(placeholder)}</option>`];
   let matched = false;
-  for (const item of list) {
-    const clean = String(item || '').trim();
-    if (!clean) continue;
+  for (const clean of sortedList) {
     const isSel = cleanSelected !== '' && clean === cleanSelected;
     if (isSel) matched = true;
     options.push(`<option value="${escapeHtml(clean)}"${isSel ? ' selected' : ''}>${escapeHtml(clean)}</option>`);
@@ -1996,9 +2003,9 @@ async function persistSupplierInvoiceCatalog(nextCatalog: { categories: string[]
     throw new Error(result?.error || 'تعذر حفظ القائمة');
   }
   supplierInvoiceCatalog = {
-    categories: Array.isArray(result?.categories) ? result.categories : nextCatalog.categories,
-    fabrics: Array.isArray(result?.fabrics) ? result.fabrics : nextCatalog.fabrics,
-    seasons: Array.isArray(result?.seasons) ? result.seasons : nextCatalog.seasons
+    categories: sortArabicCatalogList(result?.categories ?? nextCatalog.categories),
+    fabrics: sortArabicCatalogList(result?.fabrics ?? nextCatalog.fabrics),
+    seasons: sortArabicCatalogList(result?.seasons ?? nextCatalog.seasons)
   };
   supplierInvoiceCatalogLoaded = true;
   renderSupplierInvoiceCatalogModal();

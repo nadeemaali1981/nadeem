@@ -3710,6 +3710,7 @@ function sanitizeCatalogList(list) {
     seen.add(key);
     out.push(clean);
   }
+  out.sort((a, b) => a.localeCompare(b, 'ar', { sensitivity: 'base', numeric: true }));
   return out;
 }
 
