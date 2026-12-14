@@ -106,7 +106,7 @@ function getAllowedPagesForApiRoute(path: string, method: string): ErpPageKey[] 
       return null;
     }
     if (path === '/api/modules/banks') return ['banks', 'daily', 'checks', 'suppliers', 'expenses'];
-    if (path === '/api/modules/employees') return ['employees', 'daily', 'settings'];
+    if (path === '/api/modules/employees' || path === '/api/modules/employees/next-number') return ['employees', 'daily', 'settings'];
     if (path === '/api/modules/suppliers') return ['suppliers', 'daily', 'checks'];
     if (
       path === '/api/settings/cash-movements' ||
@@ -1061,8 +1061,20 @@ app.post('/api/modules/employees', async (c) => {
     return c.json({ error: err?.message || 'تعذر إضافة الموظف' }, 400);
   }
 });
-app.put('/api/modules/employees/:id', async (c) => c.json(await db.updateEmployee(parseInt(c.req.param('id'), 10), await c.req.json())));
-app.patch('/api/modules/employees/:id', async (c) => c.json(await db.updateEmployee(parseInt(c.req.param('id'), 10), await c.req.json())));
+app.put('/api/modules/employees/:id', async (c) => {
+  try {
+    return c.json(await db.updateEmployee(parseInt(c.req.param('id'), 10), await c.req.json()));
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر تعديل بيانات الموظف' }, 400);
+  }
+});
+app.patch('/api/modules/employees/:id', async (c) => {
+  try {
+    return c.json(await db.updateEmployee(parseInt(c.req.param('id'), 10), await c.req.json()));
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر تعديل بيانات الموظف' }, 400);
+  }
+});
 app.delete('/api/modules/employees/:id', async (c) => c.json(await db.deleteEmployee(parseInt(c.req.param('id'), 10))));
 app.get('/api/modules/receivables', async (c) => c.json(await db.getReceivablesSummary()));
 app.get('/api/modules/checks', async (c) => c.json(await db.getChecksList()));

@@ -2792,10 +2792,11 @@ function syncEmployeesPageToDailyDropdown(employeesList: any[]) {
 (window as any).syncEmployeesPageToDailyDropdown = syncEmployeesPageToDailyDropdown;
 
 // جلب أسماء الموظفين من صفحة الموظفون عند بدء التشغيل لربطها بدفتر اليومية
-fetch('/api/modules/employees')
+fetch('/api/modules/employees', { cache: 'no-store' })
   .then(r => r.ok ? r.json() : null)
   .then(emps => {
     if (Array.isArray(emps)) {
+      currentEmployeesList = emps;
       syncEmployeesPageToDailyDropdown(emps);
     }
   })
@@ -7102,19 +7103,37 @@ async function loadProfitLossTab() {
 }
 
 // Reset all open module views & branch caches immediately when switching branch
+let branchEmployeesSyncSeq = 0;
 (window as any).resetModuleBranchState = function() {
   salesDataCache = [];
   expensesDataCache = [];
+  currentEmployeesList = [];
+  currentEmployeeAllTransactions = [];
+  empNextNumberRequestSeq += 1;
+  empFormAutoNextId = 'EMP-001';
+  empFormLastExistingId = '';
+  empFormManualIdDraft = '';
+  const addEmpModal = document.getElementById('modalAddEmployee');
+  if (addEmpModal && addEmpModal.classList.contains('open') && typeof window.closeModal === 'function') {
+    window.closeModal('modalAddEmployee');
+  }
   if (typeof showSuppliersOverview === 'function') showSuppliersOverview();
   if (typeof showEmployeesOverview === 'function') showEmployeesOverview();
   // Refresh branch-scoped suppliers & employees dropdown caches in background
-  fetch('/api/modules/suppliers')
+  fetch('/api/modules/suppliers', { cache: 'no-store' })
     .then(r => r.ok ? r.json() : [])
     .then(sups => { if (Array.isArray(sups)) syncSuppliersPageToDailyDropdown(sups); })
     .catch(() => {});
-  fetch('/api/modules/employees')
+  const syncSeq = ++branchEmployeesSyncSeq;
+  fetch('/api/modules/employees', { cache: 'no-store' })
     .then(r => r.ok ? r.json() : [])
-    .then(emps => { if (Array.isArray(emps)) syncEmployeesPageToDailyDropdown(emps); })
+    .then(emps => {
+      if (syncSeq !== branchEmployeesSyncSeq) return;
+      if (Array.isArray(emps)) {
+        currentEmployeesList = emps;
+        syncEmployeesPageToDailyDropdown(emps);
+      }
+    })
     .catch(() => {});
 };
 
@@ -7880,14 +7899,14 @@ window.onExpenseSettingInputBlur = function() {
   }, 120);
 };
 
-function getNextEmployeeNumberDetailsFromCache(): { next_employee_id: string; last_employee_id: string } {
+function getNextEmployeeNumberDetailsFromCache(includeExpenseSettings = false): { next_employee_id: string; last_employee_id: string } {
   const codes: Array<string | number | null | undefined> = [];
   if (Array.isArray(currentEmployeesList)) {
     currentEmployeesList.forEach((emp: any) => {
       if (emp && emp.employee_id) codes.push(emp.employee_id);
     });
   }
-  if (Array.isArray(expenseSettingsState?.employees)) {
+  if (includeExpenseSettings && Array.isArray(expenseSettingsState?.employees)) {
     expenseSettingsState.employees.forEach((row: any) => {
       if (row && row.employeeId) codes.push(row.employeeId);
     });
@@ -7895,19 +7914,28 @@ function getNextEmployeeNumberDetailsFromCache(): { next_employee_id: string; la
   return computeNextEmployeeNumberDetails(codes);
 }
 
-function getNextEmployeeNumberFromCache(): string {
-  return getNextEmployeeNumberDetailsFromCache().next_employee_id;
+function getNextEmployeeNumberFromCache(includeExpenseSettings = false): string {
+  return getNextEmployeeNumberDetailsFromCache(includeExpenseSettings).next_employee_id;
 }
 
 let empFormIdMode: 'auto' | 'manual' = 'auto';
 let empFormAutoNextId = 'EMP-001';
 let empFormLastExistingId = '';
 let empFormManualIdDraft = '';
+let empNextNumberRequestSeq = 0;
+
+function normalizeEmpCodeDigits(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .toLowerCase();
+}
 
 function findDuplicateEmployeeByCode(codeStr: string) {
-  const clean = String(codeStr || '').trim();
+  const clean = normalizeEmpCodeDigits(codeStr);
   if (!clean || !Array.isArray(currentEmployeesList)) return null;
-  return currentEmployeesList.find((emp: any) => String(emp?.employee_id || '').trim() === clean) || null;
+  return currentEmployeesList.find((emp: any) => normalizeEmpCodeDigits(emp?.employee_id || '') === clean) || null;
 }
 
 function updateEmpFormEmployeeIdHint() {
@@ -8010,7 +8038,7 @@ function handleEmpFormEmployeeIdInput(val: string) {
 
 window.addEmployeeSettingRow = function() {
   if (!Array.isArray(expenseSettingsState.employees)) expenseSettingsState.employees = [];
-  const nextEmployeeId = getNextEmployeeNumberFromCache();
+  const nextEmployeeId = getNextEmployeeNumberFromCache(true);
   expenseSettingsState.employees.push({ name: '', employeeId: nextEmployeeId, basicSalary: '' });
   saveExpenseSettingsData(expenseSettingsState);
   window.renderExpenseSettingsTables();
@@ -8174,14 +8202,16 @@ window.openModal = function(modalId) {
     if (empIdHint) empIdHint.style.display = 'block';
     const empIdInput = form?.querySelector('[name="employee_id"]') as HTMLInputElement | null;
     if (empIdInput) {
-      const cachedDetails = getNextEmployeeNumberDetailsFromCache();
+      const cachedDetails = getNextEmployeeNumberDetailsFromCache(false);
       empFormAutoNextId = cachedDetails.next_employee_id;
       empFormLastExistingId = cachedDetails.last_employee_id;
       empFormManualIdDraft = '';
       setEmpFormIdMode('auto', { focusInput: false });
+      const reqSeq = ++empNextNumberRequestSeq;
       fetch('/api/modules/employees/next-number', { cache: 'no-store' })
         .then((r) => (r.ok ? r.json() : null))
         .then((resData) => {
+          if (reqSeq !== empNextNumberRequestSeq) return;
           const serverNext = String(resData?.next_employee_id || '').trim();
           const serverLast = String(resData?.last_employee_id || '').trim();
           if (editingEmployeeId !== null) return;

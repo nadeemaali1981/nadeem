@@ -235,6 +235,7 @@ export function computeNextEmployeeNumberDetails(
       .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
       .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
 
+  const usedNormalized = new Set<string>();
   let bestNum = -1;
   let bestPrefix = '';
   let bestDigits = '';
@@ -244,10 +245,11 @@ export function computeNextEmployeeNumberDetails(
     const rawTrimmed = String(item ?? '').trim();
     const cleaned = normalizeDigits(rawTrimmed);
     if (!cleaned) continue;
+    usedNormalized.add(cleaned.toLowerCase());
     const match = cleaned.match(/^(.*?)(\d+)$/);
     if (!match) continue;
-    const numVal = parseInt(match[2], 10);
-    if (!Number.isFinite(numVal) || numVal < 0) continue;
+    const numVal = Number(match[2]);
+    if (!Number.isSafeInteger(numVal) || numVal < 0 || numVal >= Number.MAX_SAFE_INTEGER) continue;
     if (numVal > bestNum) {
       bestNum = numVal;
       bestPrefix = match[1];
@@ -257,17 +259,39 @@ export function computeNextEmployeeNumberDetails(
   }
 
   if (bestNum < 0) {
-    return { next_employee_id: defaultCode, last_employee_id: '' };
+    let fallbackCandidate = defaultCode;
+    const defMatch = normalizeDigits(defaultCode).match(/^(.*?)(\d+)$/);
+    if (defMatch) {
+      let defNum = Number(defMatch[2]);
+      const defPrefix = defMatch[1];
+      const defDigits = defMatch[2];
+      const defPadded = defDigits.length > 1 && defDigits.startsWith('0');
+      while (usedNormalized.has(fallbackCandidate.toLowerCase())) {
+        defNum += 1;
+        const formatted = defPadded ? String(defNum).padStart(defDigits.length, '0') : String(defNum);
+        fallbackCandidate = `${defPrefix}${formatted}`;
+      }
+    }
+    return { next_employee_id: fallbackCandidate, last_employee_id: '' };
   }
 
-  const nextNum = bestNum + 1;
+  let nextNum = bestNum + 1;
   const isZeroPadded = bestDigits.length > 1 && bestDigits.startsWith('0');
-  const nextDigits = isZeroPadded
-    ? String(nextNum).padStart(bestDigits.length, '0')
-    : String(nextNum);
+  const formatCode = (n: number) => {
+    const nextDigits = isZeroPadded
+      ? String(n).padStart(bestDigits.length, '0')
+      : String(n);
+    return `${bestPrefix}${nextDigits}`;
+  };
+
+  let candidate = formatCode(nextNum);
+  while (usedNormalized.has(candidate.toLowerCase())) {
+    nextNum += 1;
+    candidate = formatCode(nextNum);
+  }
 
   return {
-    next_employee_id: `${bestPrefix}${nextDigits}`,
+    next_employee_id: candidate,
     last_employee_id: bestRaw
   };
 }

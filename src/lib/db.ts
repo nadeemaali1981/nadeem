@@ -4953,6 +4953,27 @@ async function getNextEmployeeNumber(explicitBranchId = null) {
   return info.next_employee_id;
 }
 
+function normalizeEmployeeCodeForCompare(raw) {
+  return String(raw ?? '')
+    .trim()
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .toLowerCase();
+}
+
+async function findEmployeeWithCodeInBranch(branchId, code, excludeId = null) {
+  const targetNorm = normalizeEmployeeCodeForCompare(code);
+  if (!targetNorm) return null;
+  const rows = await all('SELECT id, name, employee_id FROM employees WHERE branch_id = ?', [branchId]);
+  for (const r of (rows || [])) {
+    if (excludeId !== null && Number(r.id) === Number(excludeId)) continue;
+    if (normalizeEmployeeCodeForCompare(r.employee_id) === targetNorm) {
+      return r;
+    }
+  }
+  return null;
+}
+
 async function createEmployee(data) {
   await initSchema();
   const branchId = await resolveBranchId();
@@ -4960,21 +4981,19 @@ async function createEmployee(data) {
   const requestedId = data.employee_id !== undefined && data.employee_id !== null
     ? String(data.employee_id).trim()
     : '';
+  const isAutoMode = idMode === 'auto' || (idMode !== 'manual' && !requestedId);
 
   let nextId = '';
   if (idMode === 'manual') {
     if (!requestedId) {
       throw new Error('يرجى إدخال الرقم الوظيفي يدوياً أو اختيار الإضافة التسلسلية');
     }
-    const existingWithCode = await get(
-      'SELECT id, name FROM employees WHERE branch_id = ? AND TRIM(employee_id) = ? LIMIT 1',
-      [branchId, requestedId]
-    );
+    const existingWithCode = await findEmployeeWithCodeInBranch(branchId, requestedId);
     if (existingWithCode) {
       throw new Error(`الرقم الوظيفي "${requestedId}" مستخدم مسبقاً للموظف (${existingWithCode.name || ''})، يرجى إدخال رقم آخر`);
     }
     nextId = requestedId;
-  } else if (idMode === 'auto' || !requestedId) {
+  } else if (isAutoMode) {
     nextId = await getNextEmployeeNumber(branchId);
   } else {
     nextId = await resolveUniqueCodeInBranch('employees', 'employee_id', requestedId, branchId, 'EMP');
@@ -4995,37 +5014,56 @@ async function createEmployee(data) {
   const socialSecurity = data.social_security_salary !== undefined && data.social_security_salary !== '' ? Number(data.social_security_salary) : 0;
   const extraAllowance = data.extra_allowance !== undefined && data.extra_allowance !== '' ? Number(data.extra_allowance) : 0;
 
-  const res = await run(
-    `INSERT INTO employees (
-      branch_id, employee_id, name, job_title, phone, salary, extra_allowance,
-      hire_date, current_year_start_date, official_hire_date,
-      daily_working_hours, monthly_working_hours, home_address, emergency_phone, employment_status,
-      termination_date, social_security_status,
-      overtime_purpose_hours, social_security_salary, notes
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      branchId,
-      nextId,
-      String(data.name || '').trim(),
-      data.job_title || 'موظف مبيعات',
-      String(data.phone || '').trim(),
-      Number(data.salary || 0),
-      extraAllowance,
-      hireDate,
-      currentYearDate,
-      officialHireDate,
-      dailyHours,
-      monthlyHours,
-      homeAddress,
-      emergencyPhone,
-      employmentStatus,
-      terminationDate,
-      socialSecurityStatus,
-      overtimePurpose,
-      socialSecurity,
-      data.notes || ''
-    ]
-  );
+  let res = null;
+  const maxAttempts = isAutoMode ? 5 : 1;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      res = await run(
+        `INSERT INTO employees (
+          branch_id, employee_id, name, job_title, phone, salary, extra_allowance,
+          hire_date, current_year_start_date, official_hire_date,
+          daily_working_hours, monthly_working_hours, home_address, emergency_phone, employment_status,
+          termination_date, social_security_status,
+          overtime_purpose_hours, social_security_salary, notes
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          branchId,
+          nextId,
+          String(data.name || '').trim(),
+          data.job_title || 'موظف مبيعات',
+          String(data.phone || '').trim(),
+          Number(data.salary || 0),
+          extraAllowance,
+          hireDate,
+          currentYearDate,
+          officialHireDate,
+          dailyHours,
+          monthlyHours,
+          homeAddress,
+          emergencyPhone,
+          employmentStatus,
+          terminationDate,
+          socialSecurityStatus,
+          overtimePurpose,
+          socialSecurity,
+          data.notes || ''
+        ]
+      );
+      break;
+    } catch (insertErr: any) {
+      const isUniqueViolation =
+        insertErr?.code === '23505' ||
+        String(insertErr?.message || '').toLowerCase().includes('uq_employees_branch_empid');
+      if (isAutoMode && isUniqueViolation && attempt < maxAttempts) {
+        nextId = await getNextEmployeeNumber(branchId);
+        continue;
+      }
+      if (isUniqueViolation) {
+        throw new Error(`الرقم الوظيفي "${nextId}" مستخدم مسبقاً في هذا الفرع، يرجى المحاولة مجدداً`);
+      }
+      throw insertErr;
+    }
+  }
   return {
     id: res.lastInsertRowid,
     branch_id: branchId,
@@ -5056,6 +5094,13 @@ async function updateEmployee(id, data) {
 
   const newName = String(data.name !== undefined ? data.name : existing.name).trim();
   const newEmpId = String(data.employee_id !== undefined ? data.employee_id : existing.employee_id).trim() || existing.employee_id;
+  const empBranchIdForCheck = Number(existing.branch_id || (await resolveBranchId()));
+  if (normalizeEmployeeCodeForCompare(newEmpId) !== normalizeEmployeeCodeForCompare(existing.employee_id)) {
+    const dupWithCode = await findEmployeeWithCodeInBranch(empBranchIdForCheck, newEmpId, Number(id));
+    if (dupWithCode) {
+      throw new Error(`الرقم الوظيفي "${newEmpId}" مستخدم مسبقاً للموظف (${dupWithCode.name || ''})، يرجى إدخال رقم آخر`);
+    }
+  }
   const newPhone = data.phone !== undefined ? String(data.phone).trim() : (existing.phone || '');
   const newSalary = data.salary !== undefined && data.salary !== '' ? Number(data.salary) : (data.salary === '' ? 0 : Number(existing.salary || 0));
   const newExtraAllowance = data.extra_allowance !== undefined && data.extra_allowance !== ''
@@ -5168,6 +5213,13 @@ async function updateEmployee(id, data) {
     await run(
       "UPDATE daily_sheet_items SET col1 = ? WHERE sheet_id IN (SELECT id FROM daily_sheets WHERE branch_id = ?) AND col1 = ? AND category IN ('employee_advance', 'employee_advances', 'employee_sale', 'employee_sales')",
       [newName, empBranchId, existing.name]
+    );
+  }
+  if (existing.employee_id && newEmpId && String(existing.employee_id).trim() !== newEmpId) {
+    const empBranchId = Number(existing.branch_id || (await resolveBranchId()));
+    await run(
+      "UPDATE daily_sheet_items SET col2 = ? WHERE sheet_id IN (SELECT id FROM daily_sheets WHERE branch_id = ?) AND TRIM(col2) = ? AND category IN ('employee_sale', 'employee_sales')",
+      [newEmpId, empBranchId, String(existing.employee_id).trim()]
     );
   }
 
