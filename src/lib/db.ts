@@ -3698,6 +3698,180 @@ async function updateSupplierInvoice(id, data) {
   };
 }
 
+function normalizeGoodsCostText(val) {
+  return String(val || '').replace(/\s+/g, ' ').trim();
+}
+
+function compareArabicAlpha(a, b) {
+  const sa = normalizeGoodsCostText(a);
+  const sb = normalizeGoodsCostText(b);
+  if (!sa && !sb) return 0;
+  if (!sa) return 1;
+  if (!sb) return -1;
+  return sa.localeCompare(sb, 'ar', { sensitivity: 'base', numeric: true });
+}
+
+async function getSupplierGoodsCostReport() {
+  await initSchema();
+  const branchId = await resolveBranchId();
+
+  const itemRows = await all(
+    `SELECT
+       sii.id,
+       sii.invoice_id,
+       si.supplier_id,
+       si.supplier_name,
+       si.invoice_date,
+       si.invoice_number,
+       sii.item_category,
+       sii.fabric_description,
+       sii.model_description,
+       sii.model_number,
+       sii.season,
+       sii.quantity,
+       sii.unit_price,
+       sii.line_total
+     FROM supplier_invoice_items sii
+     INNER JOIN supplier_invoices si ON si.id = sii.invoice_id
+     WHERE si.branch_id = ?
+     ORDER BY si.invoice_date DESC, si.id DESC, sii.sort_order ASC, sii.id ASC`,
+    [branchId]
+  );
+
+  const rawItems = [];
+  const groupsMap = new Map();
+  const allInvoiceIds = new Set();
+  const allSuppliers = new Set();
+  let totalQuantityAll = 0;
+  let totalCostAll = 0;
+
+  for (const r of itemRows) {
+    const itemCategory = normalizeGoodsCostText(r.item_category);
+    const fabricDesc = normalizeGoodsCostText(r.fabric_description);
+    const modelDesc = normalizeGoodsCostText(r.model_description);
+    const modelNum = normalizeGoodsCostText(r.model_number);
+    const season = normalizeGoodsCostText(r.season);
+    const supplierName = normalizeGoodsCostText(r.supplier_name);
+    const invoiceDate = String(r.invoice_date || '').trim();
+    const invoiceNumber = String(r.invoice_number || '').trim();
+    const invoiceId = Number(r.invoice_id);
+    const qty = Math.round((Number(r.quantity) || 0) * 100) / 100;
+    const unitPrice = roundSupplierMoney(r.unit_price);
+    const rawLineTotal = roundSupplierMoney(r.line_total);
+    const lineTotal = rawLineTotal > 0 ? rawLineTotal : roundSupplierMoney(qty * unitPrice);
+
+    const normalizedItem = {
+      id: Number(r.id),
+      invoice_id: invoiceId,
+      supplier_id: r.supplier_id ? Number(r.supplier_id) : null,
+      supplier_name: supplierName,
+      invoice_date: invoiceDate,
+      invoice_number: invoiceNumber,
+      item_category: itemCategory,
+      fabric_description: fabricDesc,
+      model_description: modelDesc,
+      model_number: modelNum,
+      season,
+      quantity: qty,
+      unit_price: unitPrice,
+      line_total: lineTotal
+    };
+    rawItems.push(normalizedItem);
+
+    if (invoiceId > 0) allInvoiceIds.add(invoiceId);
+    if (supplierName) allSuppliers.add(supplierName);
+    totalQuantityAll += qty;
+    totalCostAll += lineTotal;
+
+    // Group strictly by (item_category + fabric_description + model_description), excluding model_number & season
+    const key = `${itemCategory.toLowerCase()}|||${fabricDesc.toLowerCase()}|||${modelDesc.toLowerCase()}`;
+    let group = groupsMap.get(key);
+    if (!group) {
+      group = {
+        key,
+        item_category: itemCategory,
+        fabric_description: fabricDesc,
+        model_description: modelDesc,
+        total_quantity: 0,
+        total_cost: 0,
+        avg_unit_cost: 0,
+        min_unit_price: null,
+        max_unit_price: null,
+        invoice_ids: new Set(),
+        supplier_names: new Set(),
+        last_purchase_date: '',
+        lines_count: 0,
+        entries: []
+      };
+      groupsMap.set(key, group);
+    }
+
+    group.total_quantity += qty;
+    group.total_cost += lineTotal;
+    group.lines_count += 1;
+    if (invoiceId > 0) group.invoice_ids.add(invoiceId);
+    if (supplierName) group.supplier_names.add(supplierName);
+    if (invoiceDate && (!group.last_purchase_date || invoiceDate > group.last_purchase_date)) {
+      group.last_purchase_date = invoiceDate;
+    }
+    if (unitPrice > 0) {
+      if (group.min_unit_price === null || unitPrice < group.min_unit_price) group.min_unit_price = unitPrice;
+      if (group.max_unit_price === null || unitPrice > group.max_unit_price) group.max_unit_price = unitPrice;
+    }
+    group.entries.push(normalizedItem);
+  }
+
+  const rows = Array.from(groupsMap.values()).map((g) => {
+    const totalQty = Math.round(g.total_quantity * 100) / 100;
+    const totalCost = roundSupplierMoney(g.total_cost);
+    const avgUnitCost = totalQty > 0 ? Math.round((totalCost / totalQty) * 1000) / 1000 : 0;
+    const suppliers = Array.from(g.supplier_names).sort(compareArabicAlpha);
+    return {
+      key: g.key,
+      item_category: g.item_category,
+      fabric_description: g.fabric_description,
+      model_description: g.model_description,
+      total_quantity: totalQty,
+      total_cost: totalCost,
+      avg_unit_cost: avgUnitCost,
+      min_unit_price: g.min_unit_price ?? 0,
+      max_unit_price: g.max_unit_price ?? 0,
+      invoices_count: g.invoice_ids.size,
+      lines_count: g.lines_count,
+      suppliers,
+      last_purchase_date: g.last_purchase_date,
+      entries: g.entries
+    };
+  });
+
+  // Sort alphabetically in Arabic: الصنف -> وصف الخامة -> وصف الموديل
+  rows.sort((a, b) => {
+    const c1 = compareArabicAlpha(a.item_category, b.item_category);
+    if (c1 !== 0) return c1;
+    const c2 = compareArabicAlpha(a.fabric_description, b.fabric_description);
+    if (c2 !== 0) return c2;
+    return compareArabicAlpha(a.model_description, b.model_description);
+  });
+
+  const roundedQtyAll = Math.round(totalQuantityAll * 100) / 100;
+  const roundedCostAll = roundSupplierMoney(totalCostAll);
+  const overallAvg = roundedQtyAll > 0 ? Math.round((roundedCostAll / roundedQtyAll) * 1000) / 1000 : 0;
+
+  return {
+    rows,
+    raw_items: rawItems,
+    suppliers: Array.from(allSuppliers).sort(compareArabicAlpha),
+    summary: {
+      total_groups: rows.length,
+      total_invoices: allInvoiceIds.size,
+      total_lines: rawItems.length,
+      total_quantity: roundedQtyAll,
+      total_cost: roundedCostAll,
+      overall_avg_unit_cost: overallAvg
+    }
+  };
+}
+
 function sanitizeCatalogList(list) {
   if (!Array.isArray(list)) return [];
   const seen = new Set();
@@ -7161,6 +7335,7 @@ const db = {
   deleteSupplierInvoice,
   getSupplierInvoiceCatalog,
   saveSupplierInvoiceCatalog,
+  getSupplierGoodsCostReport,
   deleteSupplier,
   getEmployeesList,
   getAllEmployeeTransactions,

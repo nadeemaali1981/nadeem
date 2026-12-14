@@ -851,6 +851,13 @@ app.put('/api/modules/suppliers/:id', async (c) => {
     return c.json({ error: err.message || 'تعذر تحديث بيانات المورد' }, 400);
   }
 });
+app.get('/api/modules/suppliers/goods-cost', async (c) => {
+  try {
+    return c.json(await db.getSupplierGoodsCostReport());
+  } catch (err: any) {
+    return c.json({ error: err?.message || 'تعذر تحميل تقرير حساب تكلفة البضائع' }, 500);
+  }
+});
 app.get('/api/modules/suppliers/:id/statement', async (c) => {
   const id = parseInt(c.req.param('id'), 10);
   const name = c.req.query('name') || '';

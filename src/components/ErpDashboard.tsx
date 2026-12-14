@@ -6,6 +6,7 @@ import DailyJournalSection from './DailyJournalSection';
 import SalesModuleSection from './SalesModuleSection';
 import FinancialModulesSection from './FinancialModulesSection';
 import SoldItemsLedgerSection from './SoldItemsLedgerSection';
+import GoodsCostSection from './GoodsCostSection';
 import ChecksSection from './ChecksSection';
 import BanksSection from './BanksSection';
 import SettingsSection from './SettingsSection';
@@ -180,6 +181,7 @@ function ErpWorkspaceShell({ user }: { user: ClientErpUser }) {
         <FinancialModulesSection />
         <ChecksSection />
         <SoldItemsLedgerSection />
+        <GoodsCostSection />
         <BanksSection />
         <SettingsSection />
         <SystemCommandsSection />

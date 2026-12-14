@@ -2506,6 +2506,10 @@ async function openViewSupplierInvoiceModal(invoiceId: number) {
       closeModalSafe('modalAddSupplierInvoice');
       notifyToastSafe(isEdit ? 'تم تحديث الفاتورة وبنودها بنجاح' : 'تمت إضافة الفاتورة وترحيل قيمتها الإجمالية إلى حساب التاجر بنجاح');
       await reloadCurrentSupplierStatement();
+      const goodsCostEl = document.getElementById('tabGoodsCostView');
+      if (goodsCostEl && goodsCostEl.style.display !== 'none' && typeof (window as any).loadGoodsCostReport === 'function') {
+        (window as any).loadGoodsCostReport();
+      }
     } else {
       alert(result.error || 'حدث خطأ أثناء حفظ الفاتورة');
     }
@@ -7141,7 +7145,7 @@ window.switchTab = function(targetTab) {
     'tabDailyView', 'tabSalesView', 'tabExpensesView', 'tabSuppliersView',
     'tabEmployeesView', 'tabReceivablesView', 'tabChecksView', 'tabPartnersView',
     'tabInvestmentsView', 'tabImportsView', 'tabProfitLossView', 'tabAccountsView',
-    'tabSettingsView', 'tabSystemCommandsView', 'tabBanksView', 'tabSoldItemsLedgerView'
+    'tabSettingsView', 'tabSystemCommandsView', 'tabBanksView', 'tabSoldItemsLedgerView', 'tabGoodsCostView'
   ];
 
   const viewIdMap = {
@@ -7207,6 +7211,30 @@ window.switchTab = function(targetTab) {
   if (expEl) expEl.style.display = 'block';
   if (typeof loadExpensesTab === 'function') {
     loadExpensesTab();
+  }
+};
+
+(window as any).openGoodsCostPage = function() {
+  const suppEl = document.getElementById('tabSuppliersView');
+  const goodsEl = document.getElementById('tabGoodsCostView');
+  if (suppEl) suppEl.style.display = 'none';
+  if (goodsEl) goodsEl.style.display = 'block';
+  document.querySelectorAll('.nav-tab').forEach(t => {
+    if ((t as HTMLElement).dataset.tab === 'suppliers') t.classList.add('active');
+    else t.classList.remove('active');
+  });
+  if (typeof (window as any).loadGoodsCostReport === 'function') {
+    (window as any).loadGoodsCostReport();
+  }
+};
+
+(window as any).openSuppliersMainPage = function() {
+  const goodsEl = document.getElementById('tabGoodsCostView');
+  const suppEl = document.getElementById('tabSuppliersView');
+  if (goodsEl) goodsEl.style.display = 'none';
+  if (suppEl) suppEl.style.display = 'block';
+  if (typeof loadSuppliersTab === 'function') {
+    loadSuppliersTab();
   }
 };
 
