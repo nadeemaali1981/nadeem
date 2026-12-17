@@ -564,6 +564,108 @@ export async function changeOwnPassword(params: {
   return { token, user };
 }
 
+export async function changePasswordOnLogin(params: {
+  username: string;
+  currentPassword: string;
+  newPassword: string;
+  rememberMe?: boolean;
+  autoLogin?: boolean;
+}): Promise<{
+  success: boolean;
+  status: number;
+  error?: string;
+  token?: string;
+  user?: SafeErpUser;
+  loggedIn?: boolean;
+}> {
+  await ensureAuthSchema();
+  const uname = normalizeUsername(params.username);
+  const currentPwd = String(params.currentPassword || '');
+  const cleanNew = String(params.newPassword || '');
+
+  if (!uname || !currentPwd) {
+    return { success: false, status: 400, error: 'يرجى إدخال اسم المستخدم وكلمة المرور الحالية' };
+  }
+  if (cleanNew.length < 4) {
+    return { success: false, status: 400, error: 'كلمة المرور الجديدة يجب أن تكون 4 أحرف أو أرقام على الأقل' };
+  }
+  if (cleanNew === currentPwd) {
+    return { success: false, status: 400, error: 'يرجى اختيار كلمة مرور جديدة مختلفة عن كلمة المرور الحالية' };
+  }
+
+  const res = await pool.query(
+    `SELECT u.*, e.name AS employee_name, e.employee_id AS employee_code
+     FROM erp_users u
+     LEFT JOIN employees e ON e.id = u.employee_id
+     WHERE LOWER(u.username) = $1
+     LIMIT 1`,
+    [uname]
+  );
+  const row = res.rows[0];
+  if (!row || !verifyPassword(currentPwd, row.password_hash)) {
+    return { success: false, status: 401, error: 'اسم المستخدم أو كلمة المرور الحالية غير صحيحة' };
+  }
+
+  if (row.is_active === false) {
+    return { success: false, status: 403, error: 'هذا الحساب موقوف حالياً — يرجى مراجعة المدير العام' };
+  }
+
+  const nextVersion = Math.max(1, Number(row.session_version || 1)) + 1;
+  const shouldAutoLogin = params.autoLogin !== false;
+
+  if (shouldAutoLogin) {
+    await pool.query(
+      `UPDATE erp_users
+       SET password_hash = $1,
+           is_default_password = FALSE,
+           session_version = $2,
+           last_login_at = NOW(),
+           updated_at = NOW()
+       WHERE id = $3`,
+      [hashPassword(cleanNew), nextVersion, row.id]
+    );
+    row.last_login_at = new Date().toISOString();
+  } else {
+    await pool.query(
+      `UPDATE erp_users
+       SET password_hash = $1,
+           is_default_password = FALSE,
+           session_version = $2,
+           updated_at = NOW()
+       WHERE id = $3`,
+      [hashPassword(cleanNew), nextVersion, row.id]
+    );
+  }
+
+  invalidateUserCache(row.id);
+  row.is_default_password = false;
+  row.session_version = nextVersion;
+  const user = mapUserRow(row);
+
+  if (shouldAutoLogin) {
+    const token = signUserSessionToken(user.id, nextVersion, params.rememberMe !== false);
+    userSessionCache.set(user.id, {
+      user,
+      sessionVersion: nextVersion,
+      expiresAt: Date.now() + 2500
+    });
+    return {
+      success: true,
+      status: 200,
+      token,
+      user,
+      loggedIn: true
+    };
+  }
+
+  return {
+    success: true,
+    status: 200,
+    user,
+    loggedIn: false
+  };
+}
+
 export async function deleteErpUser(userId: number, actorUserId: number): Promise<{ success: boolean }> {
   await ensureAuthSchema();
   if (Number(userId) === Number(actorUserId)) {

@@ -57,6 +57,7 @@ function isPublicOrIndependentApiRoute(path: string, method: string, c: any): bo
   if (
     path === '/api/auth/public-info' ||
     path === '/api/auth/login' ||
+    path === '/api/auth/change-password-on-login' ||
     path === '/api/auth/logout' ||
     path === '/api/auth/me'
   ) {
@@ -333,6 +334,37 @@ app.post('/api/auth/login', async (c) => {
     return c.json({ success: true, user: res.user });
   } catch (err: any) {
     return c.json({ success: false, error: err?.message || 'تعذر تسجيل الدخول' }, 500);
+  }
+});
+
+app.post('/api/auth/change-password-on-login', async (c) => {
+  try {
+    const body = await c.req.json();
+    const rememberMe = body?.rememberMe !== false;
+    const autoLogin = body?.autoLogin !== false;
+    const res = await authDb.changePasswordOnLogin({
+      username: String(body?.username || ''),
+      currentPassword: String(body?.currentPassword || ''),
+      newPassword: String(body?.newPassword || ''),
+      rememberMe,
+      autoLogin
+    });
+    if (!res.success || !res.user) {
+      return c.json({ success: false, error: res.error || 'تعذر تغيير كلمة المرور' }, res.status as any);
+    }
+    if (res.loggedIn && res.token) {
+      c.header('Set-Cookie', buildAuthCookieHeader(c, res.token, rememberMe));
+    }
+    return c.json({
+      success: true,
+      loggedIn: Boolean(res.loggedIn),
+      user: res.loggedIn ? res.user : undefined,
+      message: res.loggedIn
+        ? 'تم تغيير كلمة المرور وتسجيل الدخول بنجاح'
+        : 'تم تغيير كلمة المرور بنجاح — يمكنك الآن تسجيل الدخول بكلمة المرور الجديدة'
+    });
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر تغيير كلمة المرور' }, 500);
   }
 });
 

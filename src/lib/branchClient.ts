@@ -172,7 +172,11 @@ export function installBranchFetchInterceptor(): void {
           nextInit = { ...(init || {}), headers };
         }
 
-        const isAuthEndpoint = urlStr.includes('/api/auth/login') || urlStr.includes('/api/auth/me') || urlStr.includes('/api/auth/public-info');
+        const isAuthEndpoint =
+          urlStr.includes('/api/auth/login') ||
+          urlStr.includes('/api/auth/change-password-on-login') ||
+          urlStr.includes('/api/auth/me') ||
+          urlStr.includes('/api/auth/public-info');
         const responsePromise = rawFetch(input, nextInit);
         if (!isAuthEndpoint) {
           responsePromise
