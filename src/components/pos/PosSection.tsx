@@ -4,8 +4,10 @@ import { BRANCH_CHANGED_EVENT } from '@/lib/branchClient';
 import { getPosText } from '@/lib/posI18n';
 import type {
   PosCustomer,
+  PosFrequentReturnAlert,
   PosLang,
   PosProduct,
+  PosQuickReorderLine,
   PosSale,
   PosSettings,
   PosSubTab,
@@ -13,6 +15,7 @@ import type {
 } from '@/lib/posTypes';
 import PosCheckoutTab from './PosCheckoutTab';
 import PosInventoryTab from './PosInventoryTab';
+import PosStocktakeTab from './PosStocktakeTab';
 import PosReturnsTab from './PosReturnsTab';
 import PosPurchasesTab from './PosPurchasesTab';
 import PosCustomersTab from './PosCustomersTab';
@@ -30,7 +33,8 @@ const DEFAULT_SETTINGS: PosSettings = {
   auto_sync_daily_journal: true,
   default_card_channel: 'sales_visa',
   store_phone: '',
-  store_address: ''
+  store_address: '',
+  popular_sizes: ['M', 'L', 'XL', '32', '34', '36', '48', '50']
 };
 
 function PosWorkspaceContent() {
@@ -48,6 +52,8 @@ function PosWorkspaceContent() {
   const [customers, setCustomers] = useState<PosCustomer[]>([]);
   const [suppliers, setSuppliers] = useState<PosSupplierOption[]>([]);
   const [recentSales, setRecentSales] = useState<PosSale[]>([]);
+  const [frequentReturnAlerts, setFrequentReturnAlerts] = useState<PosFrequentReturnAlert[]>([]);
+  const [pendingReorderLines, setPendingReorderLines] = useState<PosQuickReorderLine[]>([]);
 
   const [receiptSale, setReceiptSale] = useState<PosSale | null>(null);
   const [lastSale, setLastSale] = useState<PosSale | null>(null);
@@ -71,6 +77,7 @@ function PosWorkspaceContent() {
         setSuppliers(Array.isArray(data.suppliers) ? data.suppliers : []);
         const salesList = Array.isArray(data.recent_sales) ? data.recent_sales : [];
         setRecentSales(salesList);
+        setFrequentReturnAlerts(Array.isArray(data.frequent_return_alerts) ? data.frequent_return_alerts : []);
         if (salesList.length > 0 && !lastSale) {
           setLastSale(salesList[0]);
         }
@@ -126,10 +133,17 @@ function PosWorkspaceContent() {
     0
   );
 
+  const handleQuickReorder = (lines: PosQuickReorderLine[]) => {
+    if (!isManager || !lines || lines.length === 0) return;
+    setPendingReorderLines(lines);
+    setActiveSubTab('purchases');
+  };
+
   const subTabs: Array<{ key: PosSubTab; icon: string; label: string; badge?: number; managerOnly?: boolean }> = [
     { key: 'checkout', icon: '🖥️', label: t.tabCheckout },
     { key: 'inventory', icon: '👕', label: t.tabInventory, badge: lowStockAlertCount > 0 ? lowStockAlertCount : undefined },
-    { key: 'returns', icon: '🔄', label: t.tabReturns },
+    { key: 'stocktake', icon: '📋', label: t.tabStocktake, managerOnly: !isManager },
+    { key: 'returns', icon: '🔄', label: t.tabReturns, badge: frequentReturnAlerts.length > 0 ? frequentReturnAlerts.length : undefined },
     { key: 'purchases', icon: '🚚', label: t.tabPurchases, managerOnly: !isManager },
     { key: 'customers', icon: '👥', label: t.tabCustomers },
     { key: 'shift', icon: '🧾', label: t.tabShift },
@@ -294,11 +308,23 @@ function PosWorkspaceContent() {
           isManager={isManager}
           products={products}
           categories={categories}
+          settings={settings}
           companyName={companyName}
           currencySymbol={currencySymbol}
           onRefresh={loadBootstrap}
           onSeedDemo={handleSeedDemo}
+          onQuickReorder={handleQuickReorder}
           seeding={seeding}
+        />
+      )}
+
+      {activeSubTab === 'stocktake' && isManager && (
+        <PosStocktakeTab
+          lang={lang}
+          products={products}
+          categories={categories}
+          currencySymbol={currencySymbol}
+          onStockCommitted={loadBootstrap}
         />
       )}
 
@@ -307,6 +333,7 @@ function PosWorkspaceContent() {
           lang={lang}
           products={products}
           recentSales={recentSales}
+          frequentReturnAlerts={frequentReturnAlerts}
           settings={settings}
           currencySymbol={currencySymbol}
           onReturnProcessed={loadBootstrap}
@@ -321,6 +348,8 @@ function PosWorkspaceContent() {
           products={products}
           suppliers={suppliers}
           currencySymbol={currencySymbol}
+          prefillLines={pendingReorderLines}
+          onPrefillConsumed={() => setPendingReorderLines([])}
           onStockUpdated={loadBootstrap}
         />
       )}
@@ -357,6 +386,8 @@ function PosWorkspaceContent() {
           currencySymbol={currencySymbol}
           settings={settings}
           onSettingsSaved={(next) => setSettings(next)}
+          onQuickReorder={handleQuickReorder}
+          onGoLiveResetComplete={loadBootstrap}
         />
       )}
 

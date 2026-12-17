@@ -1,7 +1,8 @@
 'use client';
 import React, { useState, useMemo } from 'react';
-import type { PosLang, PosProduct, PosVariant } from '@/lib/posTypes';
+import type { PosLang, PosProduct, PosQuickReorderLine, PosSettings, PosVariant } from '@/lib/posTypes';
 import { getPosText } from '@/lib/posI18n';
+import { exportRowsToCsv, exportRowsToExcel } from '@/lib/posExport';
 import PosBarcodeLabelModal, { BarcodeLabelTarget } from './PosBarcodeLabelModal';
 
 interface PosInventoryTabProps {
@@ -9,10 +10,12 @@ interface PosInventoryTabProps {
   isManager: boolean;
   products: PosProduct[];
   categories: string[];
+  settings: PosSettings;
   companyName: string;
   currencySymbol: string;
   onRefresh: () => Promise<void>;
   onSeedDemo: () => Promise<void>;
+  onQuickReorder: (lines: PosQuickReorderLine[]) => void;
   seeding: boolean;
 }
 
@@ -50,18 +53,21 @@ export default function PosInventoryTab({
   isManager,
   products,
   categories,
+  settings,
   companyName,
   currencySymbol,
   onRefresh,
   onSeedDemo,
+  onQuickReorder,
   seeding
 }: PosInventoryTabProps) {
   const t = getPosText(lang);
   const isAr = lang === 'ar';
 
+  const [viewMode, setViewMode] = useState<'table' | 'matrix'>('matrix');
   const [search, setSearch] = useState('');
   const [catFilter, setCatFilter] = useState('all');
-  const [stockFilter, setStockFilter] = useState<'all' | 'low' | 'out'>('all');
+  const [stockFilter, setStockFilter] = useState<'all' | 'low' | 'out' | 'gap'>('all');
   const [selectedVariantIds, setSelectedVariantIds] = useState<Record<number, boolean>>({});
   const [barcodeModalItems, setBarcodeModalItems] = useState<BarcodeLabelTarget[]>([]);
 
@@ -87,6 +93,52 @@ export default function PosInventoryTab({
 
   const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
+  const popularSet = useMemo(
+    () => new Set((settings.popular_sizes || ['M', 'L', 'XL', '32', '34', '36', '48', '50']).map((s) => s.trim().toUpperCase())),
+    [settings.popular_sizes]
+  );
+
+  // Detect models where a popular size hit 0 while other variants of the same model still have stock
+  const popularGapAlerts = useMemo(() => {
+    const gaps: Array<{
+      product: PosProduct;
+      missingVariants: PosVariant[];
+      remainingStock: number;
+    }> = [];
+    for (const p of products) {
+      const totalStock = p.variants.reduce((acc, v) => acc + v.stock_qty, 0);
+      if (totalStock <= 0) continue;
+      const missingPopular = p.variants.filter(
+        (v) => v.stock_qty <= 0 && popularSet.has(String(v.size || '').trim().toUpperCase())
+      );
+      if (missingPopular.length > 0) {
+        gaps.push({ product: p, missingVariants: missingPopular, remainingStock: totalStock });
+      }
+    }
+    return gaps;
+  }, [products, popularSet]);
+
+  const popularGapProductIds = useMemo(() => new Set(popularGapAlerts.map((g) => g.product.id)), [popularGapAlerts]);
+
+  const lowAndGapReorderLines = useMemo<PosQuickReorderLine[]>(() => {
+    const lines: PosQuickReorderLine[] = [];
+    for (const p of products) {
+      for (const v of p.variants) {
+        const isPop = popularSet.has(String(v.size || '').trim().toUpperCase());
+        if (v.stock_qty <= v.min_stock_alert || (isPop && v.stock_qty <= 0)) {
+          const targetQty = Math.max(v.min_stock_alert * 3, isPop ? 8 : 5);
+          const suggested = Math.max(3, targetQty - Math.max(0, v.stock_qty));
+          lines.push({
+            variant_id: v.id,
+            quantity: suggested,
+            unit_cost: v.cost_price
+          });
+        }
+      }
+    }
+    return lines;
+  }, [products, popularSet]);
+
   const filteredProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
     return products.filter((p) => {
@@ -95,6 +147,9 @@ export default function PosInventoryTab({
         return false;
       }
       if (stockFilter === 'out' && !p.variants.some((v) => v.stock_qty <= 0)) {
+        return false;
+      }
+      if (stockFilter === 'gap' && !popularGapProductIds.has(p.id)) {
         return false;
       }
       if (!q) return true;
@@ -115,7 +170,35 @@ export default function PosInventoryTab({
           v.size.toLowerCase().includes(q)
       );
     });
-  }, [products, search, catFilter, stockFilter]);
+  }, [products, search, catFilter, stockFilter, popularGapProductIds]);
+
+  const handleExportInventory = (format: 'xlsx' | 'csv') => {
+    const rows: Record<string, any>[] = [];
+    for (const p of filteredProducts) {
+      for (const v of p.variants) {
+        const row: Record<string, any> = {
+          [isAr ? 'الموديل' : 'Model']: p.model_code,
+          [isAr ? 'المنتج' : 'Product']: p.name,
+          [isAr ? 'القسم' : 'Category']: p.category,
+          [isAr ? 'الماركة' : 'Brand']: p.brand,
+          [isAr ? 'اللون' : 'Color']: v.color,
+          [isAr ? 'المقاس' : 'Size']: v.size,
+          SKU: v.sku,
+          [isAr ? 'الباركود' : 'Barcode']: v.barcode,
+          [isAr ? 'سعر البيع' : 'Sale Price']: v.sale_price,
+          [isAr ? 'الكمية' : 'Stock Qty']: v.stock_qty,
+          [isAr ? 'حد التنبيه' : 'Min Alert']: v.min_stock_alert
+        };
+        if (isManager) {
+          row[isAr ? 'سعر التكلفة' : 'Cost Price'] = v.cost_price;
+          row[isAr ? 'قيمة المخزون بالتكلفة' : 'Cost Value'] = Math.round(v.cost_price * v.stock_qty * 100) / 100;
+        }
+        rows.push(row);
+      }
+    }
+    if (format === 'xlsx') exportRowsToExcel('pos-inventory', 'Inventory', rows);
+    else exportRowsToCsv('pos-inventory', rows);
+  };
 
   const openCreateModal = () => {
     setEditingId(null);
@@ -283,6 +366,32 @@ export default function PosInventoryTab({
             👕 {t.tabInventory} ({products.length})
           </div>
           <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+            {isManager && lowAndGapReorderLines.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                style={{ background: '#fff7ed', borderColor: '#fdba74', color: '#c2410c', fontWeight: 800 }}
+                onClick={() => onQuickReorder(lowAndGapReorderLines)}
+              >
+                🚚 {isAr ? `إعادة طلب النواقص (${lowAndGapReorderLines.length})` : `Quick Reorder (${lowAndGapReorderLines.length})`}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => handleExportInventory('xlsx')}
+              title="Export Excel"
+            >
+              📊 Excel
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => handleExportInventory('csv')}
+              title="Export CSV"
+            >
+              📄 CSV
+            </button>
             {selectedCount > 0 && (
               <button
                 type="button"
@@ -307,13 +416,48 @@ export default function PosInventoryTab({
         </div>
 
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+          {/* View Mode Toggle: Matrix vs Table */}
+          <div style={{ display: 'inline-flex', background: '#f1f5f9', borderRadius: '8px', padding: '2px', border: '1px solid #cbd5e1' }}>
+            <button
+              type="button"
+              onClick={() => setViewMode('matrix')}
+              style={{
+                padding: '5px 10px',
+                borderRadius: '6px',
+                border: 'none',
+                background: viewMode === 'matrix' ? '#2563eb' : 'transparent',
+                color: viewMode === 'matrix' ? '#fff' : '#334155',
+                fontWeight: 800,
+                fontSize: '0.78rem',
+                cursor: 'pointer'
+              }}
+            >
+              🧩 {isAr ? 'مصفوفة المقاسات والألوان' : 'Size-Color Matrix'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('table')}
+              style={{
+                padding: '5px 10px',
+                borderRadius: '6px',
+                border: 'none',
+                background: viewMode === 'table' ? '#2563eb' : 'transparent',
+                color: viewMode === 'table' ? '#fff' : '#334155',
+                fontWeight: 800,
+                fontSize: '0.78rem',
+                cursor: 'pointer'
+              }}
+            >
+              📋 {isAr ? 'جدول تفصيلي' : 'Detailed Table'}
+            </button>
+          </div>
           <input
             type="text"
             className="form-input"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder={t.searchPlaceholder}
-            style={{ flex: 1, minWidth: '220px', height: '36px' }}
+            style={{ flex: 1, minWidth: '200px', height: '36px' }}
           />
           <select
             className="form-input"
@@ -326,8 +470,8 @@ export default function PosInventoryTab({
               <option key={c} value={c}>{c}</option>
             ))}
           </select>
-          <div style={{ display: 'inline-flex', gap: '0.3rem' }}>
-            {(['all', 'low', 'out'] as const).map((sf) => (
+          <div style={{ display: 'inline-flex', gap: '0.3rem', flexWrap: 'wrap' }}>
+            {(['all', 'gap', 'low', 'out'] as const).map((sf) => (
               <button
                 key={sf}
                 type="button"
@@ -337,19 +481,77 @@ export default function PosInventoryTab({
                   padding: '0 10px',
                   borderRadius: '8px',
                   border: '1px solid',
-                  borderColor: stockFilter === sf ? '#2563eb' : '#cbd5e1',
-                  background: stockFilter === sf ? '#eff6ff' : '#fff',
-                  color: stockFilter === sf ? '#1d4ed8' : '#334155',
-                  fontWeight: 700,
-                  fontSize: '0.78rem',
+                  borderColor: stockFilter === sf ? '#2563eb' : sf === 'gap' && popularGapAlerts.length > 0 ? '#f97316' : '#cbd5e1',
+                  background: stockFilter === sf ? '#eff6ff' : sf === 'gap' && popularGapAlerts.length > 0 ? '#fff7ed' : '#fff',
+                  color: stockFilter === sf ? '#1d4ed8' : sf === 'gap' && popularGapAlerts.length > 0 ? '#c2410c' : '#334155',
+                  fontWeight: 800,
+                  fontSize: '0.77rem',
                   cursor: 'pointer'
                 }}
               >
-                {sf === 'all' ? (isAr ? 'الكل' : 'All') : sf === 'low' ? `⚠️ ${t.lowStock}` : `⛔ ${t.outOfStock}`}
+                {sf === 'all'
+                  ? isAr ? 'الكل' : 'All'
+                  : sf === 'gap'
+                    ? `🔥 ${isAr ? `نفاد مقاس شائع (${popularGapAlerts.length})` : `Popular Size Gap (${popularGapAlerts.length})`}`
+                    : sf === 'low'
+                      ? `⚠️ ${t.lowStock}`
+                      : `⛔ ${t.outOfStock}`}
               </button>
             ))}
           </div>
         </div>
+
+        {/* Popular Size Gap Alerts Banner */}
+        {popularGapAlerts.length > 0 && (
+          <div
+            style={{
+              marginTop: '0.65rem',
+              padding: '0.65rem 0.85rem',
+              background: '#fff7ed',
+              border: '1.5px solid #fb923c',
+              borderRadius: '10px',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '0.5rem'
+            }}
+          >
+            <div>
+              <div style={{ fontWeight: 900, fontSize: '0.86rem', color: '#9a3412' }}>
+                🔥 {isAr ? `تنبيه ذكي: نفاد مقاسات شائعة في ${popularGapAlerts.length} موديل رغم توفر باقي المقاسات!` : `Smart Alert: Popular sizes out of stock in ${popularGapAlerts.length} model(s)!`}
+              </div>
+              <div style={{ fontSize: '0.77rem', color: '#7c2d12', marginTop: '2px' }}>
+                {popularGapAlerts
+                  .slice(0, 4)
+                  .map(
+                    (g) =>
+                      `${g.product.name} (${g.missingVariants.map((mv) => `${mv.color}/${mv.size}`).join('، ')})`
+                  )
+                  .join(' • ')}
+              </div>
+            </div>
+            {isManager && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                style={{ background: '#ea580c', borderColor: '#c2410c', fontWeight: 800 }}
+                onClick={() => {
+                  const gapLines: PosQuickReorderLine[] = popularGapAlerts.flatMap((g) =>
+                    g.missingVariants.map((mv) => ({
+                      variant_id: mv.id,
+                      quantity: Math.max(6, mv.min_stock_alert * 3),
+                      unit_cost: mv.cost_price
+                    }))
+                  );
+                  onQuickReorder(gapLines);
+                }}
+              >
+                🚚 {isAr ? 'طلب المقاسات الناقصة فوراً من المورد' : 'Reorder Missing Sizes Now'}
+              </button>
+            )}
+          </div>
+        )}
 
         {msg && (
           <div
@@ -368,7 +570,163 @@ export default function PosInventoryTab({
         )}
       </div>
 
-      {/* Products & Variants Table */}
+      {/* SIZE-COLOR MATRIX VIEW */}
+      {viewMode === 'matrix' && (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '0.8rem' }}>
+          {filteredProducts.length === 0 ? (
+            <div className="card" style={{ padding: '2rem', textAlign: 'center', color: '#64748b' }}>
+              {t.noData}
+            </div>
+          ) : (
+            filteredProducts.map((p) => {
+              const colors = Array.from(new Set(p.variants.map((v) => v.color || '-')));
+              const sizes = Array.from(new Set(p.variants.map((v) => v.size || '-')));
+              const hasGap = popularGapProductIds.has(p.id);
+              const modelReorderLines: PosQuickReorderLine[] = p.variants
+                .filter((v) => v.stock_qty <= v.min_stock_alert)
+                .map((v) => ({
+                  variant_id: v.id,
+                  quantity: Math.max(4, v.min_stock_alert * 3 - v.stock_qty),
+                  unit_cost: v.cost_price
+                }));
+
+              return (
+                <div
+                  key={p.id}
+                  className="card"
+                  style={{
+                    padding: '0.8rem',
+                    marginBottom: 0,
+                    border: hasGap ? '1.5px solid #fb923c' : '1px solid #e2e8f0'
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem', marginBottom: '0.55rem' }}>
+                    <div>
+                      <div style={{ fontWeight: 900, fontSize: '0.92rem', color: '#0f172a' }}>
+                        {isAr ? p.name : p.name_en || p.name}{' '}
+                        {hasGap && (
+                          <span style={{ background: '#ffedd5', color: '#c2410c', fontSize: '0.7rem', padding: '2px 7px', borderRadius: '10px', fontWeight: 900 }}>
+                            🔥 {isAr ? 'المقاس الشائع نفد' : 'Popular Size Out'}
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ fontSize: '0.74rem', color: '#64748b' }}>
+                        {p.category} • {p.model_code} {p.brand ? `• ${p.brand}` : ''} • {isAr ? 'الإجمالي:' : 'Total:'} <b>{p.total_stock || 0}</b>
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: '0.3rem', flexWrap: 'wrap' }}>
+                      {isManager && modelReorderLines.length > 0 && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          style={{ fontSize: '0.72rem', padding: '2px 7px', background: '#fff7ed', borderColor: '#fdba74', color: '#c2410c', fontWeight: 800 }}
+                          onClick={() => onQuickReorder(modelReorderLines)}
+                        >
+                          🚚 {isAr ? 'إعادة طلب' : 'Reorder'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        style={{ fontSize: '0.72rem', padding: '2px 7px', color: '#0369a1' }}
+                        onClick={() =>
+                          setBarcodeModalItems(
+                            p.variants.map((v) => ({
+                              variant_id: v.id,
+                              product_name: isAr ? p.name : p.name_en || p.name,
+                              model_code: p.model_code,
+                              color: v.color,
+                              size: v.size,
+                              sku: v.sku,
+                              barcode: v.barcode,
+                              sale_price: v.sale_price,
+                              discount_percent: v.discount_percent,
+                              stock_qty: v.stock_qty
+                            }))
+                          )
+                        }
+                      >
+                        🏷️
+                      </button>
+                      {isManager && (
+                        <button type="button" className="btn btn-secondary btn-sm" style={{ fontSize: '0.72rem', padding: '2px 7px' }} onClick={() => openEditModal(p)}>
+                          ✏️
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="table-responsive">
+                    <table className="custom-table" style={{ fontSize: '0.8rem' }}>
+                      <thead>
+                        <tr>
+                          <th style={{ textAlign: 'center', background: '#f8fafc' }}>{t.color} \ {t.size}</th>
+                          {sizes.map((sz) => {
+                            const isPop = popularSet.has(sz.trim().toUpperCase());
+                            return (
+                              <th key={sz} style={{ textAlign: 'center', background: isPop ? '#eff6ff' : '#f8fafc', color: isPop ? '#1d4ed8' : '#334155' }}>
+                                {sz} {isPop ? '★' : ''}
+                              </th>
+                            );
+                          })}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {colors.map((clr) => (
+                          <tr key={clr}>
+                            <td style={{ fontWeight: 800, background: '#f8fafc', whiteSpace: 'nowrap' }}>{clr}</td>
+                            {sizes.map((sz) => {
+                              const v = p.variants.find((x) => (x.color || '-') === clr && (x.size || '-') === sz);
+                              if (!v) {
+                                return (
+                                  <td key={sz} style={{ textAlign: 'center', color: '#cbd5e1', background: '#fafafa' }}>
+                                    —
+                                  </td>
+                                );
+                              }
+                              const out = v.stock_qty <= 0;
+                              const low = !out && v.stock_qty <= v.min_stock_alert;
+                              const isPopOut = out && popularSet.has(sz.trim().toUpperCase());
+                              return (
+                                <td
+                                  key={sz}
+                                  onClick={() => {
+                                    if (isManager) {
+                                      setAdjustVariant({ ...v, product_name: p.name });
+                                      setAdjustMode('delta');
+                                      setAdjustQty('');
+                                      setAdjustNotes('');
+                                    }
+                                  }}
+                                  title={`${v.sku} | ${fmt(v.sale_price)} ${currencySymbol}${isManager ? ' (انقر للجرد السريع)' : ''}`}
+                                  style={{
+                                    textAlign: 'center',
+                                    fontWeight: 900,
+                                    cursor: isManager ? 'pointer' : 'default',
+                                    background: isPopOut ? '#fecaca' : out ? '#fee2e2' : low ? '#fef3c7' : '#dcfce7',
+                                    color: out ? '#991b1b' : low ? '#b45309' : '#15803d',
+                                    border: isPopOut ? '2px solid #dc2626' : undefined
+                                  }}
+                                >
+                                  <div>{v.stock_qty}</div>
+                                  <div style={{ fontSize: '0.67rem', fontWeight: 700, opacity: 0.85 }}>{fmt(v.sale_price)}</div>
+                                </td>
+                              );
+                            })}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {/* Products & Variants Detailed Table */}
+      {viewMode === 'table' && (
       <div className="card" style={{ padding: '0.85rem', marginBottom: 0 }}>
         <div className="table-responsive">
           <table className="custom-table">
@@ -519,6 +877,7 @@ export default function PosInventoryTab({
           </table>
         </div>
       </div>
+      )}
 
       {/* Add / Edit Product + Variants Modal */}
       {modalOpen && (

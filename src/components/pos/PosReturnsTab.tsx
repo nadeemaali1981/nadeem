@@ -2,6 +2,7 @@
 import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import type {
   PosCardChannel,
+  PosFrequentReturnAlert,
   PosLang,
   PosProduct,
   PosReturnRecord,
@@ -14,6 +15,7 @@ interface PosReturnsTabProps {
   lang: PosLang;
   products: PosProduct[];
   recentSales: PosSale[];
+  frequentReturnAlerts: PosFrequentReturnAlert[];
   settings: PosSettings;
   currencySymbol: string;
   onReturnProcessed: () => void;
@@ -32,6 +34,7 @@ export default function PosReturnsTab({
   lang,
   products,
   recentSales,
+  frequentReturnAlerts,
   settings,
   currencySymbol,
   onReturnProcessed,
@@ -258,6 +261,42 @@ export default function PosReturnsTab({
             }}
           >
             {msg.text}
+          </div>
+        )}
+
+        {/* Frequent Return/Exchange Anomaly Alert Banner */}
+        {frequentReturnAlerts.length > 0 && (
+          <div
+            style={{
+              marginTop: '0.65rem',
+              padding: '0.6rem 0.85rem',
+              background: '#fef2f2',
+              border: '1.5px solid #f87171',
+              borderRadius: '10px'
+            }}
+          >
+            <div style={{ fontWeight: 900, fontSize: '0.84rem', color: '#991b1b', marginBottom: '0.25rem' }}>
+              🚨 {isAr ? 'تنبيه استرجاع / تبديل متكرر لنفس الموديل (تحقق من القالب أو المقاس):' : 'Frequent Return/Exchange Alert (Check Fit/Sizing):'}
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem' }}>
+              {frequentReturnAlerts.slice(0, 5).map((al) => (
+                <span
+                  key={al.product_id}
+                  style={{
+                    background: '#fff',
+                    border: '1px solid #fecaca',
+                    borderRadius: '8px',
+                    padding: '3px 8px',
+                    fontSize: '0.76rem',
+                    fontWeight: 700,
+                    color: '#7f1d1d'
+                  }}
+                >
+                  {al.product_name} ({al.total_returned_qty} {isAr ? 'مرتجع' : 'ret'} • {al.return_rate_percent}%)
+                  {al.top_sizes_returned.length > 0 ? ` [${al.top_sizes_returned.join(', ')}]` : ''}
+                </span>
+              ))}
+            </div>
           </div>
         )}
       </div>

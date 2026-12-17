@@ -20,13 +20,14 @@ export function registerPosRoutes(app: Hono) {
       const isManager = canViewCostsAndAdminPos(user);
       const hideCost = !isManager;
 
-      const [products, customers, suppliersRaw, settings, companySettings, recentSales] = await Promise.all([
+      const [products, customers, suppliersRaw, settings, companySettings, recentSales, frequentReturnAlerts] = await Promise.all([
         posDb.getPosProducts({ hideCost }),
         posDb.getPosCustomers(),
         db.getSuppliersList().catch(() => []),
         posDb.getPosSettings(),
         db.getCompanySettings().catch(() => ({ company_name: 'نديم للحسابات', currency_symbol: 'د.أ' })),
-        posDb.getPosSalesList({ limit: 15, hideCost })
+        posDb.getPosSalesList({ limit: 15, hideCost }),
+        posDb.getFrequentReturnAlerts().catch(() => [])
       ]);
 
       const categories = Array.from(
@@ -48,7 +49,8 @@ export function registerPosRoutes(app: Hono) {
         products,
         customers,
         suppliers,
-        recent_sales: recentSales
+        recent_sales: recentSales,
+        frequent_return_alerts: frequentReturnAlerts
       });
     } catch (err: any) {
       return c.json({ success: false, error: err?.message || 'تعذر تحميل بيانات نظام نقاط البيع' }, 500);
@@ -467,6 +469,98 @@ export function registerPosRoutes(app: Hono) {
       return c.json({ success: true, closing }, 201);
     } catch (err: any) {
       return c.json({ success: false, error: err?.message || 'تعذر حفظ إغلاق الشفت' }, 400);
+    }
+  });
+
+  // 12. Physical Stocktake / Inventory Audit (Manager-Only)
+  app.get('/api/pos/stocktakes', async (c) => {
+    try {
+      const user = c.get('erpUser');
+      if (!canViewCostsAndAdminPos(user)) {
+        return c.json({ success: false, forbidden: true, error: '⛔ جلسات جرد المخزون متاحة للإدارة فقط' }, 403);
+      }
+      const sessions = await posDb.listPosStocktakes(30);
+      return c.json({ success: true, sessions });
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || 'تعذر جلب جلسات الجرد' }, 500);
+    }
+  });
+
+  app.get('/api/pos/stocktakes/:id', async (c) => {
+    try {
+      const user = c.get('erpUser');
+      if (!canViewCostsAndAdminPos(user)) {
+        return c.json({ success: false, forbidden: true, error: '⛔ جلسات جرد المخزون متاحة للإدارة فقط' }, 403);
+      }
+      const id = parseInt(c.req.param('id'), 10);
+      const session = await posDb.getPosStocktakeById(id);
+      if (!session) return c.json({ success: false, error: 'جلسة الجرد غير موجودة' }, 404);
+      return c.json({ success: true, session });
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || 'تعذر جلب تفاصيل الجرد' }, 500);
+    }
+  });
+
+  app.post('/api/pos/stocktakes', async (c) => {
+    try {
+      const user = c.get('erpUser');
+      if (!canViewCostsAndAdminPos(user)) {
+        return c.json({ success: false, forbidden: true, error: '⛔ بدء جلسة جرد متاح للإدارة فقط' }, 403);
+      }
+      const body = await c.req.json();
+      const session = await posDb.createPosStocktakeSession(body || {}, user?.full_name || user?.username || 'المدير');
+      return c.json({ success: true, session }, 201);
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || 'تعذر بدء جلسة الجرد' }, 400);
+    }
+  });
+
+  app.put('/api/pos/stocktakes/:id/items', async (c) => {
+    try {
+      const user = c.get('erpUser');
+      if (!canViewCostsAndAdminPos(user)) {
+        return c.json({ success: false, forbidden: true, error: '⛔ تعديل الجرد متاح للإدارة فقط' }, 403);
+      }
+      const id = parseInt(c.req.param('id'), 10);
+      const body = await c.req.json();
+      const session = await posDb.updatePosStocktakeItems(id, Array.isArray(body?.items) ? body.items : [], body?.reason);
+      return c.json({ success: true, session });
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || 'تعذر حفظ الجرد' }, 400);
+    }
+  });
+
+  app.post('/api/pos/stocktakes/:id/commit', async (c) => {
+    try {
+      const user = c.get('erpUser');
+      if (!canViewCostsAndAdminPos(user)) {
+        return c.json({ success: false, forbidden: true, error: '⛔ اعتماد الجرد متاح للإدارة فقط' }, 403);
+      }
+      const id = parseInt(c.req.param('id'), 10);
+      const body = await c.req.json().catch(() => ({}));
+      const session = await posDb.commitPosStocktakeSession(
+        id,
+        body?.reason || 'تسوية جرد فعلي',
+        user?.full_name || user?.username || 'المدير'
+      );
+      return c.json({ success: true, session });
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || 'تعذر اعتماد الجرد' }, 400);
+    }
+  });
+
+  // 13. Clean Reset for Go-Live (Strict Manager/Owner Guard + Double Confirmation)
+  app.post('/api/pos/reset-go-live', async (c) => {
+    try {
+      const user = c.get('erpUser');
+      if (!canViewCostsAndAdminPos(user)) {
+        return c.json({ success: false, forbidden: true, error: '⛔ تصفير بيانات التجربة متاح للإدارة/المالك فقط' }, 403);
+      }
+      const body = await c.req.json();
+      const result = await posDb.resetPosForGoLive(body || {});
+      return c.json({ success: true, ...result });
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || 'تعذر تنفيذ التصفير' }, 400);
     }
   });
 }

@@ -3,6 +3,7 @@ export type PosLang = 'ar' | 'en';
 export type PosSubTab =
   | 'checkout'
   | 'inventory'
+  | 'stocktake'
   | 'returns'
   | 'purchases'
   | 'customers'
@@ -231,6 +232,7 @@ export interface PosSettings {
   default_card_channel: PosCardChannel;
   store_phone: string;
   store_address: string;
+  popular_sizes: string[];
 }
 
 export interface PosDashboardData {
@@ -265,6 +267,7 @@ export interface PosDashboardData {
   top_colors: Array<{ color: string; qty_sold: number; revenue: number }>;
   daily_trend: Array<{ sale_date: string; sales: number; invoices: number; profit: number | null }>;
   low_stock_variants: PosVariant[];
+  frequent_return_alerts?: PosFrequentReturnAlert[];
   inventory_summary: {
     total_products: number;
     total_variants: number;
@@ -391,4 +394,62 @@ export interface PosShiftClosingRecord {
   items_sold: number;
   notes: string;
   created_at: string;
+}
+
+export interface PosQuickReorderLine {
+  variant_id: number;
+  quantity: number;
+  unit_cost: number;
+}
+
+export interface PosFrequentReturnAlert {
+  product_id: number;
+  product_name: string;
+  model_code: string;
+  category: string;
+  total_sold_qty: number;
+  total_returned_qty: number;
+  return_events_count: number;
+  return_rate_percent: number;
+  top_sizes_returned: string[];
+  top_reasons: string[];
+}
+
+export interface PosStocktakeItem {
+  id: number;
+  session_id: number;
+  variant_id: number;
+  product_id: number;
+  product_name: string;
+  model_code?: string;
+  sku: string;
+  barcode: string;
+  color: string;
+  size: string;
+  system_qty: number;
+  counted_qty: number;
+  variance_qty: number;
+  unit_cost: number;
+  reason: string;
+}
+
+export interface PosStocktakeSession {
+  id: number;
+  branch_id: number;
+  session_code: string;
+  scope_category: string;
+  scope_color: string;
+  status: 'draft' | 'committed';
+  total_variants: number;
+  matched_count: number;
+  shortage_count: number;
+  overage_count: number;
+  total_variance_qty: number;
+  total_variance_cost: number;
+  reason: string;
+  created_by: string;
+  committed_by: string;
+  created_at: string;
+  committed_at: string | null;
+  items?: PosStocktakeItem[];
 }

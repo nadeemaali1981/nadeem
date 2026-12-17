@@ -3,6 +3,7 @@ import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import type {
   PosLang,
   PosProduct,
+  PosQuickReorderLine,
   PosStockMovement,
   PosSupplierOption
 } from '@/lib/posTypes';
@@ -14,6 +15,8 @@ interface PosPurchasesTabProps {
   products: PosProduct[];
   suppliers: PosSupplierOption[];
   currencySymbol: string;
+  prefillLines?: PosQuickReorderLine[];
+  onPrefillConsumed?: () => void;
   onStockUpdated: () => Promise<void>;
 }
 
@@ -27,6 +30,8 @@ export default function PosPurchasesTab({
   products,
   suppliers,
   currencySymbol,
+  prefillLines,
+  onPrefillConsumed,
   onStockUpdated
 }: PosPurchasesTabProps) {
   const t = getPosText(lang);
@@ -79,6 +84,25 @@ export default function PosPurchasesTab({
   useEffect(() => {
     loadMovements();
   }, [loadMovements]);
+
+  useEffect(() => {
+    if (prefillLines && prefillLines.length > 0) {
+      setPurchaseLines(
+        prefillLines.map((l) => ({
+          variant_id: String(l.variant_id),
+          quantity: String(l.quantity),
+          unit_cost: String(l.unit_cost)
+        }))
+      );
+      setMsg({
+        type: 'ok',
+        text: isAr
+          ? `🚚 تم تحميل ${prefillLines.length} صنف/متغير ناقص تلقائياً مع الكميات المقترحة — اختر المورد ثم اضغط استلام البضاعة`
+          : `🚚 Pre-filled ${prefillLines.length} low-stock variant(s) with suggested reorder quantities`
+      });
+      onPrefillConsumed?.();
+    }
+  }, [prefillLines, isAr, onPrefillConsumed]);
 
   const totalPurchaseCost = useMemo(() => {
     return purchaseLines.reduce((acc, l) => {

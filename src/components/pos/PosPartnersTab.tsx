@@ -2,6 +2,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import type { PosLang, PosProfitPartner, PosProfitShareReport } from '@/lib/posTypes';
 import { getPosText } from '@/lib/posI18n';
+import { exportRowsToCsv, exportRowsToExcel } from '@/lib/posExport';
 
 interface PosPartnersTabProps {
   lang: PosLang;
@@ -195,6 +196,49 @@ export default function PosPartnersTab({ lang, currencySymbol }: PosPartnersTabP
     if (res.ok) await loadReport();
   };
 
+  const handleExportPartners = (format: 'xlsx' | 'csv') => {
+    if (!report) return;
+    const rows: Record<string, any>[] = [
+      {
+        [isAr ? 'البند / الشريك' : 'Item / Partner']: isAr ? 'صافي المبيعات (بعد المرتجع والتبديل)' : 'Net Sales',
+        [isAr ? 'النسبة %' : 'Share %']: '',
+        [isAr ? 'المبلغ / المستحق' : 'Amount / Entitlement']: report.net_sales,
+        [isAr ? 'المدفوع' : 'Paid']: '',
+        [isAr ? 'المتبقي' : 'Remaining']: ''
+      },
+      {
+        [isAr ? 'البند / الشريك' : 'Item / Partner']: isAr ? 'تكلفة البضاعة المباعة الصافية' : 'Net COGS',
+        [isAr ? 'النسبة %' : 'Share %']: '',
+        [isAr ? 'المبلغ / المستحق' : 'Amount / Entitlement']: -report.net_cogs,
+        [isAr ? 'المدفوع' : 'Paid']: '',
+        [isAr ? 'المتبقي' : 'Remaining']: ''
+      },
+      {
+        [isAr ? 'البند / الشريك' : 'Item / Partner']: isAr ? 'إجمالي المصاريف التشغيلية' : 'Operating Expenses',
+        [isAr ? 'النسبة %' : 'Share %']: '',
+        [isAr ? 'المبلغ / المستحق' : 'Amount / Entitlement']: -report.total_operating_expenses,
+        [isAr ? 'المدفوع' : 'Paid']: '',
+        [isAr ? 'المتبقي' : 'Remaining']: ''
+      },
+      {
+        [isAr ? 'البند / الشريك' : 'Item / Partner']: isAr ? 'صافي الربح الحقيقي للفترة' : 'True Net Profit',
+        [isAr ? 'النسبة %' : 'Share %']: '100%',
+        [isAr ? 'المبلغ / المستحق' : 'Amount / Entitlement']: report.true_net_profit,
+        [isAr ? 'المدفوع' : 'Paid']: '',
+        [isAr ? 'المتبقي' : 'Remaining']: ''
+      },
+      ...report.partners.map((p) => ({
+        [isAr ? 'البند / الشريك' : 'Item / Partner']: `${isAr ? 'شريك:' : 'Partner:'} ${p.name}`,
+        [isAr ? 'النسبة %' : 'Share %']: `${p.profit_share_percent}%`,
+        [isAr ? 'المبلغ / المستحق' : 'Amount / Entitlement']: p.period_entitlement,
+        [isAr ? 'المدفوع' : 'Paid']: p.period_paid,
+        [isAr ? 'المتبقي' : 'Remaining']: p.period_remaining
+      }))
+    ];
+    if (format === 'xlsx') exportRowsToExcel(`pos-profit-partners-${fromDate}-to-${toDate}`, 'ProfitShares', rows);
+    else exportRowsToCsv(`pos-profit-partners-${fromDate}-to-${toDate}`, rows);
+  };
+
   return (
     <div style={{ display: 'grid', gap: '0.85rem' }}>
       {/* Header & Period Filter */}
@@ -216,6 +260,12 @@ export default function PosPartnersTab({ lang, currencySymbol }: PosPartnersTabP
             <input type="date" className="form-input" value={toDate} onChange={(e) => setToDate(e.target.value)} style={{ height: '34px' }} />
             <button type="button" className="btn btn-primary btn-sm" onClick={loadReport} disabled={loading}>
               🔄 {loading ? t.processing : isAr ? 'احتساب الأرباح' : 'Recalculate'}
+            </button>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleExportPartners('xlsx')}>
+              📊 Excel
+            </button>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleExportPartners('csv')}>
+              📄 CSV
             </button>
           </div>
         </div>

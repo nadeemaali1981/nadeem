@@ -4,6 +4,7 @@ import { getAmmanDateString } from './ammanTime';
 import type {
   PosCardChannel,
   PosDashboardData,
+  PosFrequentReturnAlert,
   PosPartnerPayout,
   PosProduct,
   PosProfitPartner,
@@ -15,6 +16,8 @@ import type {
   PosShiftClosingRecord,
   PosShiftSummary,
   PosStockMovement,
+  PosStocktakeItem,
+  PosStocktakeSession,
   PosVariant
 } from './posTypes';
 
@@ -36,7 +39,8 @@ export const DEFAULT_POS_SETTINGS: PosSettings = {
   auto_sync_daily_journal: true,
   default_card_channel: 'sales_visa',
   store_phone: '',
-  store_address: ''
+  store_address: '',
+  popular_sizes: ['M', 'L', 'XL', '32', '34', '36', '48', '50']
 };
 
 function round2(n: any): number {
@@ -300,6 +304,46 @@ export async function initPosSchema(): Promise<void> {
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
       CREATE INDEX IF NOT EXISTS idx_pos_shift_closings_branch ON pos_shift_closings(branch_id, shift_date DESC);
+
+      CREATE TABLE IF NOT EXISTS pos_stocktake_sessions (
+        id SERIAL PRIMARY KEY,
+        branch_id INTEGER NOT NULL REFERENCES branches(id),
+        session_code TEXT NOT NULL,
+        scope_category TEXT DEFAULT 'all',
+        scope_color TEXT DEFAULT 'all',
+        status TEXT NOT NULL DEFAULT 'draft',
+        total_variants INTEGER DEFAULT 0,
+        matched_count INTEGER DEFAULT 0,
+        shortage_count INTEGER DEFAULT 0,
+        overage_count INTEGER DEFAULT 0,
+        total_variance_qty INTEGER DEFAULT 0,
+        total_variance_cost NUMERIC DEFAULT 0,
+        reason TEXT DEFAULT '',
+        created_by TEXT DEFAULT '',
+        committed_by TEXT DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        committed_at TIMESTAMP NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pos_stocktake_branch ON pos_stocktake_sessions(branch_id, created_at DESC);
+
+      CREATE TABLE IF NOT EXISTS pos_stocktake_items (
+        id SERIAL PRIMARY KEY,
+        session_id INTEGER NOT NULL REFERENCES pos_stocktake_sessions(id) ON DELETE CASCADE,
+        variant_id INTEGER NOT NULL,
+        product_id INTEGER NOT NULL,
+        product_name TEXT NOT NULL,
+        model_code TEXT DEFAULT '',
+        sku TEXT DEFAULT '',
+        barcode TEXT DEFAULT '',
+        color TEXT DEFAULT '',
+        size TEXT DEFAULT '',
+        system_qty INTEGER NOT NULL DEFAULT 0,
+        counted_qty INTEGER NOT NULL DEFAULT 0,
+        variance_qty INTEGER NOT NULL DEFAULT 0,
+        unit_cost NUMERIC DEFAULT 0,
+        reason TEXT DEFAULT ''
+      );
+      CREATE INDEX IF NOT EXISTS idx_pos_stocktake_items_session ON pos_stocktake_items(session_id);
     `);
     posSchemaReady = true;
   })();
@@ -325,12 +369,16 @@ export async function getPosSettings(explicitBranchId?: number | null): Promise<
   if (!fallback?.setting_value) return { ...DEFAULT_POS_SETTINGS };
   try {
     const parsed = JSON.parse(fallback.setting_value);
+    const popSizes = Array.isArray(parsed?.popular_sizes)
+      ? parsed.popular_sizes.map((s: any) => String(s || '').trim()).filter(Boolean)
+      : DEFAULT_POS_SETTINGS.popular_sizes;
     return {
       ...DEFAULT_POS_SETTINGS,
       ...parsed,
       default_tax_rate: Math.max(0, Math.min(100, Number(parsed?.default_tax_rate) || 0)),
       auto_sync_daily_journal: parsed?.auto_sync_daily_journal !== false,
-      default_card_channel: sanitizeCardChannel(parsed?.default_card_channel)
+      default_card_channel: sanitizeCardChannel(parsed?.default_card_channel),
+      popular_sizes: popSizes.length > 0 ? popSizes : DEFAULT_POS_SETTINGS.popular_sizes
     };
   } catch {
     return { ...DEFAULT_POS_SETTINGS };
@@ -354,7 +402,10 @@ export async function savePosSettings(payload: Partial<PosSettings>): Promise<Po
         : current.auto_sync_daily_journal,
     default_card_channel: sanitizeCardChannel(payload?.default_card_channel ?? current.default_card_channel),
     store_phone: String(payload?.store_phone ?? current.store_phone).trim(),
-    store_address: String(payload?.store_address ?? current.store_address).trim()
+    store_address: String(payload?.store_address ?? current.store_address).trim(),
+    popular_sizes: Array.isArray(payload?.popular_sizes)
+      ? payload.popular_sizes.map((s: any) => String(s || '').trim()).filter(Boolean)
+      : current.popular_sizes
   };
   const key = `pos_settings_branch_${branchId}`;
   await pool.query(
@@ -1971,6 +2022,8 @@ export async function getPosDashboard(options?: {
   const periodProfit = round2(pd.profit);
   const marginPct = periodSales > 0 ? round2((periodProfit / periodSales) * 100) : 0;
 
+  const frequentReturnAlerts = await getFrequentReturnAlerts();
+
   return {
     period: { from, to },
     today_sales: round2(td.sales),
@@ -2016,6 +2069,7 @@ export async function getPosDashboard(options?: {
       profit: hideCost ? null : round2(r.profit)
     })),
     low_stock_variants: lowStockRes.rows.map((r: any) => mapVariantRow(r, hideCost)),
+    frequent_return_alerts: frequentReturnAlerts,
     inventory_summary: {
       total_products: Math.trunc(Number(inv.total_products || 0)),
       total_variants: Math.trunc(Number(inv.total_variants || 0)),
@@ -2730,4 +2784,477 @@ export async function seedPosSampleData(actorName = 'النظام'): Promise<{
     customers_created: customersCreated,
     removed_legacy_women_items: removedLegacyWomen
   };
+}
+
+
+// =========================================================================
+// FREQUENT RETURN / EXCHANGE ANOMALY ALERTS (Detect Fit/Sizing Defects Early)
+// =========================================================================
+export async function getFrequentReturnAlerts(): Promise<PosFrequentReturnAlert[]> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+
+  const [soldRes, retRes] = await Promise.all([
+    pool.query(
+      `SELECT
+         si.product_id,
+         MAX(si.product_name) AS product_name,
+         MAX(si.model_code) AS model_code,
+         COALESCE(MAX(p.category), 'عام') AS category,
+         COALESCE(SUM(si.quantity), 0)::int AS total_sold_qty,
+         COALESCE(SUM(si.returned_qty), 0)::int AS total_returned_qty
+       FROM pos_sale_items si
+       INNER JOIN pos_sales s ON s.id = si.sale_id
+       LEFT JOIN pos_products p ON p.id = si.product_id
+       WHERE s.branch_id = $1
+       GROUP BY si.product_id
+       HAVING COALESCE(SUM(si.returned_qty), 0) >= 2`,
+      [branchId]
+    ),
+    pool.query(
+      `SELECT items_json, reason FROM pos_returns WHERE branch_id = $1 ORDER BY id DESC LIMIT 200`,
+      [branchId]
+    )
+  ]);
+
+  const eventsByProd = new Map<number, { events: number; sizes: Map<string, number>; reasons: Map<string, number> }>();
+  for (const row of retRes.rows) {
+    try {
+      const parsed = JSON.parse(row.items_json || '{}');
+      const rItems = Array.isArray(parsed?.returned_items) ? parsed.returned_items : [];
+      const seenProdsInEvent = new Set<number>();
+      for (const it of rItems) {
+        const pid = Number(it.product_id || 0);
+        if (!pid) continue;
+        if (!eventsByProd.has(pid)) {
+          eventsByProd.set(pid, { events: 0, sizes: new Map(), reasons: new Map() });
+        }
+        const entry = eventsByProd.get(pid)!;
+        if (!seenProdsInEvent.has(pid)) {
+          entry.events++;
+          seenProdsInEvent.add(pid);
+        }
+        const sz = String(it.size || '').trim();
+        if (sz) entry.sizes.set(sz, (entry.sizes.get(sz) || 0) + Number(it.quantity || 1));
+        const rsn = String(row.reason || '').trim();
+        if (rsn) entry.reasons.set(rsn, (entry.reasons.get(rsn) || 0) + 1);
+      }
+    } catch {}
+  }
+
+  return soldRes.rows
+    .map((r: any) => {
+      const pid = Number(r.product_id);
+      const sold = Math.max(1, Math.trunc(Number(r.total_sold_qty || 0)));
+      const ret = Math.trunc(Number(r.total_returned_qty || 0));
+      const meta = eventsByProd.get(pid);
+      const topSizes = meta
+        ? Array.from(meta.sizes.entries()).sort((a, b) => b[1] - a[1]).slice(0, 3).map((x) => x[0])
+        : [];
+      const topReasons = meta
+        ? Array.from(meta.reasons.entries()).sort((a, b) => b[1] - a[1]).slice(0, 2).map((x) => x[0])
+        : [];
+      return {
+        product_id: pid,
+        product_name: String(r.product_name || ''),
+        model_code: String(r.model_code || ''),
+        category: String(r.category || ''),
+        total_sold_qty: sold,
+        total_returned_qty: ret,
+        return_events_count: meta?.events || ret,
+        return_rate_percent: round2((ret / sold) * 100),
+        top_sizes_returned: topSizes,
+        top_reasons: topReasons
+      };
+    })
+    .filter((a) => a.total_returned_qty >= 2 || a.return_rate_percent >= 20)
+    .sort((a, b) => b.total_returned_qty - a.total_returned_qty);
+}
+
+// =========================================================================
+// PHYSICAL STOCKTAKE / INVENTORY AUDIT (Non-Blocking Partial or Full Audit)
+// =========================================================================
+export async function listPosStocktakes(limit = 30): Promise<PosStocktakeSession[]> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const res = await pool.query(
+    'SELECT * FROM pos_stocktake_sessions WHERE branch_id = $1 ORDER BY id DESC LIMIT $2',
+    [branchId, limit]
+  );
+  return res.rows.map(mapStocktakeRow);
+}
+
+function mapStocktakeRow(r: any): PosStocktakeSession {
+  return {
+    id: Number(r.id),
+    branch_id: Number(r.branch_id),
+    session_code: String(r.session_code || ''),
+    scope_category: String(r.scope_category || 'all'),
+    scope_color: String(r.scope_color || 'all'),
+    status: r.status === 'committed' ? 'committed' : 'draft',
+    total_variants: Math.trunc(Number(r.total_variants || 0)),
+    matched_count: Math.trunc(Number(r.matched_count || 0)),
+    shortage_count: Math.trunc(Number(r.shortage_count || 0)),
+    overage_count: Math.trunc(Number(r.overage_count || 0)),
+    total_variance_qty: Math.trunc(Number(r.total_variance_qty || 0)),
+    total_variance_cost: round2(r.total_variance_cost),
+    reason: String(r.reason || ''),
+    created_by: String(r.created_by || ''),
+    committed_by: String(r.committed_by || ''),
+    created_at: r.created_at,
+    committed_at: r.committed_at || null
+  };
+}
+
+export async function getPosStocktakeById(sessionId: number): Promise<PosStocktakeSession | null> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const sRes = await pool.query(
+    'SELECT * FROM pos_stocktake_sessions WHERE id = $1 AND branch_id = $2',
+    [sessionId, branchId]
+  );
+  if (!sRes.rows[0]) return null;
+  const iRes = await pool.query(
+    'SELECT * FROM pos_stocktake_items WHERE session_id = $1 ORDER BY id ASC',
+    [sessionId]
+  );
+  const session = mapStocktakeRow(sRes.rows[0]);
+  session.items = iRes.rows.map((it: any) => ({
+    id: Number(it.id),
+    session_id: Number(it.session_id),
+    variant_id: Number(it.variant_id),
+    product_id: Number(it.product_id),
+    product_name: String(it.product_name || ''),
+    model_code: String(it.model_code || ''),
+    sku: String(it.sku || ''),
+    barcode: String(it.barcode || ''),
+    color: String(it.color || ''),
+    size: String(it.size || ''),
+    system_qty: Math.trunc(Number(it.system_qty || 0)),
+    counted_qty: Math.trunc(Number(it.counted_qty || 0)),
+    variance_qty: Math.trunc(Number(it.variance_qty || 0)),
+    unit_cost: round3(it.unit_cost),
+    reason: String(it.reason || '')
+  }));
+  return session;
+}
+
+export async function createPosStocktakeSession(
+  payload: { scope_category?: string; scope_color?: string; reason?: string; start_from_zero?: boolean },
+  actorName = 'المدير'
+): Promise<PosStocktakeSession> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const scopeCategory = String(payload?.scope_category || 'all').trim() || 'all';
+  const scopeColor = String(payload?.scope_color || 'all').trim() || 'all';
+  const startFromZero = Boolean(payload?.start_from_zero);
+
+  const params: any[] = [branchId];
+  let where = 'WHERE v.branch_id = $1 AND p.is_active = TRUE';
+  if (scopeCategory !== 'all') {
+    params.push(scopeCategory);
+    where += ` AND p.category = $${params.length}`;
+  }
+  if (scopeColor !== 'all') {
+    params.push(scopeColor);
+    where += ` AND v.color = $${params.length}`;
+  }
+
+  const varRes = await pool.query(
+    `SELECT v.*, p.name AS product_name, p.model_code
+     FROM pos_product_variants v
+     INNER JOIN pos_products p ON p.id = v.product_id
+     ${where}
+     ORDER BY p.name ASC, v.color ASC, v.size ASC`,
+    params
+  );
+
+  if (varRes.rows.length === 0) {
+    throw new Error('لا توجد أصناف مطابقة لنطاق الجرد المحدد');
+  }
+
+  const dateCompact = getAmmanDateString().replace(/-/g, '');
+  const countRow = await pool.query(
+    'SELECT COUNT(*)::int AS cnt FROM pos_stocktake_sessions WHERE branch_id = $1',
+    [branchId]
+  );
+  const seq = String((countRow.rows[0]?.cnt || 0) + 1).padStart(3, '0');
+  const sessionCode = `AUD-${dateCompact}-${seq}`;
+
+  const sessionId = await withTransaction(async (tx) => {
+    const ins = await tx.run(
+      `INSERT INTO pos_stocktake_sessions (
+        branch_id, session_code, scope_category, scope_color, status,
+        total_variants, matched_count, shortage_count, overage_count,
+        total_variance_qty, total_variance_cost, reason, created_by
+      ) VALUES (?, ?, ?, ?, 'draft', ?, ?, ?, 0, ?, ?, ?, ?)`,
+      [
+        branchId,
+        sessionCode,
+        scopeCategory,
+        scopeColor,
+        varRes.rows.length,
+        startFromZero ? 0 : varRes.rows.length,
+        startFromZero ? varRes.rows.filter((r: any) => Number(r.stock_qty || 0) > 0).length : 0,
+        startFromZero ? -varRes.rows.reduce((a: number, r: any) => a + Number(r.stock_qty || 0), 0) : 0,
+        0,
+        String(payload?.reason || 'جرد دوري للمخزون').trim(),
+        actorName
+      ]
+    );
+    const sid = Number(ins.lastInsertRowid);
+
+    for (const v of varRes.rows) {
+      const sysQty = Math.trunc(Number(v.stock_qty || 0));
+      const initCount = startFromZero ? 0 : sysQty;
+      const variance = initCount - sysQty;
+      await tx.run(
+        `INSERT INTO pos_stocktake_items (
+          session_id, variant_id, product_id, product_name, model_code, sku, barcode,
+          color, size, system_qty, counted_qty, variance_qty, unit_cost, reason
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')`,
+        [
+          sid,
+          Number(v.id),
+          Number(v.product_id),
+          String(v.product_name || ''),
+          String(v.model_code || ''),
+          String(v.sku || ''),
+          String(v.barcode || ''),
+          String(v.color || ''),
+          String(v.size || ''),
+          sysQty,
+          initCount,
+          variance,
+          round3(v.cost_price)
+        ]
+      );
+    }
+    return sid;
+  });
+
+  return (await getPosStocktakeById(sessionId))!;
+}
+
+export async function updatePosStocktakeItems(
+  sessionId: number,
+  items: Array<{ id?: number; variant_id: number; counted_qty: number; reason?: string }>,
+  sessionReason?: string
+): Promise<PosStocktakeSession> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+
+  await withTransaction(async (tx) => {
+    const sess = await tx.get(
+      'SELECT * FROM pos_stocktake_sessions WHERE id = ? AND branch_id = ? FOR UPDATE',
+      [sessionId, branchId]
+    );
+    if (!sess) throw new Error('جلسة الجرد غير موجودة');
+    if (sess.status === 'committed') throw new Error('تم اعتماد جلسة الجرد هذه بالفعل ولا يمكن تعديلها');
+
+    for (const line of items) {
+      const counted = Math.max(0, Math.trunc(Number(line.counted_qty || 0)));
+      const existing = await tx.get(
+        'SELECT * FROM pos_stocktake_items WHERE session_id = ? AND variant_id = ?',
+        [sessionId, Number(line.variant_id)]
+      );
+      if (existing) {
+        const variance = counted - Math.trunc(Number(existing.system_qty || 0));
+        await tx.run(
+          'UPDATE pos_stocktake_items SET counted_qty = ?, variance_qty = ?, reason = ? WHERE id = ?',
+          [counted, variance, String(line.reason ?? existing.reason ?? '').trim(), existing.id]
+        );
+      }
+    }
+
+    const allItems = await tx.all('SELECT * FROM pos_stocktake_items WHERE session_id = ?', [sessionId]);
+    let matched = 0;
+    let shortage = 0;
+    let overage = 0;
+    let totalVarQty = 0;
+    let totalVarCost = 0;
+    for (const it of allItems) {
+      const vq = Math.trunc(Number(it.variance_qty || 0));
+      if (vq === 0) matched++;
+      else if (vq < 0) shortage++;
+      else overage++;
+      totalVarQty += vq;
+      totalVarCost = round2(totalVarCost + vq * Number(it.unit_cost || 0));
+    }
+
+    await tx.run(
+      `UPDATE pos_stocktake_sessions
+       SET matched_count = ?, shortage_count = ?, overage_count = ?,
+           total_variance_qty = ?, total_variance_cost = ?,
+           reason = COALESCE(NULLIF(?, ''), reason)
+       WHERE id = ?`,
+      [matched, shortage, overage, totalVarQty, totalVarCost, String(sessionReason || '').trim(), sessionId]
+    );
+  });
+
+  return (await getPosStocktakeById(sessionId))!;
+}
+
+export async function commitPosStocktakeSession(
+  sessionId: number,
+  defaultReason = 'تسوية جرد فعلي',
+  actorName = 'المدير'
+): Promise<PosStocktakeSession> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+
+  await withTransaction(async (tx) => {
+    const sess = await tx.get(
+      'SELECT * FROM pos_stocktake_sessions WHERE id = ? AND branch_id = ? FOR UPDATE',
+      [sessionId, branchId]
+    );
+    if (!sess) throw new Error('جلسة الجرد غير موجودة');
+    if (sess.status === 'committed') throw new Error('تم اعتماد جلسة الجرد مسبقاً');
+
+    const items = await tx.all('SELECT * FROM pos_stocktake_items WHERE session_id = ? ORDER BY id ASC', [sessionId]);
+    let matched = 0;
+    let shortage = 0;
+    let overage = 0;
+    let totalVarQty = 0;
+    let totalVarCost = 0;
+
+    for (const it of items) {
+      const vr = await tx.get(
+        'SELECT * FROM pos_product_variants WHERE id = ? AND branch_id = ? FOR UPDATE',
+        [Number(it.variant_id), branchId]
+      );
+      if (!vr) continue;
+
+      const liveSystemQty = Math.trunc(Number(vr.stock_qty || 0));
+      const countedQty = Math.max(0, Math.trunc(Number(it.counted_qty || 0)));
+      const diff = countedQty - liveSystemQty;
+      const unitCost = round3(vr.cost_price);
+
+      // Update item snapshot against live qty at commit time
+      await tx.run(
+        'UPDATE pos_stocktake_items SET system_qty = ?, variance_qty = ?, unit_cost = ? WHERE id = ?',
+        [liveSystemQty, diff, unitCost, it.id]
+      );
+
+      if (diff === 0) matched++;
+      else if (diff < 0) shortage++;
+      else overage++;
+      totalVarQty += diff;
+      totalVarCost = round2(totalVarCost + diff * unitCost);
+
+      if (diff !== 0) {
+        await tx.run(
+          'UPDATE pos_product_variants SET stock_qty = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+          [countedQty, vr.id]
+        );
+        const itemReason = String(it.reason || defaultReason || sess.reason || 'تسوية جرد فعلي').trim();
+        await tx.run(
+          `INSERT INTO pos_stock_movements (
+            branch_id, variant_id, product_id, movement_type,
+            qty_change, qty_before, qty_after, unit_cost,
+            reference_type, reference_id, reference_number, notes, created_by
+          ) VALUES (?, ?, ?, 'adjustment', ?, ?, ?, ?, 'stocktake', ?, ?, ?, ?)`,
+          [
+            branchId,
+            Number(vr.id),
+            Number(vr.product_id),
+            diff,
+            liveSystemQty,
+            countedQty,
+            unitCost,
+            sessionId,
+            sess.session_code,
+            `جرد فعلي (${sess.session_code}): ${itemReason}`,
+            actorName
+          ]
+        );
+      }
+    }
+
+    await tx.run(
+      `UPDATE pos_stocktake_sessions
+       SET status = 'committed',
+           matched_count = ?, shortage_count = ?, overage_count = ?,
+           total_variance_qty = ?, total_variance_cost = ?,
+           committed_by = ?, committed_at = CURRENT_TIMESTAMP
+       WHERE id = ?`,
+      [matched, shortage, overage, totalVarQty, totalVarCost, actorName, sessionId]
+    );
+  });
+
+  return (await getPosStocktakeById(sessionId))!;
+}
+
+// =========================================================================
+// CLEAN RESET FOR GO-LIVE (Protected by Double Confirmation — Never Touches Users/Settings)
+// =========================================================================
+export async function resetPosForGoLive(payload: {
+  mode: 'transactions_only' | 'full_branch_clean';
+  zero_stock_quantities?: boolean;
+  clear_daily_sales?: boolean;
+  confirm_text: string;
+}): Promise<{
+  mode: string;
+  branch_id: number;
+  cleared_sales: number;
+  cleared_returns: number;
+  cleared_movements: number;
+  cleared_products: number;
+}> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+
+  const confirmText = String(payload?.confirm_text || '').trim();
+  const validPhrases = ['تصفير للبدء الفعلي', 'RESET GO-LIVE', 'reset go-live'];
+  if (!validPhrases.includes(confirmText)) {
+    throw new Error('كلمة التأكيد غير مطابقة — يرجى كتابة "تصفير للبدء الفعلي" بالضبط للمتابعة');
+  }
+
+  const mode = payload?.mode === 'full_branch_clean' ? 'full_branch_clean' : 'transactions_only';
+
+  return await withTransaction(async (tx) => {
+    const salesCnt = await tx.get('SELECT COUNT(*)::int AS cnt FROM pos_sales WHERE branch_id = ?', [branchId]);
+    const retCnt = await tx.get('SELECT COUNT(*)::int AS cnt FROM pos_returns WHERE branch_id = ?', [branchId]);
+    const movCnt = await tx.get('SELECT COUNT(*)::int AS cnt FROM pos_stock_movements WHERE branch_id = ?', [branchId]);
+    const prodCnt = await tx.get('SELECT COUNT(*)::int AS cnt FROM pos_products WHERE branch_id = ?', [branchId]);
+
+    // 1. Always clear transactional POS records for active branch
+    await tx.run('DELETE FROM pos_returns WHERE branch_id = ?', [branchId]);
+    await tx.run('DELETE FROM pos_sales WHERE branch_id = ?', [branchId]);
+    await tx.run('DELETE FROM pos_stock_movements WHERE branch_id = ?', [branchId]);
+    await tx.run('DELETE FROM pos_shift_closings WHERE branch_id = ?', [branchId]);
+    await tx.run('DELETE FROM pos_partner_payouts WHERE branch_id = ?', [branchId]);
+    await tx.run('DELETE FROM pos_quick_expenses WHERE branch_id = ?', [branchId]);
+    await tx.run('DELETE FROM pos_stocktake_sessions WHERE branch_id = ?', [branchId]);
+
+    let clearedProducts = 0;
+    if (mode === 'full_branch_clean') {
+      await tx.run('DELETE FROM pos_products WHERE branch_id = ?', [branchId]);
+      await tx.run('DELETE FROM pos_profit_partners WHERE branch_id = ?', [branchId]);
+      await tx.run("DELETE FROM contacts WHERE branch_id = ? AND type = 'customer'", [branchId]);
+      clearedProducts = Number(prodCnt?.cnt || 0);
+    } else if (payload?.zero_stock_quantities !== false) {
+      await tx.run('UPDATE pos_product_variants SET stock_qty = 0, updated_at = CURRENT_TIMESTAMP WHERE branch_id = ?', [branchId]);
+    }
+
+    if (payload?.clear_daily_sales) {
+      await tx.run(
+        `UPDATE daily_sheets
+         SET sales_cash = 0, sales_delivery = 0, sales_visa = 0, sales_ittihad = 0,
+             sales_ittihad_qr = 0, sales_cliq = 0, sales_other = 0, sales_items_count = 0,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE branch_id = ?`,
+        [branchId]
+      );
+    }
+
+    return {
+      mode,
+      branch_id: branchId,
+      cleared_sales: Number(salesCnt?.cnt || 0),
+      cleared_returns: Number(retCnt?.cnt || 0),
+      cleared_movements: Number(movCnt?.cnt || 0),
+      cleared_products: clearedProducts
+    };
+  });
 }

@@ -87,6 +87,7 @@ export default function PosCheckoutTab({
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [heldCarts, setHeldCarts] = useState<PosHeldCart[]>([]);
   const [showHeldPanel, setShowHeldPanel] = useState(false);
+  const [inspectProduct, setInspectProduct] = useState<PosProduct | null>(null);
 
   const loadHeldCarts = useCallback(() => {
     if (typeof window === 'undefined') return;
@@ -560,6 +561,64 @@ export default function PosCheckoutTab({
           ))}
         </div>
 
+        {/* Quick Variant Availability Summary inside Cashier (suggest alternatives fast!) */}
+        {inspectProduct && (
+          <div
+            style={{
+              marginBottom: '0.75rem',
+              padding: '0.7rem 0.85rem',
+              background: '#f0f9ff',
+              border: '1.5px solid #38bdf8',
+              borderRadius: '10px'
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.45rem' }}>
+              <div style={{ fontWeight: 900, fontSize: '0.88rem', color: '#0369a1' }}>
+                📏 {isAr ? 'ملخص توفر الألوان والمقاسات:' : 'Live Color & Size Availability:'}{' '}
+                <span style={{ color: '#0f172a' }}>{isAr ? inspectProduct.name : inspectProduct.name_en || inspectProduct.name}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInspectProduct(null)}
+                style={{ border: 'none', background: 'none', cursor: 'pointer', fontWeight: 900, color: '#0369a1' }}
+              >
+                ✕
+              </button>
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem' }}>
+              {inspectProduct.variants.map((v) => {
+                const out = v.stock_qty <= 0;
+                const netPrice = v.discount_percent > 0 ? round2(v.sale_price * (1 - v.discount_percent / 100)) : v.sale_price;
+                return (
+                  <button
+                    key={v.id}
+                    type="button"
+                    disabled={out}
+                    onClick={() => addVariantToCart(inspectProduct, v)}
+                    style={{
+                      padding: '5px 10px',
+                      borderRadius: '8px',
+                      border: '1px solid',
+                      borderColor: out ? '#fca5a5' : '#7dd3fc',
+                      background: out ? '#fef2f2' : '#ffffff',
+                      color: out ? '#991b1b' : '#0f172a',
+                      cursor: out ? 'not-allowed' : 'pointer',
+                      fontSize: '0.78rem',
+                      fontWeight: 800
+                    }}
+                  >
+                    {v.color} / <span style={{ color: '#1d4ed8' }}>{v.size}</span> —{' '}
+                    <span style={{ color: out ? '#dc2626' : '#059669' }}>
+                      {out ? (isAr ? 'نفد' : 'Out') : `${v.stock_qty} ${isAr ? 'متوفر' : 'avail'}`}
+                    </span>{' '}
+                    ({fmt(netPrice)})
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* Empty Catalog CTA */}
         {products.length === 0 ? (
           <div style={{ textAlign: 'center', padding: '3rem 1rem', background: '#f8fafc', borderRadius: '12px', border: '1px dashed #cbd5e1' }}>
@@ -620,19 +679,38 @@ export default function PosCheckoutTab({
                       {prod.category} {prod.model_code ? `• ${prod.model_code}` : ''} {prod.brand ? `• ${prod.brand}` : ''}
                     </div>
                   </div>
-                  <span
-                    style={{
-                      fontSize: '0.72rem',
-                      fontWeight: 800,
-                      padding: '2px 7px',
-                      borderRadius: '12px',
-                      background: (prod.total_stock || 0) > 0 ? '#ecfdf5' : '#fef2f2',
-                      color: (prod.total_stock || 0) > 0 ? '#047857' : '#b91c1c',
-                      whiteSpace: 'nowrap'
-                    }}
-                  >
-                    {prod.total_stock || 0} {isAr ? 'قطعة' : 'pcs'}
-                  </span>
+                  <div style={{ display: 'flex', gap: '0.25rem', alignItems: 'center' }}>
+                    <button
+                      type="button"
+                      onClick={() => setInspectProduct(prod)}
+                      title={isAr ? 'عرض توفر كل الألوان والمقاسات لهذا الموديل' : 'View all colors & sizes'}
+                      style={{
+                        border: '1px solid #bae6fd',
+                        background: '#f0f9ff',
+                        color: '#0369a1',
+                        borderRadius: '10px',
+                        padding: '2px 6px',
+                        fontSize: '0.7rem',
+                        fontWeight: 800,
+                        cursor: 'pointer'
+                      }}
+                    >
+                      📏
+                    </button>
+                    <span
+                      style={{
+                        fontSize: '0.72rem',
+                        fontWeight: 800,
+                        padding: '2px 7px',
+                        borderRadius: '12px',
+                        background: (prod.total_stock || 0) > 0 ? '#ecfdf5' : '#fef2f2',
+                        color: (prod.total_stock || 0) > 0 ? '#047857' : '#b91c1c',
+                        whiteSpace: 'nowrap'
+                      }}
+                    >
+                      {prod.total_stock || 0} {isAr ? 'قطعة' : 'pcs'}
+                    </span>
+                  </div>
                 </div>
 
                 {/* Variant Chips (One-click add to cart) */}
@@ -645,8 +723,19 @@ export default function PosCheckoutTab({
                       <button
                         key={v.id}
                         type="button"
-                        disabled={out}
-                        onClick={() => addVariantToCart(prod, v)}
+                        onClick={() => {
+                          if (out) {
+                            setInspectProduct(prod);
+                            showNotice(
+                              'err',
+                              isAr
+                                ? `نفد المقاس (${v.color}/${v.size}) — تم عرض البدائل المتوفرة للموديل أعلاه`
+                                : `Size out of stock — showing available alternatives above`
+                            );
+                          } else {
+                            addVariantToCart(prod, v);
+                          }
+                        }}
                         title={`SKU: ${v.sku} | Barcode: ${v.barcode} | Stock: ${v.stock_qty}`}
                         style={{
                           padding: '5px 8px',
@@ -655,8 +744,8 @@ export default function PosCheckoutTab({
                           borderColor: out ? '#fecaca' : low ? '#fcd34d' : '#cbd5e1',
                           background: out ? '#fef2f2' : low ? '#fffbeb' : '#f8fafc',
                           color: out ? '#991b1b' : '#0f172a',
-                          cursor: out ? 'not-allowed' : 'pointer',
-                          opacity: out ? 0.6 : 1,
+                          cursor: 'pointer',
+                          opacity: out ? 0.72 : 1,
                           textAlign: isAr ? 'right' : 'left',
                           fontSize: '0.75rem',
                           transition: 'all 0.12s',
