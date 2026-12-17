@@ -5,6 +5,7 @@ import type {
   PosCartItem,
   PosCustomer,
   PosDiscountType,
+  PosHeldCart,
   PosLang,
   PosPaymentMethod,
   PosProduct,
@@ -13,6 +14,7 @@ import type {
   PosVariant
 } from '@/lib/posTypes';
 import { getPosText } from '@/lib/posI18n';
+import { branchStorageKey } from '@/lib/branchClient';
 
 interface PosCheckoutTabProps {
   lang: PosLang;
@@ -83,6 +85,31 @@ export default function PosCheckoutTab({
 
   const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [heldCarts, setHeldCarts] = useState<PosHeldCart[]>([]);
+  const [showHeldPanel, setShowHeldPanel] = useState(false);
+
+  const loadHeldCarts = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const raw = window.localStorage.getItem(branchStorageKey('pos_held_carts_v1'));
+      const parsed = raw ? JSON.parse(raw) : [];
+      setHeldCarts(Array.isArray(parsed) ? parsed : []);
+    } catch {
+      setHeldCarts([]);
+    }
+  }, []);
+
+  const persistHeldCarts = useCallback((next: PosHeldCart[]) => {
+    setHeldCarts(next);
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem(branchStorageKey('pos_held_carts_v1'), JSON.stringify(next));
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    loadHeldCarts();
+  }, [loadHeldCarts, products.length]);
 
   useEffect(() => {
     setTaxRate(settings.default_tax_rate || 0);
@@ -96,6 +123,91 @@ export default function PosCheckoutTab({
       setFeedback((prev) => (prev?.text === text ? null : prev));
     }, 3800);
   }, []);
+
+  const handleHoldCart = useCallback(() => {
+    if (cart.length === 0) {
+      showNotice('err', isAr ? 'السلة فارغة — لا يوجد ما يتم تعليقه' : 'Cart is empty');
+      return;
+    }
+    const cust = customers.find((c) => String(c.id) === selectedCustomerId);
+    const nowTime = new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+    const entry: PosHeldCart = {
+      id: `HOLD-${Date.now()}`,
+      label: cust ? cust.name : `${isAr ? 'زبون معلق' : 'Held'} #${heldCarts.length + 1}`,
+      created_at: nowTime,
+      customer_id: selectedCustomerId,
+      customer_label: cust ? cust.name : t.walkInCustomer,
+      inv_discount_type: invDiscountType,
+      inv_discount_value: invDiscountValue,
+      tax_rate: taxRate,
+      notes: saleNotes,
+      items: cart
+    };
+    persistHeldCarts([entry, ...heldCarts]);
+    setCart([]);
+    setSelectedCustomerId('');
+    setInvDiscountValue('');
+    setPaidCashInput('');
+    setPaidCardInput('');
+    setSaleNotes('');
+    showNotice('ok', isAr ? `⏸️ تم تعليق الفاتورة (${entry.label}) بنجاح` : `⏸️ Cart held (${entry.label})`);
+  }, [
+    cart,
+    customers,
+    selectedCustomerId,
+    heldCarts,
+    invDiscountType,
+    invDiscountValue,
+    taxRate,
+    saleNotes,
+    isAr,
+    t.walkInCustomer,
+    persistHeldCarts,
+    showNotice
+  ]);
+
+  const handleResumeHeldCart = (held: PosHeldCart) => {
+    if (cart.length > 0) {
+      const swap = window.confirm(
+        isAr
+          ? 'السلة الحالية تحتوي على أصناف. هل تريد تعليق السلة الحالية تلقائياً واسترجاع هذه الفاتورة؟'
+          : 'Current cart is not empty. Hold current cart and resume this one?'
+      );
+      if (!swap) return;
+      const cust = customers.find((c) => String(c.id) === selectedCustomerId);
+      const nowTime = new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+      const currentEntry: PosHeldCart = {
+        id: `HOLD-${Date.now()}`,
+        label: cust ? cust.name : `${isAr ? 'زبون معلق' : 'Held'} #${heldCarts.length + 1}`,
+        created_at: nowTime,
+        customer_id: selectedCustomerId,
+        customer_label: cust ? cust.name : t.walkInCustomer,
+        inv_discount_type: invDiscountType,
+        inv_discount_value: invDiscountValue,
+        tax_rate: taxRate,
+        notes: saleNotes,
+        items: cart
+      };
+      persistHeldCarts([currentEntry, ...heldCarts.filter((h) => h.id !== held.id)]);
+    } else {
+      persistHeldCarts(heldCarts.filter((h) => h.id !== held.id));
+    }
+
+    setCart(held.items);
+    setSelectedCustomerId(held.customer_id || '');
+    setInvDiscountType(held.inv_discount_type || 'fixed');
+    setInvDiscountValue(held.inv_discount_value || '');
+    setTaxRate(held.tax_rate ?? settings.default_tax_rate ?? 0);
+    setSaleNotes(held.notes || '');
+    setPaidCashInput('');
+    setPaidCardInput('');
+    setShowHeldPanel(false);
+    showNotice('ok', isAr ? `▶️ تم استرجاع الفاتورة المعلّقة (${held.label})` : `▶️ Resumed cart (${held.label})`);
+  };
+
+  const handleDeleteHeldCart = (id: string) => {
+    persistHeldCarts(heldCarts.filter((h) => h.id !== id));
+  };
 
   const filteredProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -329,6 +441,9 @@ export default function PosCheckoutTab({
       } else if (e.key === 'F4') {
         e.preventDefault();
         handleCheckout();
+      } else if (e.key === 'F7') {
+        e.preventDefault();
+        handleHoldCart();
       } else if (e.key === 'F8') {
         e.preventDefault();
         setCart([]);
@@ -342,7 +457,7 @@ export default function PosCheckoutTab({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleCheckout, lastSale, onOpenReceipt]);
+  }, [handleCheckout, handleHoldCart, lastSale, onOpenReceipt]);
 
   const handleQuickAddCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -454,8 +569,8 @@ export default function PosCheckoutTab({
             </div>
             <p style={{ fontSize: '0.84rem', color: '#64748b', marginBottom: '1rem' }}>
               {isAr
-                ? 'يمكنك تحميل كتالوج تجريبي جاهز (قمصان، جينز، هودي، جاكيتات، فساتين، أحذية مع الألوان والمقاسات والباركود) للاختبار الفوري.'
-                : 'Load ready-to-test clothing store demo catalog with colors, sizes, SKUs & barcodes.'}
+                ? 'يمكنك تحميل كتالوج ألبسة رجالية تجريبي جاهز (قمصان رسمية، بناطيل قماش وجينز، بولو، تيشيرتات، جاكيتات، بدل، وإكسسوارات رجالية مع الألوان والمقاسات والباركود) للاختبار الفوري.'
+                : 'Load ready-to-test menswear store demo catalog with colors, sizes, SKUs & barcodes.'}
             </p>
             <button
               type="button"
@@ -581,22 +696,119 @@ export default function PosCheckoutTab({
           top: '0.75rem'
         }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.6rem' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.6rem', gap: '0.35rem', flexWrap: 'wrap' }}>
           <div style={{ fontWeight: 900, fontSize: '1rem', color: '#0f172a' }}>
             🛒 {t.cartTitle}{' '}
             <span style={{ fontSize: '0.8rem', color: '#2563eb' }}>({totals.totalPieces})</span>
           </div>
-          {cart.length > 0 && (
+          <div style={{ display: 'flex', gap: '0.35rem', alignItems: 'center', flexWrap: 'wrap' }}>
             <button
               type="button"
               className="btn btn-secondary btn-sm"
-              style={{ color: '#dc2626', borderColor: '#fecaca', background: '#fef2f2' }}
-              onClick={() => setCart([])}
+              style={{
+                background: heldCarts.length > 0 ? '#fffbeb' : '#f8fafc',
+                borderColor: heldCarts.length > 0 ? '#fcd34d' : '#cbd5e1',
+                color: heldCarts.length > 0 ? '#b45309' : '#475569',
+                fontWeight: 800
+              }}
+              onClick={() => setShowHeldPanel((s) => !s)}
             >
-              🗑️ {t.clearCart}
+              ⏸️ {t.heldCartsTitle} ({heldCarts.length})
             </button>
-          )}
+            {cart.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  style={{ color: '#0369a1', borderColor: '#bae6fd', background: '#f0f9ff', fontWeight: 800 }}
+                  onClick={handleHoldCart}
+                >
+                  ⏸️ {t.holdCartBtn}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  style={{ color: '#dc2626', borderColor: '#fecaca', background: '#fef2f2' }}
+                  onClick={() => setCart([])}
+                >
+                  🗑️ {t.clearCart}
+                </button>
+              </>
+            )}
+          </div>
         </div>
+
+        {/* Held Carts Drawer */}
+        {showHeldPanel && (
+          <div
+            style={{
+              marginBottom: '0.65rem',
+              padding: '0.6rem',
+              background: '#fffbeb',
+              border: '1.5px solid #fcd34d',
+              borderRadius: '10px',
+              display: 'grid',
+              gap: '0.45rem'
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontWeight: 800, fontSize: '0.82rem', color: '#92400e' }}>
+              <span>⏸️ {t.heldCartsTitle} ({heldCarts.length})</span>
+              <button type="button" onClick={() => setShowHeldPanel(false)} style={{ border: 'none', background: 'none', cursor: 'pointer', fontWeight: 900, color: '#92400e' }}>✕</button>
+            </div>
+            {heldCarts.length === 0 ? (
+              <div style={{ fontSize: '0.78rem', color: '#78350f', textAlign: 'center', padding: '0.4rem' }}>
+                {isAr ? 'لا توجد فواتير معلّقة حالياً' : 'No held carts right now'}
+              </div>
+            ) : (
+              heldCarts.map((h) => {
+                const hPieces = h.items.reduce((a, b) => a + b.quantity, 0);
+                const hTotal = h.items.reduce((a, b) => a + b.unit_price * b.quantity, 0);
+                return (
+                  <div
+                    key={h.id}
+                    style={{
+                      background: '#fff',
+                      border: '1px solid #fde68a',
+                      borderRadius: '8px',
+                      padding: '0.45rem 0.6rem',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: '0.5rem'
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 800, fontSize: '0.82rem', color: '#0f172a' }}>
+                        {h.label} <span style={{ color: '#64748b', fontWeight: 600 }}>({h.created_at})</span>
+                      </div>
+                      <div style={{ fontSize: '0.74rem', color: '#475569' }}>
+                        {hPieces} {isAr ? 'قطعة' : 'pcs'} • {fmt(hTotal)} {currencySymbol}
+                      </div>
+                    </div>
+                    <div style={{ display: 'flex', gap: '0.3rem' }}>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        style={{ fontSize: '0.74rem', padding: '3px 8px', fontWeight: 800 }}
+                        onClick={() => handleResumeHeldCart(h)}
+                      >
+                        ▶️ {t.resumeCart}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        style={{ fontSize: '0.74rem', padding: '3px 7px', color: '#dc2626' }}
+                        onClick={() => handleDeleteHeldCart(h.id)}
+                      >
+                        🗑️
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
 
         {/* Customer Selector */}
         <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center', marginBottom: '0.6rem' }}>

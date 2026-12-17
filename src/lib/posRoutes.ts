@@ -332,4 +332,141 @@ export function registerPosRoutes(app: Hono) {
       return c.json({ success: false, error: err?.message || 'تعذر حفظ إعدادات POS' }, 400);
     }
   });
+
+  // 10. Profit-Share Partners & Quick Expenses (STRICT MANAGER-ONLY — 403 for Cashier!)
+  app.get('/api/pos/partners/report', async (c) => {
+    try {
+      const user = c.get('erpUser');
+      if (!canViewCostsAndAdminPos(user)) {
+        return c.json({ success: false, forbidden: true, error: '⛔ قسم الشركاء وحصص الأرباح محجوب عن الكاشير ومتاح للإدارة فقط' }, 403);
+      }
+      const from = c.req.query('from') || '';
+      const to = c.req.query('to') || '';
+      const report = await posDb.getPosProfitShareReport({ from, to });
+      return c.json({ success: true, report });
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || 'تعذر تحميل تقرير الشركاء والأرباح' }, 500);
+    }
+  });
+
+  app.post('/api/pos/partners', async (c) => {
+    try {
+      const user = c.get('erpUser');
+      if (!canViewCostsAndAdminPos(user)) {
+        return c.json({ success: false, forbidden: true, error: '⛔ إدارة الشركاء متاحة للإدارة فقط' }, 403);
+      }
+      const body = await c.req.json();
+      const partner = await posDb.createPosProfitPartner(body);
+      return c.json({ success: true, partner }, 201);
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || 'تعذر إضافة الشريك' }, 400);
+    }
+  });
+
+  app.put('/api/pos/partners/:id', async (c) => {
+    try {
+      const user = c.get('erpUser');
+      if (!canViewCostsAndAdminPos(user)) {
+        return c.json({ success: false, forbidden: true, error: '⛔ تعديل الشركاء متاح للإدارة فقط' }, 403);
+      }
+      const id = parseInt(c.req.param('id'), 10);
+      const body = await c.req.json();
+      const partner = await posDb.updatePosProfitPartner(id, body);
+      return c.json({ success: true, partner });
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || 'تعذر تعديل بيانات الشريك' }, 400);
+    }
+  });
+
+  app.delete('/api/pos/partners/:id', async (c) => {
+    try {
+      const user = c.get('erpUser');
+      if (!canViewCostsAndAdminPos(user)) {
+        return c.json({ success: false, forbidden: true, error: '⛔ حذف الشركاء متاح للإدارة فقط' }, 403);
+      }
+      const id = parseInt(c.req.param('id'), 10);
+      await posDb.deletePosProfitPartner(id);
+      return c.json({ success: true });
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || 'تعذر حذف الشريك' }, 400);
+    }
+  });
+
+  app.post('/api/pos/partners/payouts', async (c) => {
+    try {
+      const user = c.get('erpUser');
+      if (!canViewCostsAndAdminPos(user)) {
+        return c.json({ success: false, forbidden: true, error: '⛔ تسجيل دفعات الشركاء متاح للإدارة فقط' }, 403);
+      }
+      const body = await c.req.json();
+      const payout = await posDb.createPosPartnerPayout(body, user?.full_name || user?.username || 'المدير');
+      return c.json({ success: true, payout }, 201);
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || 'تعذر تسجيل دفعة الشريك' }, 400);
+    }
+  });
+
+  app.delete('/api/pos/partners/payouts/:id', async (c) => {
+    try {
+      const user = c.get('erpUser');
+      if (!canViewCostsAndAdminPos(user)) {
+        return c.json({ success: false, forbidden: true, error: '⛔ حذف دفعات الشركاء متاح للإدارة فقط' }, 403);
+      }
+      const id = parseInt(c.req.param('id'), 10);
+      await posDb.deletePosPartnerPayout(id);
+      return c.json({ success: true });
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || 'تعذر حذف الدفعة' }, 400);
+    }
+  });
+
+  app.post('/api/pos/quick-expenses', async (c) => {
+    try {
+      const user = c.get('erpUser');
+      if (!canViewCostsAndAdminPos(user)) {
+        return c.json({ success: false, forbidden: true, error: '⛔ إضافة مصاريف سريعة لتقرير الأرباح متاح للإدارة فقط' }, 403);
+      }
+      const body = await c.req.json();
+      const expense = await posDb.createPosQuickExpense(body, user?.full_name || user?.username || 'المدير');
+      return c.json({ success: true, expense }, 201);
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || 'تعذر إضافة المصروف السريع' }, 400);
+    }
+  });
+
+  app.delete('/api/pos/quick-expenses/:id', async (c) => {
+    try {
+      const user = c.get('erpUser');
+      if (!canViewCostsAndAdminPos(user)) {
+        return c.json({ success: false, forbidden: true, error: '⛔ حذف المصروف متاح للإدارة فقط' }, 403);
+      }
+      const id = parseInt(c.req.param('id'), 10);
+      await posDb.deletePosQuickExpense(id);
+      return c.json({ success: true });
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || 'تعذر حذف المصروف' }, 400);
+    }
+  });
+
+  // 11. Shift Closing / Daily Z-Report (Cashier & Manager — zero cost/profit info)
+  app.get('/api/pos/shift-summary', async (c) => {
+    try {
+      const date = c.req.query('date') || '';
+      const result = await posDb.getPosShiftSummary(date);
+      return c.json({ success: true, ...result });
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || 'تعذر جلب ملخص إغلاق الشفت' }, 500);
+    }
+  });
+
+  app.post('/api/pos/shift-closings', async (c) => {
+    try {
+      const user = c.get('erpUser');
+      const body = await c.req.json();
+      const closing = await posDb.createPosShiftClosing(body, user);
+      return c.json({ success: true, closing }, 201);
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || 'تعذر حفظ إغلاق الشفت' }, 400);
+    }
+  });
 }

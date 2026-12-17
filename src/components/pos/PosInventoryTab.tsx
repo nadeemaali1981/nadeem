@@ -2,12 +2,14 @@
 import React, { useState, useMemo } from 'react';
 import type { PosLang, PosProduct, PosVariant } from '@/lib/posTypes';
 import { getPosText } from '@/lib/posI18n';
+import PosBarcodeLabelModal, { BarcodeLabelTarget } from './PosBarcodeLabelModal';
 
 interface PosInventoryTabProps {
   lang: PosLang;
   isManager: boolean;
   products: PosProduct[];
   categories: string[];
+  companyName: string;
   currencySymbol: string;
   onRefresh: () => Promise<void>;
   onSeedDemo: () => Promise<void>;
@@ -48,6 +50,7 @@ export default function PosInventoryTab({
   isManager,
   products,
   categories,
+  companyName,
   currencySymbol,
   onRefresh,
   onSeedDemo,
@@ -59,6 +62,8 @@ export default function PosInventoryTab({
   const [search, setSearch] = useState('');
   const [catFilter, setCatFilter] = useState('all');
   const [stockFilter, setStockFilter] = useState<'all' | 'low' | 'out'>('all');
+  const [selectedVariantIds, setSelectedVariantIds] = useState<Record<number, boolean>>({});
+  const [barcodeModalItems, setBarcodeModalItems] = useState<BarcodeLabelTarget[]>([]);
 
   // Product modal state
   const [modalOpen, setModalOpen] = useState(false);
@@ -244,6 +249,31 @@ export default function PosInventoryTab({
     }
   };
 
+  const selectedCount = Object.values(selectedVariantIds).filter(Boolean).length;
+
+  const openBatchBarcodes = () => {
+    const picked: BarcodeLabelTarget[] = [];
+    for (const p of products) {
+      for (const v of p.variants) {
+        if (selectedVariantIds[v.id]) {
+          picked.push({
+            variant_id: v.id,
+            product_name: isAr ? p.name : p.name_en || p.name,
+            model_code: p.model_code,
+            color: v.color,
+            size: v.size,
+            sku: v.sku,
+            barcode: v.barcode,
+            sale_price: v.sale_price,
+            discount_percent: v.discount_percent,
+            stock_qty: v.stock_qty
+          });
+        }
+      }
+    }
+    if (picked.length > 0) setBarcodeModalItems(picked);
+  };
+
   return (
     <div style={{ display: 'grid', gap: '0.85rem' }}>
       {/* Action & Filter Bar */}
@@ -253,9 +283,19 @@ export default function PosInventoryTab({
             👕 {t.tabInventory} ({products.length})
           </div>
           <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
-            {products.length === 0 && isManager && (
+            {selectedCount > 0 && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                style={{ background: '#eff6ff', borderColor: '#93c5fd', color: '#1d4ed8', fontWeight: 800 }}
+                onClick={openBatchBarcodes}
+              >
+                🏷️ {t.batchPrintBarcodes} ({selectedCount})
+              </button>
+            )}
+            {isManager && (
               <button type="button" className="btn btn-secondary btn-sm" disabled={seeding} onClick={onSeedDemo}>
-                ✨ {seeding ? t.processing : t.seedDemoBtn}
+                ✨ {seeding ? t.processing : isAr ? 'تحديث كتالوج الألبسة الرجالية التجريبي' : 'Load Menswear Demo Catalog'}
               </button>
             )}
             {isManager && (
@@ -334,6 +374,7 @@ export default function PosInventoryTab({
           <table className="custom-table">
             <thead>
               <tr>
+                <th style={{ width: '34px', textAlign: 'center' }}>🏷️</th>
                 <th>{t.productName} / {t.modelCode}</th>
                 <th>{t.category}</th>
                 <th>{t.color} / {t.size}</th>
@@ -341,13 +382,13 @@ export default function PosInventoryTab({
                 {isManager && <th style={{ textAlign: 'center' }}>{t.costPrice}</th>}
                 <th style={{ textAlign: 'center' }}>{t.salePrice}</th>
                 <th style={{ textAlign: 'center' }}>{t.stockQty}</th>
-                {isManager && <th style={{ textAlign: 'center' }}>{t.actions}</th>}
+                <th style={{ textAlign: 'center' }}>{t.actions}</th>
               </tr>
             </thead>
             <tbody>
               {filteredProducts.length === 0 ? (
                 <tr>
-                  <td colSpan={isManager ? 8 : 6} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                  <td colSpan={isManager ? 9 : 8} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
                     {t.noData}
                   </td>
                 </tr>
@@ -358,6 +399,16 @@ export default function PosInventoryTab({
                     const low = !out && v.stock_qty <= v.min_stock_alert;
                     return (
                       <tr key={v.id}>
+                        <td style={{ textAlign: 'center' }}>
+                          <input
+                            type="checkbox"
+                            checked={Boolean(selectedVariantIds[v.id])}
+                            onChange={(e) =>
+                              setSelectedVariantIds((prev) => ({ ...prev, [v.id]: e.target.checked }))
+                            }
+                            title={isAr ? 'تحديد للطباعة المجمّعة للباركود' : 'Select for batch barcode print'}
+                          />
+                        </td>
                         {idx === 0 && (
                           <td rowSpan={p.variants.length} style={{ verticalAlign: 'top', background: '#f8fafc', fontWeight: 800 }}>
                             <div>{isAr ? p.name : p.name_en || p.name}</div>
@@ -417,23 +468,48 @@ export default function PosInventoryTab({
                             {v.stock_qty}
                           </span>
                         </td>
-                        {isManager && (
-                          <td style={{ textAlign: 'center' }}>
+                        <td style={{ textAlign: 'center', whiteSpace: 'nowrap' }}>
+                          <div style={{ display: 'inline-flex', gap: '4px', alignItems: 'center' }}>
                             <button
                               type="button"
                               className="btn btn-secondary btn-sm"
-                              style={{ fontSize: '0.74rem', padding: '3px 8px' }}
-                              onClick={() => {
-                                setAdjustVariant({ ...v, product_name: p.name });
-                                setAdjustMode('delta');
-                                setAdjustQty('');
-                                setAdjustNotes('');
-                              }}
+                              style={{ fontSize: '0.73rem', padding: '3px 7px', background: '#f0f9ff', borderColor: '#bae6fd', color: '#0369a1', fontWeight: 700 }}
+                              onClick={() =>
+                                setBarcodeModalItems([
+                                  {
+                                    variant_id: v.id,
+                                    product_name: isAr ? p.name : p.name_en || p.name,
+                                    model_code: p.model_code,
+                                    color: v.color,
+                                    size: v.size,
+                                    sku: v.sku,
+                                    barcode: v.barcode,
+                                    sale_price: v.sale_price,
+                                    discount_percent: v.discount_percent,
+                                    stock_qty: v.stock_qty
+                                  }
+                                ])
+                              }
                             >
-                              ⚖️ {t.adjustStockBtn}
+                              🏷️ {t.printBarcode}
                             </button>
-                          </td>
-                        )}
+                            {isManager && (
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                style={{ fontSize: '0.73rem', padding: '3px 7px' }}
+                                onClick={() => {
+                                  setAdjustVariant({ ...v, product_name: p.name });
+                                  setAdjustMode('delta');
+                                  setAdjustQty('');
+                                  setAdjustNotes('');
+                                }}
+                              >
+                                ⚖️ {t.adjustStockBtn}
+                              </button>
+                            )}
+                          </div>
+                        </td>
                       </tr>
                     );
                   })
@@ -655,6 +731,16 @@ export default function PosInventoryTab({
             </form>
           </div>
         </div>
+      )}
+      {/* Barcode Labels 40x25mm Print Modal */}
+      {barcodeModalItems.length > 0 && (
+        <PosBarcodeLabelModal
+          items={barcodeModalItems}
+          lang={lang}
+          companyName={companyName}
+          currencySymbol={currencySymbol}
+          onClose={() => setBarcodeModalItems([])}
+        />
       )}
     </div>
   );

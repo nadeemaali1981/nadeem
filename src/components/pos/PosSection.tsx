@@ -16,6 +16,8 @@ import PosInventoryTab from './PosInventoryTab';
 import PosReturnsTab from './PosReturnsTab';
 import PosPurchasesTab from './PosPurchasesTab';
 import PosCustomersTab from './PosCustomersTab';
+import PosShiftClosingTab from './PosShiftClosingTab';
+import PosPartnersTab from './PosPartnersTab';
 import PosDashboardTab from './PosDashboardTab';
 import PosReceiptModal from './PosReceiptModal';
 
@@ -130,6 +132,8 @@ function PosWorkspaceContent() {
     { key: 'returns', icon: '🔄', label: t.tabReturns },
     { key: 'purchases', icon: '🚚', label: t.tabPurchases, managerOnly: !isManager },
     { key: 'customers', icon: '👥', label: t.tabCustomers },
+    { key: 'shift', icon: '🧾', label: t.tabShift },
+    { key: 'partners', icon: '🤝', label: t.tabPartners, managerOnly: !isManager },
     { key: 'dashboard', icon: '📊', label: t.tabDashboard }
   ];
 
@@ -290,6 +294,7 @@ function PosWorkspaceContent() {
           isManager={isManager}
           products={products}
           categories={categories}
+          companyName={companyName}
           currencySymbol={currencySymbol}
           onRefresh={loadBootstrap}
           onSeedDemo={handleSeedDemo}
@@ -327,6 +332,21 @@ function PosWorkspaceContent() {
           currencySymbol={currencySymbol}
           onCustomerCreated={(cust) => setCustomers((prev) => [cust, ...prev])}
           onOpenReceipt={(sale) => setReceiptSale(sale)}
+        />
+      )}
+
+      {activeSubTab === 'shift' && (
+        <PosShiftClosingTab
+          lang={lang}
+          companyName={companyName}
+          currencySymbol={currencySymbol}
+        />
+      )}
+
+      {activeSubTab === 'partners' && isManager && (
+        <PosPartnersTab
+          lang={lang}
+          currencySymbol={currencySymbol}
         />
       )}
 

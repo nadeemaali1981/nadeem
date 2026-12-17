@@ -6,6 +6,8 @@ export type PosSubTab =
   | 'returns'
   | 'purchases'
   | 'customers'
+  | 'shift'
+  | 'partners'
   | 'dashboard';
 
 export type PosDiscountType = 'percent' | 'fixed';
@@ -272,4 +274,121 @@ export interface PosDashboardData {
     inventory_cost_value: number | null;
     inventory_retail_value: number;
   };
+}
+
+export interface PosHeldCart {
+  id: string;
+  label: string;
+  created_at: string;
+  customer_id: string;
+  customer_label: string;
+  inv_discount_type: PosDiscountType;
+  inv_discount_value: string;
+  tax_rate: number;
+  notes: string;
+  items: PosCartItem[];
+}
+
+export interface PosProfitPartner {
+  id: number;
+  branch_id: number;
+  name: string;
+  phone: string;
+  profit_share_percent: number;
+  notes: string;
+  is_active: boolean;
+  created_at?: string;
+  // Computed per selected period
+  period_entitlement: number;
+  period_paid: number;
+  period_remaining: number;
+  total_paid_all_time: number;
+}
+
+export interface PosPartnerPayout {
+  id: number;
+  branch_id: number;
+  partner_id: number;
+  partner_name: string;
+  payout_date: string;
+  amount: number;
+  payment_method: string;
+  period_from: string;
+  period_to: string;
+  notes: string;
+  created_by: string;
+  created_at: string;
+}
+
+export interface PosQuickExpense {
+  id: number;
+  branch_id: number;
+  expense_date: string;
+  category: string;
+  description: string;
+  amount: number;
+  created_by: string;
+  created_at: string;
+}
+
+export interface PosProfitShareReport {
+  period: { from: string; to: string };
+  gross_sales: number;
+  returns_total: number;
+  exchanges_total: number;
+  net_sales: number;
+  sales_cogs: number;
+  returned_cogs: number;
+  exchange_cogs: number;
+  net_cogs: number;
+  gross_profit: number;
+  erp_operating_expenses: number;
+  quick_expenses_total: number;
+  total_operating_expenses: number;
+  true_net_profit: number;
+  total_partners_percent: number;
+  owner_remaining_percent: number;
+  partners: PosProfitPartner[];
+  payouts: PosPartnerPayout[];
+  quick_expenses: PosQuickExpense[];
+}
+
+export interface PosShiftSummary {
+  shift_date: string;
+  invoices_count: number;
+  returns_count: number;
+  net_items_sold: number;
+  gross_sales: number;
+  cash_sales: number;
+  card_sales: number;
+  visa_sales: number;
+  ittihad_sales: number;
+  ittihad_qr_sales: number;
+  cliq_sales: number;
+  cash_returns_net: number; // negative if store refunded cash, positive if customer paid extra cash on exchange
+  card_returns_net: number;
+  expected_cash_from_sales: number;
+}
+
+export interface PosShiftClosingRecord {
+  id: number;
+  branch_id: number;
+  shift_date: string;
+  closed_by_user_id: number | null;
+  closed_by_name: string;
+  opening_cash: number;
+  cash_sales: number;
+  card_sales: number;
+  cliq_sales: number;
+  other_card_sales: number;
+  cash_returns: number;
+  card_returns: number;
+  expected_drawer_cash: number;
+  actual_drawer_cash: number;
+  variance_amount: number;
+  invoices_count: number;
+  returns_count: number;
+  items_sold: number;
+  notes: string;
+  created_at: string;
 }

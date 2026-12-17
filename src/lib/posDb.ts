@@ -4,10 +4,16 @@ import { getAmmanDateString } from './ammanTime';
 import type {
   PosCardChannel,
   PosDashboardData,
+  PosPartnerPayout,
   PosProduct,
+  PosProfitPartner,
+  PosProfitShareReport,
+  PosQuickExpense,
   PosReturnRecord,
   PosSale,
   PosSettings,
+  PosShiftClosingRecord,
+  PosShiftSummary,
   PosStockMovement,
   PosVariant
 } from './posTypes';
@@ -229,6 +235,71 @@ export async function initPosSchema(): Promise<void> {
       );
       CREATE INDEX IF NOT EXISTS idx_pos_movements_branch ON pos_stock_movements(branch_id, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pos_movements_variant ON pos_stock_movements(variant_id);
+
+      CREATE TABLE IF NOT EXISTS pos_profit_partners (
+        id SERIAL PRIMARY KEY,
+        branch_id INTEGER NOT NULL REFERENCES branches(id),
+        name TEXT NOT NULL,
+        phone TEXT DEFAULT '',
+        profit_share_percent NUMERIC NOT NULL DEFAULT 0,
+        notes TEXT DEFAULT '',
+        is_active BOOLEAN DEFAULT TRUE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_pos_profit_partners_branch ON pos_profit_partners(branch_id);
+
+      CREATE TABLE IF NOT EXISTS pos_partner_payouts (
+        id SERIAL PRIMARY KEY,
+        branch_id INTEGER NOT NULL REFERENCES branches(id),
+        partner_id INTEGER NOT NULL REFERENCES pos_profit_partners(id) ON DELETE CASCADE,
+        payout_date TEXT NOT NULL,
+        amount NUMERIC NOT NULL DEFAULT 0,
+        payment_method TEXT DEFAULT 'cash',
+        period_from TEXT DEFAULT '',
+        period_to TEXT DEFAULT '',
+        notes TEXT DEFAULT '',
+        created_by TEXT DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_pos_partner_payouts_branch ON pos_partner_payouts(branch_id, payout_date DESC);
+      CREATE INDEX IF NOT EXISTS idx_pos_partner_payouts_partner ON pos_partner_payouts(partner_id);
+
+      CREATE TABLE IF NOT EXISTS pos_quick_expenses (
+        id SERIAL PRIMARY KEY,
+        branch_id INTEGER NOT NULL REFERENCES branches(id),
+        expense_date TEXT NOT NULL,
+        category TEXT DEFAULT 'مصاريف تشغيلية',
+        description TEXT NOT NULL,
+        amount NUMERIC NOT NULL DEFAULT 0,
+        created_by TEXT DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_pos_quick_expenses_branch ON pos_quick_expenses(branch_id, expense_date DESC);
+
+      CREATE TABLE IF NOT EXISTS pos_shift_closings (
+        id SERIAL PRIMARY KEY,
+        branch_id INTEGER NOT NULL REFERENCES branches(id),
+        shift_date TEXT NOT NULL,
+        closed_by_user_id INTEGER NULL,
+        closed_by_name TEXT DEFAULT '',
+        opening_cash NUMERIC DEFAULT 0,
+        cash_sales NUMERIC DEFAULT 0,
+        card_sales NUMERIC DEFAULT 0,
+        cliq_sales NUMERIC DEFAULT 0,
+        other_card_sales NUMERIC DEFAULT 0,
+        cash_returns NUMERIC DEFAULT 0,
+        card_returns NUMERIC DEFAULT 0,
+        expected_drawer_cash NUMERIC DEFAULT 0,
+        actual_drawer_cash NUMERIC DEFAULT 0,
+        variance_amount NUMERIC DEFAULT 0,
+        invoices_count INTEGER DEFAULT 0,
+        returns_count INTEGER DEFAULT 0,
+        items_sold INTEGER DEFAULT 0,
+        notes TEXT DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_pos_shift_closings_branch ON pos_shift_closings(branch_id, shift_date DESC);
     `);
     posSchemaReady = true;
   })();
@@ -1958,122 +2029,669 @@ export async function getPosDashboard(options?: {
 }
 
 // =========================================================================
-// SEED DATA FOR CLOTHING STORE (Ready for Immediate Testing)
+// PROFIT-SHARE PARTNERS (Manager-Only, Pure Net Profit Share — Separated from Assets/Capital)
+// =========================================================================
+export async function getPosProfitShareReport(options?: {
+  from?: string;
+  to?: string;
+}): Promise<PosProfitShareReport> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+
+  const today = getAmmanDateString();
+  const monthStart = `${today.slice(0, 7)}-01`;
+  const from = String(options?.from || '').trim() || monthStart;
+  const to = String(options?.to || '').trim() || today;
+
+  const [salesRes, returnsRes, erpExpRes, quickExpRes, partnersRes, payoutsRes, allPayoutsRes] = await Promise.all([
+    pool.query(
+      `SELECT
+         COALESCE(SUM(total_amount), 0) AS gross_sales,
+         COALESCE(SUM(total_cost), 0) AS sales_cogs
+       FROM pos_sales
+       WHERE branch_id = $1 AND sale_date >= $2 AND sale_date <= $3`,
+      [branchId, from, to]
+    ),
+    pool.query(
+      `SELECT returned_amount, exchange_amount, price_difference, items_json
+       FROM pos_returns
+       WHERE branch_id = $1 AND return_date >= $2 AND return_date <= $3`,
+      [branchId, from, to]
+    ),
+    pool.query(
+      `SELECT COALESCE(SUM(i.amount1), 0) AS total_erp_expenses
+       FROM daily_sheet_items i
+       INNER JOIN daily_sheets s ON s.id = i.sheet_id
+       WHERE s.branch_id = $1
+         AND s.sheet_date >= $2 AND s.sheet_date <= $3
+         AND i.category IN ('internal_expense', 'internal_expenses', 'employee_advance', 'employee_advances', 'operational_expense', 'fixed_expense', 'fixed_expenses')
+         AND COALESCE(i.amount1, 0) > 0`,
+      [branchId, from, to]
+    ),
+    pool.query(
+      `SELECT * FROM pos_quick_expenses
+       WHERE branch_id = $1 AND expense_date >= $2 AND expense_date <= $3
+       ORDER BY expense_date DESC, id DESC`,
+      [branchId, from, to]
+    ),
+    pool.query(
+      `SELECT * FROM pos_profit_partners
+       WHERE branch_id = $1 AND is_active = TRUE
+       ORDER BY id ASC`,
+      [branchId]
+    ),
+    pool.query(
+      `SELECT pp.*, p.name AS partner_name
+       FROM pos_partner_payouts pp
+       INNER JOIN pos_profit_partners p ON p.id = pp.partner_id
+       WHERE pp.branch_id = $1 AND pp.payout_date >= $2 AND pp.payout_date <= $3
+       ORDER BY pp.payout_date DESC, pp.id DESC`,
+      [branchId, from, to]
+    ),
+    pool.query(
+      `SELECT partner_id, COALESCE(SUM(amount), 0) AS total_paid
+       FROM pos_partner_payouts
+       WHERE branch_id = $1
+       GROUP BY partner_id`,
+      [branchId]
+    )
+  ]);
+
+  const grossSales = round2(salesRes.rows[0]?.gross_sales);
+  const salesCogs = round2(salesRes.rows[0]?.sales_cogs);
+
+  let returnsTotal = 0;
+  let exchangesTotal = 0;
+  let returnedCogs = 0;
+  let exchangeCogs = 0;
+
+  for (const r of returnsRes.rows) {
+    returnsTotal = round2(returnsTotal + Number(r.returned_amount || 0));
+    exchangesTotal = round2(exchangesTotal + Number(r.exchange_amount || 0));
+    try {
+      const parsed = JSON.parse(r.items_json || '{}');
+      const rItems = Array.isArray(parsed?.returned_items) ? parsed.returned_items : [];
+      const exItems = Array.isArray(parsed?.exchange_items) ? parsed.exchange_items : [];
+      for (const it of rItems) {
+        returnedCogs = round2(returnedCogs + Number(it.unit_cost || 0) * Number(it.quantity || 0));
+      }
+      for (const it of exItems) {
+        exchangeCogs = round2(exchangeCogs + Number(it.unit_cost || 0) * Number(it.quantity || 0));
+      }
+    } catch {}
+  }
+
+  const netSales = round2(grossSales - returnsTotal + exchangesTotal);
+  const netCogs = round2(Math.max(0, salesCogs - returnedCogs + exchangeCogs));
+  const grossProfit = round2(netSales - netCogs);
+
+  const erpOperatingExpenses = round2(erpExpRes.rows[0]?.total_erp_expenses);
+  const quickExpenses: PosQuickExpense[] = quickExpRes.rows.map((e: any) => ({
+    id: Number(e.id),
+    branch_id: Number(e.branch_id),
+    expense_date: String(e.expense_date),
+    category: String(e.category || 'مصاريف تشغيلية'),
+    description: String(e.description || ''),
+    amount: round2(e.amount),
+    created_by: String(e.created_by || ''),
+    created_at: e.created_at
+  }));
+  const quickExpensesTotal = round2(quickExpenses.reduce((acc, e) => acc + e.amount, 0));
+  const totalOperatingExpenses = round2(erpOperatingExpenses + quickExpensesTotal);
+
+  const trueNetProfit = round2(grossProfit - totalOperatingExpenses);
+  const distributableProfit = Math.max(0, trueNetProfit);
+
+  const periodPaidByPartner = new Map<number, number>();
+  const payouts: PosPartnerPayout[] = payoutsRes.rows.map((row: any) => {
+    const pid = Number(row.partner_id);
+    const amt = round2(row.amount);
+    periodPaidByPartner.set(pid, round2((periodPaidByPartner.get(pid) || 0) + amt));
+    return {
+      id: Number(row.id),
+      branch_id: Number(row.branch_id),
+      partner_id: pid,
+      partner_name: String(row.partner_name || ''),
+      payout_date: String(row.payout_date),
+      amount: amt,
+      payment_method: String(row.payment_method || 'cash'),
+      period_from: String(row.period_from || ''),
+      period_to: String(row.period_to || ''),
+      notes: String(row.notes || ''),
+      created_by: String(row.created_by || ''),
+      created_at: row.created_at
+    };
+  });
+
+  const allTimePaidByPartner = new Map<number, number>();
+  for (const row of allPayoutsRes.rows) {
+    allTimePaidByPartner.set(Number(row.partner_id), round2(row.total_paid));
+  }
+
+  let totalPartnersPercent = 0;
+  const partners: PosProfitPartner[] = partnersRes.rows.map((p: any) => {
+    const id = Number(p.id);
+    const pct = round2(p.profit_share_percent);
+    totalPartnersPercent = round2(totalPartnersPercent + pct);
+    const entitlement = round2(distributableProfit * (pct / 100));
+    const periodPaid = round2(periodPaidByPartner.get(id) || 0);
+    const periodRemaining = round2(entitlement - periodPaid);
+    return {
+      id,
+      branch_id: Number(p.branch_id),
+      name: String(p.name || ''),
+      phone: String(p.phone || ''),
+      profit_share_percent: pct,
+      notes: String(p.notes || ''),
+      is_active: p.is_active !== false,
+      created_at: p.created_at,
+      period_entitlement: entitlement,
+      period_paid: periodPaid,
+      period_remaining: periodRemaining,
+      total_paid_all_time: round2(allTimePaidByPartner.get(id) || 0)
+    };
+  });
+
+  return {
+    period: { from, to },
+    gross_sales: grossSales,
+    returns_total: returnsTotal,
+    exchanges_total: exchangesTotal,
+    net_sales: netSales,
+    sales_cogs: salesCogs,
+    returned_cogs: returnedCogs,
+    exchange_cogs: exchangeCogs,
+    net_cogs: netCogs,
+    gross_profit: grossProfit,
+    erp_operating_expenses: erpOperatingExpenses,
+    quick_expenses_total: quickExpensesTotal,
+    total_operating_expenses: totalOperatingExpenses,
+    true_net_profit: trueNetProfit,
+    total_partners_percent: totalPartnersPercent,
+    owner_remaining_percent: round2(Math.max(0, 100 - totalPartnersPercent)),
+    partners,
+    payouts,
+    quick_expenses: quickExpenses
+  };
+}
+
+export async function createPosProfitPartner(payload: {
+  name: string;
+  phone?: string;
+  profit_share_percent: number;
+  notes?: string;
+}) {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const name = String(payload?.name || '').trim();
+  const pct = round2(payload?.profit_share_percent);
+  if (!name) throw new Error('اسم الشريك مطلوب');
+  if (pct <= 0 || pct > 100) throw new Error('نسبة الشريك يجب أن تكون أكبر من 0 وأقل أو تساوي 100%');
+
+  const existingSumRes = await pool.query(
+    'SELECT COALESCE(SUM(profit_share_percent), 0) AS total_pct FROM pos_profit_partners WHERE branch_id = $1 AND is_active = TRUE',
+    [branchId]
+  );
+  const currentSum = round2(existingSumRes.rows[0]?.total_pct);
+  if (currentSum + pct > 100.001) {
+    throw new Error(`مجموع نسب الشركاء سيتجاوز 100% (الحالي: ${currentSum}%، المتاح: ${round2(100 - currentSum)}%)`);
+  }
+
+  const ins = await pool.query(
+    `INSERT INTO pos_profit_partners (branch_id, name, phone, profit_share_percent, notes, is_active)
+     VALUES ($1, $2, $3, $4, $5, TRUE)
+     RETURNING *`,
+    [branchId, name, String(payload?.phone || '').trim(), pct, String(payload?.notes || '').trim()]
+  );
+  return ins.rows[0];
+}
+
+export async function updatePosProfitPartner(
+  partnerId: number,
+  payload: { name?: string; phone?: string; profit_share_percent?: number; notes?: string }
+) {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const existing = await pool.query(
+    'SELECT * FROM pos_profit_partners WHERE id = $1 AND branch_id = $2',
+    [partnerId, branchId]
+  );
+  if (!existing.rows[0]) throw new Error('الشريك غير موجود');
+
+  const pct =
+    payload?.profit_share_percent !== undefined
+      ? round2(payload.profit_share_percent)
+      : round2(existing.rows[0].profit_share_percent);
+  if (pct <= 0 || pct > 100) throw new Error('نسبة الشريك يجب أن تكون بين 0.01% و 100%');
+
+  const otherSumRes = await pool.query(
+    'SELECT COALESCE(SUM(profit_share_percent), 0) AS total_pct FROM pos_profit_partners WHERE branch_id = $1 AND is_active = TRUE AND id != $2',
+    [branchId, partnerId]
+  );
+  const otherSum = round2(otherSumRes.rows[0]?.total_pct);
+  if (otherSum + pct > 100.001) {
+    throw new Error(`مجموع نسب الشركاء سيتجاوز 100% (المتاح: ${round2(100 - otherSum)}%)`);
+  }
+
+  const upd = await pool.query(
+    `UPDATE pos_profit_partners
+     SET name = $1, phone = $2, profit_share_percent = $3, notes = $4, updated_at = CURRENT_TIMESTAMP
+     WHERE id = $5 AND branch_id = $6
+     RETURNING *`,
+    [
+      String(payload?.name ?? existing.rows[0].name).trim(),
+      String(payload?.phone ?? existing.rows[0].phone).trim(),
+      pct,
+      String(payload?.notes ?? existing.rows[0].notes).trim(),
+      partnerId,
+      branchId
+    ]
+  );
+  return upd.rows[0];
+}
+
+export async function deletePosProfitPartner(partnerId: number): Promise<void> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  await pool.query('DELETE FROM pos_profit_partners WHERE id = $1 AND branch_id = $2', [partnerId, branchId]);
+}
+
+export async function createPosPartnerPayout(
+  payload: {
+    partner_id: number;
+    payout_date?: string;
+    amount: number;
+    payment_method?: string;
+    period_from?: string;
+    period_to?: string;
+    notes?: string;
+  },
+  actorName = 'المدير'
+) {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const partnerId = Number(payload?.partner_id);
+  const amount = round2(payload?.amount);
+  if (!partnerId) throw new Error('يرجى اختيار الشريك');
+  if (amount <= 0) throw new Error('يجب أن يكون مبلغ الدفعة أكبر من صفر');
+
+  const pCheck = await pool.query(
+    'SELECT id FROM pos_profit_partners WHERE id = $1 AND branch_id = $2',
+    [partnerId, branchId]
+  );
+  if (!pCheck.rows[0]) throw new Error('الشريك غير موجود في هذا الفرع');
+
+  const payoutDate = String(payload?.payout_date || '').trim() || getAmmanDateString();
+  const ins = await pool.query(
+    `INSERT INTO pos_partner_payouts (
+      branch_id, partner_id, payout_date, amount, payment_method, period_from, period_to, notes, created_by
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    RETURNING *`,
+    [
+      branchId,
+      partnerId,
+      payoutDate,
+      amount,
+      String(payload?.payment_method || 'cash').trim(),
+      String(payload?.period_from || '').trim(),
+      String(payload?.period_to || '').trim(),
+      String(payload?.notes || '').trim(),
+      actorName
+    ]
+  );
+  return ins.rows[0];
+}
+
+export async function deletePosPartnerPayout(payoutId: number): Promise<void> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  await pool.query('DELETE FROM pos_partner_payouts WHERE id = $1 AND branch_id = $2', [payoutId, branchId]);
+}
+
+export async function createPosQuickExpense(
+  payload: { expense_date?: string; category?: string; description: string; amount: number },
+  actorName = 'المدير'
+) {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const description = String(payload?.description || '').trim();
+  const amount = round2(payload?.amount);
+  if (!description) throw new Error('بيان المصروف مطلوب');
+  if (amount <= 0) throw new Error('قيمة المصروف يجب أن تكون أكبر من صفر');
+  const expenseDate = String(payload?.expense_date || '').trim() || getAmmanDateString();
+  const ins = await pool.query(
+    `INSERT INTO pos_quick_expenses (branch_id, expense_date, category, description, amount, created_by)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     RETURNING *`,
+    [
+      branchId,
+      expenseDate,
+      String(payload?.category || 'مصاريف تشغيلية').trim() || 'مصاريف تشغيلية',
+      description,
+      amount,
+      actorName
+    ]
+  );
+  return ins.rows[0];
+}
+
+export async function deletePosQuickExpense(expenseId: number): Promise<void> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  await pool.query('DELETE FROM pos_quick_expenses WHERE id = $1 AND branch_id = $2', [expenseId, branchId]);
+}
+
+// =========================================================================
+// SHIFT CLOSING / DAILY Z-REPORT (Cashier + Manager Safe — Zero Cost/Profit Exposure)
+// =========================================================================
+export async function getPosShiftSummary(dateStr?: string): Promise<{
+  summary: PosShiftSummary;
+  closings: PosShiftClosingRecord[];
+}> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const shiftDate = String(dateStr || '').trim() || getAmmanDateString();
+
+  const [salesRes, returnsRes, closingsRes] = await Promise.all([
+    pool.query(
+      `SELECT
+         COUNT(s.id)::int AS invoices_count,
+         COALESCE(SUM(s.total_amount), 0) AS gross_sales,
+         COALESCE(SUM(GREATEST(0, s.paid_cash - s.change_amount)), 0) AS cash_sales,
+         COALESCE(SUM(s.paid_card), 0) AS card_sales,
+         COALESCE(SUM(CASE WHEN s.card_channel = 'sales_visa' THEN s.paid_card ELSE 0 END), 0) AS visa_sales,
+         COALESCE(SUM(CASE WHEN s.card_channel = 'sales_ittihad' THEN s.paid_card ELSE 0 END), 0) AS ittihad_sales,
+         COALESCE(SUM(CASE WHEN s.card_channel = 'sales_ittihad_qr' THEN s.paid_card ELSE 0 END), 0) AS ittihad_qr_sales,
+         COALESCE(SUM(CASE WHEN s.card_channel = 'sales_cliq' THEN s.paid_card ELSE 0 END), 0) AS cliq_sales,
+         COALESCE((SELECT SUM(si.quantity - si.returned_qty) FROM pos_sale_items si INNER JOIN pos_sales s2 ON s2.id = si.sale_id WHERE s2.branch_id = $1 AND s2.sale_date = $2), 0)::int AS net_items_sold
+       FROM pos_sales s
+       WHERE s.branch_id = $1 AND s.sale_date = $2`,
+      [branchId, shiftDate]
+    ),
+    pool.query(
+      `SELECT
+         COUNT(id)::int AS returns_count,
+         COALESCE(SUM(CASE WHEN refund_method = 'cash' THEN price_difference ELSE 0 END), 0) AS cash_returns_net,
+         COALESCE(SUM(CASE WHEN refund_method = 'card' THEN price_difference ELSE 0 END), 0) AS card_returns_net
+       FROM pos_returns
+       WHERE branch_id = $1 AND return_date = $2`,
+      [branchId, shiftDate]
+    ),
+    pool.query(
+      `SELECT * FROM pos_shift_closings
+       WHERE branch_id = $1
+       ORDER BY shift_date DESC, id DESC
+       LIMIT 30`,
+      [branchId]
+    )
+  ]);
+
+  const s = salesRes.rows[0] || {};
+  const r = returnsRes.rows[0] || {};
+
+  const cashSales = round2(s.cash_sales);
+  const cashReturnsNet = round2(r.cash_returns_net);
+  const expectedCashFromSales = round2(cashSales + cashReturnsNet);
+
+  const summary: PosShiftSummary = {
+    shift_date: shiftDate,
+    invoices_count: Math.trunc(Number(s.invoices_count || 0)),
+    returns_count: Math.trunc(Number(r.returns_count || 0)),
+    net_items_sold: Math.trunc(Number(s.net_items_sold || 0)),
+    gross_sales: round2(s.gross_sales),
+    cash_sales: cashSales,
+    card_sales: round2(s.card_sales),
+    visa_sales: round2(s.visa_sales),
+    ittihad_sales: round2(s.ittihad_sales),
+    ittihad_qr_sales: round2(s.ittihad_qr_sales),
+    cliq_sales: round2(s.cliq_sales),
+    cash_returns_net: cashReturnsNet,
+    card_returns_net: round2(r.card_returns_net),
+    expected_cash_from_sales: expectedCashFromSales
+  };
+
+  const closings: PosShiftClosingRecord[] = closingsRes.rows.map((row: any) => ({
+    id: Number(row.id),
+    branch_id: Number(row.branch_id),
+    shift_date: String(row.shift_date),
+    closed_by_user_id: row.closed_by_user_id ? Number(row.closed_by_user_id) : null,
+    closed_by_name: String(row.closed_by_name || ''),
+    opening_cash: round2(row.opening_cash),
+    cash_sales: round2(row.cash_sales),
+    card_sales: round2(row.card_sales),
+    cliq_sales: round2(row.cliq_sales),
+    other_card_sales: round2(row.other_card_sales),
+    cash_returns: round2(row.cash_returns),
+    card_returns: round2(row.card_returns),
+    expected_drawer_cash: round2(row.expected_drawer_cash),
+    actual_drawer_cash: round2(row.actual_drawer_cash),
+    variance_amount: round2(row.variance_amount),
+    invoices_count: Math.trunc(Number(row.invoices_count || 0)),
+    returns_count: Math.trunc(Number(row.returns_count || 0)),
+    items_sold: Math.trunc(Number(row.items_sold || 0)),
+    notes: String(row.notes || ''),
+    created_at: row.created_at
+  }));
+
+  return { summary, closings };
+}
+
+export async function createPosShiftClosing(
+  payload: { shift_date?: string; opening_cash?: number; actual_drawer_cash: number; notes?: string },
+  user?: { id?: number; full_name?: string; username?: string } | null
+): Promise<PosShiftClosingRecord> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const shiftDate = String(payload?.shift_date || '').trim() || getAmmanDateString();
+  const openingCash = Math.max(0, round2(payload?.opening_cash));
+  const actualDrawerCash = Math.max(0, round2(payload?.actual_drawer_cash));
+
+  const { summary } = await getPosShiftSummary(shiftDate);
+  const expectedDrawerCash = round2(openingCash + summary.expected_cash_from_sales);
+  const varianceAmount = round2(actualDrawerCash - expectedDrawerCash);
+  const otherCardSales = round2(summary.visa_sales + summary.ittihad_sales + summary.ittihad_qr_sales);
+
+  const ins = await pool.query(
+    `INSERT INTO pos_shift_closings (
+      branch_id, shift_date, closed_by_user_id, closed_by_name,
+      opening_cash, cash_sales, card_sales, cliq_sales, other_card_sales,
+      cash_returns, card_returns, expected_drawer_cash, actual_drawer_cash, variance_amount,
+      invoices_count, returns_count, items_sold, notes
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+    RETURNING *`,
+    [
+      branchId,
+      shiftDate,
+      user?.id ? Number(user.id) : null,
+      String(user?.full_name || user?.username || 'كاشير').trim(),
+      openingCash,
+      summary.cash_sales,
+      summary.card_sales,
+      summary.cliq_sales,
+      otherCardSales,
+      summary.cash_returns_net,
+      summary.card_returns_net,
+      expectedDrawerCash,
+      actualDrawerCash,
+      varianceAmount,
+      summary.invoices_count,
+      summary.returns_count,
+      summary.net_items_sold,
+      String(payload?.notes || '').trim()
+    ]
+  );
+
+  const row = ins.rows[0];
+  return {
+    id: Number(row.id),
+    branch_id: Number(row.branch_id),
+    shift_date: String(row.shift_date),
+    closed_by_user_id: row.closed_by_user_id ? Number(row.closed_by_user_id) : null,
+    closed_by_name: String(row.closed_by_name || ''),
+    opening_cash: round2(row.opening_cash),
+    cash_sales: round2(row.cash_sales),
+    card_sales: round2(row.card_sales),
+    cliq_sales: round2(row.cliq_sales),
+    other_card_sales: round2(row.other_card_sales),
+    cash_returns: round2(row.cash_returns),
+    card_returns: round2(row.card_returns),
+    expected_drawer_cash: round2(row.expected_drawer_cash),
+    actual_drawer_cash: round2(row.actual_drawer_cash),
+    variance_amount: round2(row.variance_amount),
+    invoices_count: Math.trunc(Number(row.invoices_count || 0)),
+    returns_count: Math.trunc(Number(row.returns_count || 0)),
+    items_sold: Math.trunc(Number(row.items_sold || 0)),
+    notes: String(row.notes || ''),
+    created_at: row.created_at
+  };
+}
+
+// =========================================================================
+// SEED DATA FOR MENSWEAR CLOTHING STORE (ألبسة رجالية فقط)
 // =========================================================================
 export async function seedPosSampleData(actorName = 'النظام'): Promise<{
   products_created: number;
   variants_created: number;
   customers_created: number;
+  removed_legacy_women_items: number;
 }> {
   await initPosSchema();
   const branchId = await resolveBranchId();
 
-  const existingCountRes = await pool.query(
-    'SELECT COUNT(*)::int AS cnt FROM pos_products WHERE branch_id = $1 AND is_active = TRUE',
+  // Clean up any legacy women's demo product (e.g. DR-601) if it has no sales
+  const legacyWomen = await pool.query(
+    `SELECT id FROM pos_products
+     WHERE branch_id = $1 AND (model_code = 'DR-601' OR category = 'ملابس نسائية')`,
     [branchId]
   );
-  if ((existingCountRes.rows[0]?.cnt || 0) > 0) {
-    return { products_created: 0, variants_created: 0, customers_created: 0 };
+  let removedLegacyWomen = 0;
+  for (const row of legacyWomen.rows) {
+    const soldCheck = await pool.query('SELECT COUNT(*)::int AS cnt FROM pos_sale_items WHERE product_id = $1', [row.id]);
+    if ((soldCheck.rows[0]?.cnt || 0) === 0) {
+      await pool.query('DELETE FROM pos_products WHERE id = $1 AND branch_id = $2', [row.id, branchId]);
+    } else {
+      await pool.query('UPDATE pos_products SET is_active = FALSE WHERE id = $1 AND branch_id = $2', [row.id, branchId]);
+    }
+    removedLegacyWomen++;
   }
+
+  const existingModelsRes = await pool.query(
+    'SELECT model_code FROM pos_products WHERE branch_id = $1 AND is_active = TRUE',
+    [branchId]
+  );
+  const existingModels = new Set<string>(existingModelsRes.rows.map((r: any) => String(r.model_code || '').trim().toUpperCase()));
 
   const demoCatalog = [
     {
-      name: 'قميص أوكسفورد قطن فاخر',
-      name_en: 'Classic Cotton Oxford Shirt',
-      model_code: 'SH-101',
-      category: 'قمصان رجالي',
+      name: 'قميص رسمي أوكسفورد قطن فاخر',
+      name_en: 'Men Classic Oxford Formal Shirt',
+      model_code: 'MSH-101',
+      category: 'قمصان رسمية',
       brand: 'Nadeem Classic',
       season: 'كل المواسم',
-      fabric: 'قطن 100%',
+      fabric: 'قطن 100% مصري',
       variants: [
-        { sku: 'SH101-WHT-M', barcode: '6281001010011', color: 'أبيض', size: 'M', cost_price: 9.5, sale_price: 22, discount_percent: 0, stock_qty: 14, min_stock_alert: 3 },
-        { sku: 'SH101-WHT-L', barcode: '6281001010028', color: 'أبيض', size: 'L', cost_price: 9.5, sale_price: 22, discount_percent: 0, stock_qty: 10, min_stock_alert: 3 },
-        { sku: 'SH101-SKY-L', barcode: '6281001010035', color: 'سماوي', size: 'L', cost_price: 9.5, sale_price: 22, discount_percent: 0, stock_qty: 2, min_stock_alert: 3 },
-        { sku: 'SH101-NVY-XL', barcode: '6281001010042', color: 'كحلي', size: 'XL', cost_price: 9.5, sale_price: 22, discount_percent: 10, stock_qty: 8, min_stock_alert: 3 }
+        { sku: 'MSH101-WHT-M', barcode: '6281001010011', color: 'أبيض', size: 'M', cost_price: 9.5, sale_price: 22, discount_percent: 0, stock_qty: 14, min_stock_alert: 3 },
+        { sku: 'MSH101-WHT-L', barcode: '6281001010028', color: 'أبيض', size: 'L', cost_price: 9.5, sale_price: 22, discount_percent: 0, stock_qty: 10, min_stock_alert: 3 },
+        { sku: 'MSH101-SKY-L', barcode: '6281001010035', color: 'سماوي', size: 'L', cost_price: 9.5, sale_price: 22, discount_percent: 0, stock_qty: 2, min_stock_alert: 3 },
+        { sku: 'MSH101-NVY-XL', barcode: '6281001010042', color: 'كحلي', size: 'XL', cost_price: 9.5, sale_price: 22, discount_percent: 10, stock_qty: 8, min_stock_alert: 3 }
       ]
     },
     {
-      name: 'بنطلون جينز سليم فيت تركي',
-      name_en: 'Turkish Slim Fit Denim Jeans',
-      model_code: 'JN-205',
+      name: 'بنطلون قماش كلاسيك تركي',
+      name_en: 'Men Classic Tailored Dress Trousers',
+      model_code: 'MTR-108',
+      category: 'بناطيل قماش',
+      brand: 'Istanbul Tailor',
+      season: 'كل المواسم',
+      fabric: 'صوف بارد ليكرا',
+      variants: [
+        { sku: 'MTR108-CHR-32', barcode: '6281001080010', color: 'رمادي فحمي', size: '32', cost_price: 11.5, sale_price: 27, discount_percent: 0, stock_qty: 10, min_stock_alert: 3 },
+        { sku: 'MTR108-BLK-34', barcode: '6281001080027', color: 'أسود', size: '34', cost_price: 11.5, sale_price: 27, discount_percent: 0, stock_qty: 13, min_stock_alert: 3 },
+        { sku: 'MTR108-NVY-36', barcode: '6281001080034', color: 'كحلي', size: '36', cost_price: 11.5, sale_price: 27, discount_percent: 0, stock_qty: 2, min_stock_alert: 3 }
+      ]
+    },
+    {
+      name: 'بنطلون جينز سليم فيت رجالي',
+      name_en: 'Men Slim Fit Turkish Denim Jeans',
+      model_code: 'MJN-205',
       category: 'بناطيل جينز',
       brand: 'Istanbul Denim',
       season: 'كل المواسم',
-      fabric: 'دنيم ليكرا',
+      fabric: 'دنيم ليكرا مريح',
       variants: [
-        { sku: 'JN205-BLU-32', barcode: '6281002050015', color: 'أزرق داكن', size: '32', cost_price: 12, sale_price: 28, discount_percent: 0, stock_qty: 12, min_stock_alert: 3 },
-        { sku: 'JN205-BLU-34', barcode: '6281002050022', color: 'أزرق داكن', size: '34', cost_price: 12, sale_price: 28, discount_percent: 0, stock_qty: 15, min_stock_alert: 3 },
-        { sku: 'JN205-BLK-34', barcode: '6281002050039', color: 'أسود', size: '34', cost_price: 12.5, sale_price: 29, discount_percent: 0, stock_qty: 0, min_stock_alert: 3 },
-        { sku: 'JN205-BLK-36', barcode: '6281002050046', color: 'أسود', size: '36', cost_price: 12.5, sale_price: 29, discount_percent: 0, stock_qty: 7, min_stock_alert: 3 }
+        { sku: 'MJN205-BLU-32', barcode: '6281002050015', color: 'أزرق داكن', size: '32', cost_price: 12, sale_price: 28, discount_percent: 0, stock_qty: 12, min_stock_alert: 3 },
+        { sku: 'MJN205-BLU-34', barcode: '6281002050022', color: 'أزرق داكن', size: '34', cost_price: 12, sale_price: 28, discount_percent: 0, stock_qty: 15, min_stock_alert: 3 },
+        { sku: 'MJN205-BLK-34', barcode: '6281002050039', color: 'أسود', size: '34', cost_price: 12.5, sale_price: 29, discount_percent: 0, stock_qty: 0, min_stock_alert: 3 },
+        { sku: 'MJN205-BLK-36', barcode: '6281002050046', color: 'أسود', size: '36', cost_price: 12.5, sale_price: 29, discount_percent: 0, stock_qty: 7, min_stock_alert: 3 }
       ]
     },
     {
-      name: 'هودي شتوي مبطن قطن ثقيل',
-      name_en: 'Heavy Fleece Winter Hoodie',
-      model_code: 'HD-310',
-      category: 'سويت شيرت وهودي',
-      brand: 'Urban Line',
-      season: 'شتوي',
-      fabric: 'قطن مبطن 380GSM',
-      variants: [
-        { sku: 'HD310-BLK-M', barcode: '6281003100018', color: 'أسود', size: 'M', cost_price: 11, sale_price: 26, discount_percent: 0, stock_qty: 9, min_stock_alert: 3 },
-        { sku: 'HD310-BLK-L', barcode: '6281003100025', color: 'أسود', size: 'L', cost_price: 11, sale_price: 26, discount_percent: 0, stock_qty: 11, min_stock_alert: 3 },
-        { sku: 'HD310-BEG-XL', barcode: '6281003100032', color: 'بيج', size: 'XL', cost_price: 11, sale_price: 26, discount_percent: 15, stock_qty: 2, min_stock_alert: 4 }
-      ]
-    },
-    {
-      name: 'جاكيت جلد بومبر أنيق',
-      name_en: 'Classic Leather Bomber Jacket',
-      model_code: 'JK-408',
-      category: 'جاكيتات ومعاطف',
-      brand: 'Nadeem Premium',
-      season: 'شتوي',
-      fabric: 'جلد صناعي فاخر',
-      variants: [
-        { sku: 'JK408-BLK-L', barcode: '6281004080012', color: 'أسود', size: 'L', cost_price: 24, sale_price: 55, discount_percent: 0, stock_qty: 6, min_stock_alert: 2 },
-        { sku: 'JK408-BRN-XL', barcode: '6281004080029', color: 'بني', size: 'XL', cost_price: 24, sale_price: 55, discount_percent: 0, stock_qty: 4, min_stock_alert: 2 }
-      ]
-    },
-    {
-      name: 'تيشيرت بولو بيكيه صيفي',
-      name_en: 'Pique Cotton Polo Shirt',
-      model_code: 'PL-502',
-      category: 'تيشيرت وبولو',
+      name: 'تيشيرت بولو بيكيه رجالي',
+      name_en: 'Men Pique Cotton Polo Shirt',
+      model_code: 'MPL-302',
+      category: 'بولو وتيشيرتات',
       brand: 'Nadeem Sport',
       season: 'صيفي',
       fabric: 'قطن بيكيه',
       variants: [
-        { sku: 'PL502-OLV-S', barcode: '6281005020017', color: 'زيتي', size: 'S', cost_price: 6.5, sale_price: 15, discount_percent: 0, stock_qty: 10, min_stock_alert: 3 },
-        { sku: 'PL502-OLV-M', barcode: '6281005020024', color: 'زيتي', size: 'M', cost_price: 6.5, sale_price: 15, discount_percent: 0, stock_qty: 18, min_stock_alert: 3 },
-        { sku: 'PL502-WHT-L', barcode: '6281005020031', color: 'أبيض', size: 'L', cost_price: 6.5, sale_price: 15, discount_percent: 0, stock_qty: 12, min_stock_alert: 3 }
+        { sku: 'MPL302-OLV-S', barcode: '6281003020013', color: 'زيتي', size: 'S', cost_price: 6.5, sale_price: 15, discount_percent: 0, stock_qty: 10, min_stock_alert: 3 },
+        { sku: 'MPL302-OLV-M', barcode: '6281003020020', color: 'زيتي', size: 'M', cost_price: 6.5, sale_price: 15, discount_percent: 0, stock_qty: 18, min_stock_alert: 3 },
+        { sku: 'MPL302-WHT-L', barcode: '6281003020037', color: 'أبيض', size: 'L', cost_price: 6.5, sale_price: 15, discount_percent: 0, stock_qty: 12, min_stock_alert: 3 }
       ]
     },
     {
-      name: 'فستان كاجوال كتان نسائي',
-      name_en: 'Women Linen Casual Dress',
-      model_code: 'DR-601',
-      category: 'ملابس نسائية',
-      brand: 'Elegance',
-      season: 'ربيعي / صيفي',
-      fabric: 'كتان طبيعي',
+      name: 'تيشيرت قطن كاجوال رجالي',
+      name_en: 'Men Heavy Cotton Casual Tee',
+      model_code: 'MTS-315',
+      category: 'بولو وتيشيرتات',
+      brand: 'Urban Line',
+      season: 'صيفي / ربيعي',
+      fabric: 'قطن كومباكت 240GSM',
       variants: [
-        { sku: 'DR601-CRM-S', barcode: '6281006010017', color: 'كريمي', size: 'S', cost_price: 15, sale_price: 38, discount_percent: 0, stock_qty: 8, min_stock_alert: 2 },
-        { sku: 'DR601-CRM-M', barcode: '6281006010024', color: 'كريمي', size: 'M', cost_price: 15, sale_price: 38, discount_percent: 0, stock_qty: 6, min_stock_alert: 2 },
-        { sku: 'DR601-ROS-L', barcode: '6281006010031', color: 'وردي', size: 'L', cost_price: 15, sale_price: 38, discount_percent: 10, stock_qty: 1, min_stock_alert: 2 }
+        { sku: 'MTS315-BLK-M', barcode: '6281003150013', color: 'أسود', size: 'M', cost_price: 5.5, sale_price: 13, discount_percent: 0, stock_qty: 16, min_stock_alert: 4 },
+        { sku: 'MTS315-BEG-L', barcode: '6281003150020', color: 'بيج', size: 'L', cost_price: 5.5, sale_price: 13, discount_percent: 0, stock_qty: 14, min_stock_alert: 4 },
+        { sku: 'MTS315-NVY-XL', barcode: '6281003150037', color: 'كحلي', size: 'XL', cost_price: 5.5, sale_price: 13, discount_percent: 10, stock_qty: 3, min_stock_alert: 4 }
       ]
     },
     {
-      name: 'حذاء رياضي كاجوال مريح',
-      name_en: 'Comfort Everyday Sneakers',
-      model_code: 'SN-701',
-      category: 'أحذية وإكسسوارات',
-      brand: 'StepPro',
+      name: 'جاكيت جلد بومبر رجالي',
+      name_en: 'Men Leather Bomber Jacket',
+      model_code: 'MJK-408',
+      category: 'جاكيتات ومعاطف',
+      brand: 'Nadeem Premium',
+      season: 'شتوي',
+      fabric: 'جلد فاخر مبطن',
+      variants: [
+        { sku: 'MJK408-BLK-L', barcode: '6281004080012', color: 'أسود', size: 'L', cost_price: 24, sale_price: 55, discount_percent: 0, stock_qty: 6, min_stock_alert: 2 },
+        { sku: 'MJK408-BRN-XL', barcode: '6281004080029', color: 'بني', size: 'XL', cost_price: 24, sale_price: 55, discount_percent: 0, stock_qty: 4, min_stock_alert: 2 }
+      ]
+    },
+    {
+      name: 'بدلة رجالية رسمية سليم فيت (قطعتين)',
+      name_en: 'Men 2-Piece Slim Fit Formal Suit',
+      model_code: 'MSU-501',
+      category: 'بدل رسمية',
+      brand: 'Royal Tailor',
       season: 'كل المواسم',
-      fabric: 'شبك + نعل طبي',
+      fabric: 'صوف تركي فاخر',
       variants: [
-        { sku: 'SN701-WHT-41', barcode: '6281007010014', color: 'أبيض', size: '41', cost_price: 14, sale_price: 34, discount_percent: 0, stock_qty: 7, min_stock_alert: 2 },
-        { sku: 'SN701-WHT-42', barcode: '6281007010021', color: 'أبيض', size: '42', cost_price: 14, sale_price: 34, discount_percent: 0, stock_qty: 9, min_stock_alert: 2 },
-        { sku: 'SN701-BLK-43', barcode: '6281007010038', color: 'أسود', size: '43', cost_price: 14, sale_price: 34, discount_percent: 0, stock_qty: 5, min_stock_alert: 2 }
+        { sku: 'MSU501-NVY-48', barcode: '6281005010010', color: 'كحلي ملكي', size: '48', cost_price: 45, sale_price: 110, discount_percent: 0, stock_qty: 5, min_stock_alert: 2 },
+        { sku: 'MSU501-NVY-50', barcode: '6281005010027', color: 'كحلي ملكي', size: '50', cost_price: 45, sale_price: 110, discount_percent: 0, stock_qty: 6, min_stock_alert: 2 },
+        { sku: 'MSU501-BLK-52', barcode: '6281005010034', color: 'أسود', size: '52', cost_price: 45, sale_price: 110, discount_percent: 0, stock_qty: 1, min_stock_alert: 2 }
+      ]
+    },
+    {
+      name: 'حزام جلد طبيعي رجالي كلاسيك',
+      name_en: 'Men Genuine Leather Belt',
+      model_code: 'MAC-601',
+      category: 'إكسسوارات رجالية',
+      brand: 'Nadeem Leather',
+      season: 'كل المواسم',
+      fabric: 'جلد طبيعي 100%',
+      variants: [
+        { sku: 'MAC601-BLK-115', barcode: '6281006010017', color: 'أسود', size: '115cm', cost_price: 4.5, sale_price: 12, discount_percent: 0, stock_qty: 15, min_stock_alert: 3 },
+        { sku: 'MAC601-BRN-115', barcode: '6281006010024', color: 'بني', size: '115cm', cost_price: 4.5, sale_price: 12, discount_percent: 0, stock_qty: 12, min_stock_alert: 3 }
       ]
     }
   ];
@@ -2082,12 +2700,13 @@ export async function seedPosSampleData(actorName = 'النظام'): Promise<{
   let variantsCreated = 0;
 
   for (const item of demoCatalog) {
+    if (existingModels.has(item.model_code.toUpperCase())) continue;
     await createPosProduct(item, actorName);
     productsCreated++;
     variantsCreated += item.variants.length;
   }
 
-  // Seed 3 sample customers if none exist in contacts (type='customer')
+  // Seed 3 sample menswear customers if none exist in contacts (type='customer')
   let customersCreated = 0;
   const custCount = await pool.query(
     "SELECT COUNT(*)::int AS cnt FROM contacts WHERE branch_id = $1 AND type = 'customer'",
@@ -2096,7 +2715,7 @@ export async function seedPosSampleData(actorName = 'النظام'): Promise<{
   if ((custCount.rows[0]?.cnt || 0) === 0) {
     const sampleCustomers = [
       { name: 'أحمد العلي', phone: '0795123456', address: 'عمان - الشميساني' },
-      { name: 'سارة منصور', phone: '0788654321', address: 'عمان - عبدون' },
+      { name: 'طارق حداد', phone: '0788654321', address: 'عمان - عبدون' },
       { name: 'خالد الزعبي', phone: '0777987654', address: 'الزرقاء - الجديد' }
     ];
     for (const c of sampleCustomers) {
@@ -2108,6 +2727,7 @@ export async function seedPosSampleData(actorName = 'النظام'): Promise<{
   return {
     products_created: productsCreated,
     variants_created: variantsCreated,
-    customers_created: customersCreated
+    customers_created: customersCreated,
+    removed_legacy_women_items: removedLegacyWomen
   };
 }
