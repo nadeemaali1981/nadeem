@@ -5253,6 +5253,10 @@ function getAttendanceByDateMap(): Map<string, any> {
     let s = 0;
     if (String(r?.check_in || '').trim()) s += 4;
     if (String(r?.check_out || '').trim()) s += 4;
+    if (String(r?.lunch_out || '').trim()) s += 2;
+    if (String(r?.lunch_in || '').trim()) s += 2;
+    if (String(r?.break_out || '').trim()) s += 1;
+    if (String(r?.break_in || '').trim()) s += 1;
     if (Number(r?.work_hours || 0) > 0) s += 2;
     if (String(r?.official_holiday || '').trim()) s += 2;
     if (String(r?.leave_status || '').trim()) s += 2;
@@ -5665,12 +5669,16 @@ function renderEmployeeAttendanceTable() {
     const lunchTotalMins = computeMinutesDiffBetweenTimes(row.lunch_out || '', row.lunch_in || '');
     const lunchDeductMins = hoursToExactMinutes(lBreak);
     let lunchBadgeHtml = '';
-    if (lunchTotalMins !== null && lunchTotalMins > 0) {
+    if (row.lunch_out && !row.lunch_in) {
+      lunchBadgeHtml = `<div style="margin-top: 2px; font-size: 0.68rem; font-weight: 800; color: #92400e; background: #fef3c7; border-radius: 4px; padding: 1px 4px; text-align: center;">🍽️ في مغادرة غداء (${escapeHtml(row.lunch_out)})</div>`;
+    } else if (lunchTotalMins !== null && lunchTotalMins > 0) {
       if (lunchDeductMins > 0) {
         lunchBadgeHtml = `<div style="margin-top: 2px; font-size: 0.68rem; font-weight: 800; color: #b91c1c; background: #fee2e2; border-radius: 4px; padding: 1px 4px; text-align: center;">🍽️ ${lunchTotalMins} د (خصم ${lunchDeductMins} د)</div>`;
       } else {
         lunchBadgeHtml = `<div style="margin-top: 2px; font-size: 0.68rem; font-weight: 800; color: #047857; background: #dcfce7; border-radius: 4px; padding: 1px 4px; text-align: center;">🍽️ ${lunchTotalMins} د (مجانية)</div>`;
       }
+    } else if (row.lunch_out && row.lunch_in && lunchTotalMins === 0) {
+      lunchBadgeHtml = `<div style="margin-top: 2px; font-size: 0.68rem; font-weight: 800; color: #047857; background: #dcfce7; border-radius: 4px; padding: 1px 4px; text-align: center;">🍽️ أقل من دقيقة (مجانية)</div>`;
     }
     const offHol = String(row.official_holiday || '').trim();
     const lvStat = String(row.leave_status || '').trim();
@@ -5866,9 +5874,14 @@ async function reloadActiveEmployeeAttendancePreservingFilters(silent: boolean =
 
 (window as any).refreshActiveEmployeeQrAttendance = async function() {
   if (!activeEmployeeDetailId) return;
+  try {
+    await fetch('/api/attendance/admin/employees/' + activeEmployeeDetailId + '/sync-erp', {
+      method: 'POST'
+    });
+  } catch {}
   await reloadActiveEmployeeAttendancePreservingFilters(false);
   await loadActiveEmployeeEarlyRequests(activeEmployeeDetailId);
-  notifyToastSafe('تم تحديث ومزامنة حركات QR على جدول دوام الموظف');
+  notifyToastSafe('تم تحديث ومزامنة حركات QR (بما فيها مغادرة الغداء) على جدول دوام الموظف');
 };
 
 (window as any).syncEmployeeScheduleFromSettings = function(updatedEmp: any) {

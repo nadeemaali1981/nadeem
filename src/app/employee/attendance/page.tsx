@@ -64,6 +64,9 @@ interface AttendanceLog {
   remaining_free_lunch_seconds?: number;
   is_early_checkin?: boolean;
   employee_notes?: string;
+  lunch_out?: string;
+  lunch_in?: string;
+  lunch_break_hours?: number;
   breaks: AttendanceBreak[];
   open_break: AttendanceBreak | null;
 }
@@ -91,6 +94,16 @@ const EMP_DEVICE_ID_KEY = 'nadeem_emp_device_id_v1';
 const EMP_COOKIE_NAME = 'nadeem_emp_token';
 const EMP_DEVICE_COOKIE_NAME = 'nadeem_emp_device_id';
 const SCAN_COOLDOWN_MS = 2500;
+
+function formatHHMM12Ar(hhmm?: string | null): string {
+  const mins = parseTimeToMinutes(hhmm);
+  if (mins === null) return '';
+  const h24 = Math.floor(mins / 60);
+  const m = mins % 60;
+  const period = h24 >= 12 ? 'م' : 'ص';
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${String(h12).padStart(2, '0')}:${String(m).padStart(2, '0')} ${period}`;
+}
 
 function writeCookie(name: string, value: string, maxAgeSec: number) {
   try {
@@ -2428,12 +2441,13 @@ export default function EmployeeAttendancePage() {
               </div>
 
               <div style={{ overflowX: 'auto' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 640, fontSize: '0.86rem' }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 780, fontSize: '0.86rem' }}>
                   <thead>
                     <tr style={{ background: '#f1f5f9', borderBottom: '2px solid #cbd5e1' }}>
                       <th style={{ padding: '0.75rem', textAlign: 'center' }}>التاريخ</th>
                       <th style={{ padding: '0.75rem', textAlign: 'center', color: '#1e40af', background: '#eff6ff' }}>موعد وصول الموظف</th>
                       <th style={{ padding: '0.75rem', textAlign: 'center' }}>وقت الدخول</th>
+                      <th style={{ padding: '0.75rem', textAlign: 'center', color: '#075985', background: '#e0f2fe', minWidth: 165 }}>🍽️ مغادرة الغداء</th>
                       <th style={{ padding: '0.75rem', textAlign: 'center' }}>وقت الخروج</th>
                       <th style={{ padding: '0.75rem', textAlign: 'center' }}>إجمالي الشفت</th>
                       <th style={{ padding: '0.75rem', textAlign: 'center' }}>مغادرات مخصومة</th>
@@ -2445,7 +2459,7 @@ export default function EmployeeAttendancePage() {
                   <tbody>
                     {monthlyLogs.length === 0 ? (
                       <tr>
-                        <td colSpan={9} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                        <td colSpan={10} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
                           لا توجد حركات دوام مسجلة لهذا الشهر حتى الآن.
                         </td>
                       </tr>
@@ -2462,6 +2476,52 @@ export default function EmployeeAttendancePage() {
                         const schedMins = parseTimeToMinutes(schedStr);
                         const inMins = parseTimeToMinutes(inShort);
                         const diffMins = schedMins !== null && inMins !== null ? inMins - schedMins : null;
+
+                        const allLogBreaks = Array.isArray(log.breaks) ? log.breaks : [];
+                        const lunchBreaks = allLogBreaks.filter((b) => b.break_type === 'lunch');
+                        const openLunchBreak = lunchBreaks.find((b) => !b.returned_at) || null;
+                        const firstLunch = lunchBreaks[0] || null;
+                        const lastLunch = lunchBreaks.length > 0 ? lunchBreaks[lunchBreaks.length - 1] : null;
+                        const lunchTotalSec = lunchBreaks
+                          .filter((b) => Boolean(b.returned_at))
+                          .reduce((sum, b) => sum + Number(b.total_seconds || 0), 0);
+                        const lunchDeductSec = lunchBreaks
+                          .filter((b) => Boolean(b.returned_at))
+                          .reduce((sum, b) => sum + Number(b.deductible_seconds || 0), 0);
+
+                        const manualLunchOut = !firstLunch ? String(log.lunch_out || '').trim() : '';
+                        const manualLunchIn = !firstLunch ? String(log.lunch_in || '').trim() : '';
+                        const manualLunchOutMins = parseTimeToMinutes(manualLunchOut);
+                        const manualLunchInMins = parseTimeToMinutes(manualLunchIn);
+                        let manualLunchTotalMins: number | null = null;
+                        if (manualLunchOutMins !== null && manualLunchInMins !== null) {
+                          manualLunchTotalMins =
+                            manualLunchInMins >= manualLunchOutMins
+                              ? manualLunchInMins - manualLunchOutMins
+                              : 1440 - manualLunchOutMins + manualLunchInMins;
+                        }
+                        const manualLunchDeductSec = Math.max(0, Math.round(Number(log.lunch_break_hours || 0) * 3600));
+
+                        const hasLunchRecord = Boolean(firstLunch || manualLunchOut || manualLunchIn);
+                        const lunchStartLabel = firstLunch?.departed_at
+                          ? formatAmmanShortTime12Ar(firstLunch.departed_at)
+                          : formatHHMM12Ar(manualLunchOut);
+                        const lunchEndLabel = openLunchBreak
+                          ? 'الآن'
+                          : lastLunch?.returned_at
+                            ? formatAmmanShortTime12Ar(lastLunch.returned_at)
+                            : manualLunchIn
+                              ? formatHHMM12Ar(manualLunchIn)
+                              : manualLunchOut
+                                ? 'لم يعد بعد'
+                                : '';
+                        const isLunchCurrentlyOpen = Boolean(openLunchBreak || (manualLunchOut && !manualLunchIn));
+                        const displayLunchTotalSec = firstLunch
+                          ? lunchTotalSec
+                          : manualLunchTotalMins !== null
+                            ? manualLunchTotalMins * 60
+                            : 0;
+                        const displayLunchDeductSec = firstLunch ? lunchDeductSec : manualLunchDeductSec;
 
                         return (
                         <tr key={log.id} style={{ borderBottom: '1px solid #e2e8f0' }}>
@@ -2485,6 +2545,31 @@ export default function EmployeeAttendancePage() {
                               <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#047857', background: '#dcfce7', borderRadius: 6, padding: '1px 6px', display: 'inline-block', marginTop: 2 }}>
                                 ✅ في الموعد
                               </div>
+                            )}
+                          </td>
+                          <td style={{ padding: '0.7rem', textAlign: 'center', background: hasLunchRecord ? '#f0f9ff' : 'transparent' }}>
+                            {hasLunchRecord ? (
+                              <div>
+                                <div style={{ fontWeight: 800, color: '#075985', fontSize: '0.82rem', whiteSpace: 'nowrap' }}>
+                                  {lunchStartLabel}
+                                  {lunchEndLabel ? ` ← ${lunchEndLabel}` : ''}
+                                </div>
+                                {isLunchCurrentlyOpen ? (
+                                  <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#92400e', background: '#fef3c7', borderRadius: 6, padding: '1px 6px', display: 'inline-block', marginTop: 2 }}>
+                                    🍽️ في مغادرة غداء
+                                  </div>
+                                ) : displayLunchDeductSec > 0 ? (
+                                  <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#b91c1c', background: '#fee2e2', borderRadius: 6, padding: '1px 6px', display: 'inline-block', marginTop: 2 }}>
+                                    🍽️ {formatSecondsHoursMinutesAr(displayLunchTotalSec)} (خصم {formatSecondsHoursMinutesAr(displayLunchDeductSec)})
+                                  </div>
+                                ) : (
+                                  <div style={{ fontSize: '0.7rem', fontWeight: 800, color: '#047857', background: '#dcfce7', borderRadius: 6, padding: '1px 6px', display: 'inline-block', marginTop: 2 }}>
+                                    🍽️ {formatSecondsHoursMinutesAr(displayLunchTotalSec)} (مجانية)
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <span style={{ color: '#94a3b8' }}>—</span>
                             )}
                           </td>
                           <td style={{ padding: '0.7rem', textAlign: 'center' }}>
@@ -2533,7 +2618,9 @@ export default function EmployeeAttendancePage() {
                                 {log.status === 'completed'
                                   ? 'مكتمل'
                                   : log.status === 'on_break'
-                                    ? 'في مغادرة'
+                                    ? openLunchBreak
+                                      ? '🍽️ في مغادرة غداء'
+                                      : 'في مغادرة'
                                     : 'نشط'}
                               </span>
                             </td>

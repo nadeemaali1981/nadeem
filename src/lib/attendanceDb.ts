@@ -193,6 +193,33 @@ export async function ensureAttendanceSchema(): Promise<void> {
         ['migration_closest_arrival_reconciled_v1', JSON.stringify({ ...summary, ranAt: new Date().toISOString() })]
       );
     }
+
+    // One-time historical backfill: pin all QR lunch breaks onto employee_attendance schedule rows
+    const lunchMigRes = await pool.query(
+      `SELECT setting_value FROM app_settings WHERE setting_key = $1`,
+      ['migration_lunch_breaks_synced_v1']
+    );
+    if (!lunchMigRes.rows[0]) {
+      const logsWithLunchRes = await pool.query(
+        `SELECT DISTINCT l.id
+         FROM attendance_logs l
+         JOIN attendance_breaks b ON b.attendance_log_id = l.id AND b.break_type = 'lunch'
+         ORDER BY l.id ASC`
+      );
+      let syncedLunchLogs = 0;
+      for (const row of logsWithLunchRes.rows) {
+        await syncLogToErpAttendance(Number(row.id), undefined, { skipSettingsCheck: true });
+        syncedLunchLogs++;
+      }
+      await pool.query(
+        `INSERT INTO app_settings (setting_key, setting_value, updated_at)
+         VALUES ($1, $2, CURRENT_TIMESTAMP)
+         ON CONFLICT (setting_key) DO UPDATE SET
+           setting_value = EXCLUDED.setting_value,
+           updated_at = CURRENT_TIMESTAMP`,
+        ['migration_lunch_breaks_synced_v1', JSON.stringify({ syncedLunchLogs, ranAt: new Date().toISOString() })]
+      );
+    }
   })().catch((err) => {
     attendanceSchemaPromise = null;
     throw err;
@@ -681,7 +708,11 @@ function mergeEmployeeNoteIntoErpNote(existingNote: string, qrNote: string, empN
   return adminBase ? `${adminBase} | ملاحظة الموظف: ${cleanEmp}` : `ملاحظة الموظف: ${cleanEmp}`;
 }
 
-async function syncLogToErpAttendance(logId: number, queryClient?: { query: (sql: string, params?: any[]) => Promise<any> }) {
+async function syncLogToErpAttendance(
+  logId: number,
+  queryClient?: { query: (sql: string, params?: any[]) => Promise<any> },
+  options?: { skipSettingsCheck?: boolean }
+) {
   const dbClient = queryClient || pool;
 
   const logRes = await dbClient.query(`SELECT * FROM attendance_logs WHERE id = $1`, [logId]);
@@ -696,8 +727,10 @@ async function syncLogToErpAttendance(logId: number, queryClient?: { query: (sql
     [log.employee_id]
   );
   const empBranchId = empRowRes.rows[0]?.branch_id ? Number(empRowRes.rows[0].branch_id) : null;
-  const settings = await getAttendanceSettings(empBranchId);
-  if (!settings.auto_sync_to_erp_attendance) return;
+  if (!options?.skipSettingsCheck) {
+    const settings = await getAttendanceSettings(empBranchId);
+    if (!settings.auto_sync_to_erp_attendance) return;
+  }
   const empDefaultArrival = normalizeArrivalHHMM(empRowRes.rows[0]?.scheduled_arrival_time) || '09:00';
   const empDefaultArrival2 = normalizeArrivalHHMM(empRowRes.rows[0]?.scheduled_arrival_time_2);
 
@@ -772,12 +805,17 @@ async function syncLogToErpAttendance(logId: number, queryClient?: { query: (sql
 
   // Fetch ALL existing rows for (employee_id, work_date) so duplicates can never hide QR data
   const existingRes = await dbClient.query(
-    `SELECT id, notes, scheduled_arrival_time, check_in, official_holiday, leave_status, holiday_hours
+    `SELECT id, notes, scheduled_arrival_time, check_in, official_holiday, leave_status, holiday_hours,
+            COALESCE(lunch_out, '') AS lunch_out,
+            COALESCE(lunch_in, '') AS lunch_in,
+            COALESCE(lunch_break_hours, 0) AS lunch_break_hours
      FROM employee_attendance
      WHERE employee_id = $1 AND work_date = $2
      ORDER BY
        (CASE WHEN COALESCE(TRIM(check_in), '') <> '' THEN 4 ELSE 0 END
         + CASE WHEN COALESCE(TRIM(check_out), '') <> '' THEN 4 ELSE 0 END
+        + CASE WHEN COALESCE(TRIM(lunch_out), '') <> '' THEN 2 ELSE 0 END
+        + CASE WHEN COALESCE(TRIM(lunch_in), '') <> '' THEN 2 ELSE 0 END
         + CASE WHEN COALESCE(TRIM(official_holiday), '') <> '' THEN 2 ELSE 0 END
         + CASE WHEN COALESCE(TRIM(leave_status), '') <> '' THEN 2 ELSE 0 END
         + CASE WHEN COALESCE(TRIM(scheduled_arrival_time), '') <> '' THEN 1 ELSE 0 END) DESC,
@@ -801,6 +839,23 @@ async function syncLogToErpAttendance(logId: number, queryClient?: { query: (sql
         : existingSched;
     const finalNote = mergeEmployeeNoteIntoErpNote(String(primaryRow.notes || ''), qrNote, empNote);
 
+    // Preserve any manually-recorded ERP lunch break if there are no QR lunch breaks on this shift
+    const existingManualLunchOut =
+      existingRes.rows.map((r: any) => String(r.lunch_out || '').trim()).find((v: string) => Boolean(v)) || '';
+    const existingManualLunchIn =
+      existingRes.rows.map((r: any) => String(r.lunch_in || '').trim()).find((v: string) => Boolean(v)) || '';
+    const existingManualLunchHours = Math.max(0, Number(primaryRow.lunch_break_hours || 0));
+
+    const effectiveLunchOut = lunchBreaks.length > 0 ? lunchOutStr : existingManualLunchOut;
+    const effectiveLunchIn = lunchBreaks.length > 0 ? lunchInStr : existingManualLunchIn;
+    const effectiveLunchBreakHours = lunchBreaks.length > 0 ? lunchBreakHours : existingManualLunchHours;
+    const effectiveLunchDeductMins =
+      lunchBreaks.length > 0 ? lunchDeductibleMins : Math.max(0, Math.round(existingManualLunchHours * 60));
+    const effectiveFinalMins = isCompleted
+      ? Math.max(0, workMins - firstLeaveMins - secondLeaveMins - effectiveLunchDeductMins)
+      : 0;
+    const effectiveFinalWorkHours = isCompleted ? Math.round((effectiveFinalMins / 60) * 10000) / 10000 : 0;
+
     await dbClient.query(
       `UPDATE employee_attendance SET
         scheduled_arrival_time = $1,
@@ -823,14 +878,14 @@ async function syncLogToErpAttendance(logId: number, queryClient?: { query: (sql
         checkInStr,
         breakOutStr,
         breakInStr,
-        lunchOutStr,
-        lunchInStr,
+        effectiveLunchOut,
+        effectiveLunchIn,
         checkOutStr,
         workHours,
         firstLeaveHours,
         secondLeaveHours,
-        lunchBreakHours,
-        finalWorkHours,
+        effectiveLunchBreakHours,
+        effectiveFinalWorkHours,
         finalNote,
         empNote,
         primaryRow.id
@@ -870,6 +925,20 @@ async function syncLogToErpAttendance(logId: number, queryClient?: { query: (sql
       ]
     );
   }
+}
+
+export async function syncEmployeeQrLogsToErp(employeeId: number) {
+  await ensureAttendanceSchema();
+  const logsRes = await pool.query(
+    `SELECT id FROM attendance_logs WHERE employee_id = $1 ORDER BY work_date ASC, id ASC`,
+    [employeeId]
+  );
+  let syncedCount = 0;
+  for (const row of logsRes.rows) {
+    await syncLogToErpAttendance(Number(row.id), undefined, { skipSettingsCheck: true });
+    syncedCount++;
+  }
+  return { success: true, syncedCount };
 }
 
 export async function getEmployeePersonalLinkInfo(employeeId: number) {
@@ -1530,12 +1599,21 @@ export async function getEmployeeAttendanceStatus(employeeId: number, monthParam
     todayRefCheckIn
   );
 
-  // 3. Monthly attendance movements (joined with per-day scheduled_arrival_time)
+  // 3. Monthly attendance movements (joined with per-day scheduled_arrival_time & ERP lunch fallback)
   const monthLogsRes = await pool.query(
     `SELECT l.*,
             NULLIF((SELECT ea.scheduled_arrival_time FROM employee_attendance ea
                     WHERE ea.employee_id = l.employee_id AND ea.work_date = l.work_date
                     ORDER BY ea.id ASC LIMIT 1), '') AS ea_scheduled_arrival_time,
+            NULLIF((SELECT ea.lunch_out FROM employee_attendance ea
+                    WHERE ea.employee_id = l.employee_id AND ea.work_date = l.work_date
+                    ORDER BY CASE WHEN COALESCE(TRIM(ea.lunch_out), '') <> '' THEN 0 ELSE 1 END, ea.id ASC LIMIT 1), '') AS ea_lunch_out,
+            NULLIF((SELECT ea.lunch_in FROM employee_attendance ea
+                    WHERE ea.employee_id = l.employee_id AND ea.work_date = l.work_date
+                    ORDER BY CASE WHEN COALESCE(TRIM(ea.lunch_in), '') <> '' THEN 0 ELSE 1 END, ea.id ASC LIMIT 1), '') AS ea_lunch_in,
+            COALESCE((SELECT ea.lunch_break_hours FROM employee_attendance ea
+                      WHERE ea.employee_id = l.employee_id AND ea.work_date = l.work_date
+                      ORDER BY CASE WHEN COALESCE(TRIM(ea.lunch_out), '') <> '' THEN 0 ELSE 1 END, ea.id ASC LIMIT 1), 0) AS ea_lunch_break_hours,
             COALESCE(
               (SELECT json_agg(
                 json_build_object(
@@ -1563,8 +1641,22 @@ export async function getEmployeeAttendanceStatus(employeeId: number, monthParam
       eaSched && !isSuggestedOrDefaultArrival(eaSched, emp.scheduled_arrival_time, emp.scheduled_arrival_time_2)
         ? eaSched
         : eaSched || resolveClosestScheduledArrival(inShort, emp.scheduled_arrival_time, emp.scheduled_arrival_time_2);
+    const breaksArr = Array.isArray(r.breaks) ? r.breaks : [];
+    const lunchBreaks = breaksArr.filter((b: any) => b?.break_type === 'lunch');
+    const firstLunch = lunchBreaks[0] || null;
+    const lastLunch = lunchBreaks.length > 0 ? lunchBreaks[lunchBreaks.length - 1] : null;
+    const lunchOutStr = firstLunch?.departed_at
+      ? getAmmanShortTime(new Date(firstLunch.departed_at))
+      : String(r.ea_lunch_out || '').trim();
+    const lunchInStr = lastLunch?.returned_at
+      ? getAmmanShortTime(new Date(lastLunch.returned_at))
+      : String(r.ea_lunch_in || '').trim();
     return {
       ...r,
+      breaks: breaksArr,
+      lunch_out: lunchOutStr,
+      lunch_in: lunchInStr,
+      lunch_break_hours: Number(r.ea_lunch_break_hours || 0),
       scheduled_arrival_time: effectiveSched,
       employee_notes: String(r.employee_notes || ''),
       total_shift_seconds: Number(r.total_shift_seconds || 0),
@@ -2287,9 +2379,32 @@ export async function getAttendanceAdminOverview(explicitBranchId?: number | nul
               NULLIF((SELECT ea.scheduled_arrival_time FROM employee_attendance ea
                       WHERE ea.employee_id = l.employee_id AND ea.work_date = l.work_date
                       ORDER BY ea.id ASC LIMIT 1), '') AS ea_scheduled_arrival_time,
+              NULLIF((SELECT ea.lunch_out FROM employee_attendance ea
+                      WHERE ea.employee_id = l.employee_id AND ea.work_date = l.work_date
+                      ORDER BY CASE WHEN COALESCE(TRIM(ea.lunch_out), '') <> '' THEN 0 ELSE 1 END, ea.id ASC LIMIT 1), '') AS ea_lunch_out,
+              NULLIF((SELECT ea.lunch_in FROM employee_attendance ea
+                      WHERE ea.employee_id = l.employee_id AND ea.work_date = l.work_date
+                      ORDER BY CASE WHEN COALESCE(TRIM(ea.lunch_in), '') <> '' THEN 0 ELSE 1 END, ea.id ASC LIMIT 1), '') AS ea_lunch_in,
+              COALESCE((SELECT ea.lunch_break_hours FROM employee_attendance ea
+                        WHERE ea.employee_id = l.employee_id AND ea.work_date = l.work_date
+                        ORDER BY CASE WHEN COALESCE(TRIM(ea.lunch_out), '') <> '' THEN 0 ELSE 1 END, ea.id ASC LIMIT 1), 0) AS ea_lunch_break_hours,
               (SELECT b.break_type FROM attendance_breaks b
                WHERE b.attendance_log_id = l.id AND b.returned_at IS NULL
-               LIMIT 1) AS active_break_type
+               LIMIT 1) AS active_break_type,
+              COALESCE(
+                (SELECT json_agg(
+                  json_build_object(
+                    'id', b.id,
+                    'break_type', b.break_type,
+                    'departed_at', b.departed_at,
+                    'returned_at', b.returned_at,
+                    'total_seconds', b.total_seconds,
+                    'free_seconds', b.free_seconds,
+                    'deductible_seconds', b.deductible_seconds
+                  ) ORDER BY b.departed_at ASC
+                ) FROM attendance_breaks b WHERE b.attendance_log_id = l.id),
+                '[]'::json
+              ) AS breaks
        FROM attendance_logs l
        JOIN employees e ON e.id = l.employee_id
        WHERE e.branch_id = $2 AND (l.work_date = $1 OR l.status IN ('active', 'on_break'))
@@ -2335,8 +2450,23 @@ export async function getAttendanceAdminOverview(explicitBranchId?: number | nul
       const inMins = parseTimeToMinutes(inShort);
       const schedMins = parseTimeToMinutes(effectiveSched);
       const arrivalDiffMinutes = inMins !== null && schedMins !== null ? inMins - schedMins : null;
+      const breaksArr = Array.isArray(l.breaks) ? l.breaks : [];
+      const lunchBreaks = breaksArr.filter((b: any) => b?.break_type === 'lunch');
+      const firstLunch = lunchBreaks[0] || null;
+      const lastLunch = lunchBreaks.length > 0 ? lunchBreaks[lunchBreaks.length - 1] : null;
+      const lunchOutStr = firstLunch?.departed_at
+        ? getAmmanShortTime(new Date(firstLunch.departed_at))
+        : String(l.ea_lunch_out || '').trim();
+      const lunchInStr = lastLunch?.returned_at
+        ? getAmmanShortTime(new Date(lastLunch.returned_at))
+        : String(l.ea_lunch_in || '').trim();
       return {
         ...l,
+        breaks: breaksArr,
+        lunch_out: lunchOutStr,
+        lunch_in: lunchInStr,
+        lunch_break_hours: Number(l.ea_lunch_break_hours || 0),
+        free_lunch_seconds: Number(l.free_lunch_seconds || 0),
         scheduled_arrival_time: effectiveSched,
         arrival_diff_minutes: arrivalDiffMinutes,
         employee_notes: String(l.employee_notes || ''),

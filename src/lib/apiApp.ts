@@ -1637,6 +1637,16 @@ app.put('/api/attendance/admin/employees/:id/schedule', async (c) => {
   }
 });
 
+app.post('/api/attendance/admin/employees/:id/sync-erp', async (c) => {
+  try {
+    const id = parseInt(c.req.param('id'), 10);
+    const result = await attendanceDb.syncEmployeeQrLogsToErp(id);
+    return c.json(result);
+  } catch (err: any) {
+    return c.json({ success: false, error: err?.message || 'تعذر مزامنة حركات QR مع جدول الدوام' }, 500);
+  }
+});
+
 app.get('/api/attendance/admin/employees/:id/early-requests', async (c) => {
   try {
     const id = parseInt(c.req.param('id'), 10);

@@ -4463,6 +4463,8 @@ async function createEmployeeAttendance(empId, data = {}) {
        ORDER BY
          (CASE WHEN COALESCE(TRIM(check_in), '') <> '' THEN 4 ELSE 0 END
           + CASE WHEN COALESCE(TRIM(check_out), '') <> '' THEN 4 ELSE 0 END
+          + CASE WHEN COALESCE(TRIM(lunch_out), '') <> '' THEN 2 ELSE 0 END
+          + CASE WHEN COALESCE(TRIM(lunch_in), '') <> '' THEN 2 ELSE 0 END
           + CASE WHEN COALESCE(TRIM(official_holiday), '') <> '' THEN 2 ELSE 0 END
           + CASE WHEN COALESCE(TRIM(leave_status), '') <> '' THEN 2 ELSE 0 END
           + CASE WHEN COALESCE(TRIM(scheduled_arrival_time), '') <> '' THEN 1 ELSE 0 END) DESC,

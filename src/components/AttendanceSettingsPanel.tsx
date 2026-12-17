@@ -4,7 +4,8 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   formatAmmanDateTimeAr,
   formatAmmanShortTime12Ar,
-  formatSecondsHoursMinutesAr
+  formatSecondsHoursMinutesAr,
+  parseTimeToMinutes
 } from '@/lib/ammanTime';
 import { BRANCH_CHANGED_EVENT } from '@/lib/branchClient';
 import {
@@ -75,6 +76,16 @@ interface EmployeeScheduleRow {
   lunch_break_allowed?: boolean;
 }
 
+interface TodayLogBreak {
+  id: number;
+  break_type: 'regular' | 'lunch';
+  departed_at: string;
+  returned_at: string | null;
+  total_seconds: number;
+  free_seconds: number;
+  deductible_seconds: number;
+}
+
 interface TodayLogRow {
   id: number;
   employee_id: number;
@@ -87,11 +98,26 @@ interface TodayLogRow {
   check_out_at: string | null;
   total_shift_seconds: number;
   deductible_break_seconds: number;
+  free_lunch_seconds?: number;
   net_work_seconds: number;
   is_early_checkin?: boolean;
   scheduled_arrival_time?: string;
   arrival_diff_minutes?: number | null;
   employee_notes?: string;
+  lunch_out?: string;
+  lunch_in?: string;
+  lunch_break_hours?: number;
+  breaks?: TodayLogBreak[];
+}
+
+function formatHHMM12Ar(hhmm?: string | null): string {
+  const mins = parseTimeToMinutes(hhmm);
+  if (mins === null) return '';
+  const h24 = Math.floor(mins / 60);
+  const m = mins % 60;
+  const period = h24 >= 12 ? 'م' : 'ص';
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${String(h12).padStart(2, '0')}:${String(m).padStart(2, '0')} ${period}`;
 }
 
 const WEEKDAYS_AR = ['الجمعة', 'السبت', 'الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'بدون'];
@@ -1510,12 +1536,13 @@ export default function AttendanceSettingsPanel() {
                 <span className="mod-header-total-pill">السجلات: {todayLogs.length}</span>
               </div>
               <div className="table-responsive">
-                <table className="custom-table" style={{ marginBottom: 0, minWidth: 740 }}>
+                <table className="custom-table" style={{ marginBottom: 0, minWidth: 880 }}>
                   <thead>
                     <tr style={{ background: '#f1f5f9' }}>
                       <th>الموظف</th>
                       <th style={{ textAlign: 'center' }}>التاريخ</th>
                       <th style={{ textAlign: 'center' }}>الدخول</th>
+                      <th style={{ textAlign: 'center', background: '#e0f2fe', color: '#075985', minWidth: 160 }}>🍽️ مغادرة الغداء</th>
                       <th style={{ textAlign: 'center' }}>الخروج</th>
                       <th style={{ textAlign: 'center' }}>مغادرات مخصومة</th>
                       <th style={{ textAlign: 'center' }}>صافي الساعات</th>
@@ -1527,12 +1554,59 @@ export default function AttendanceSettingsPanel() {
                   <tbody>
                     {todayLogs.length === 0 ? (
                       <tr>
-                        <td colSpan={9} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                        <td colSpan={10} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
                           لم يسجل أي موظف دخوله اليوم عبر QR بعد.
                         </td>
                       </tr>
                     ) : (
-                      todayLogs.map((log) => (
+                      todayLogs.map((log) => {
+                        const allBreaks = Array.isArray(log.breaks) ? log.breaks : [];
+                        const lunchBreaks = allBreaks.filter((b) => b.break_type === 'lunch');
+                        const openLunchBreak = lunchBreaks.find((b) => !b.returned_at) || null;
+                        const firstLunch = lunchBreaks[0] || null;
+                        const lastLunch = lunchBreaks.length > 0 ? lunchBreaks[lunchBreaks.length - 1] : null;
+                        const lunchTotalSec = lunchBreaks
+                          .filter((b) => Boolean(b.returned_at))
+                          .reduce((sum, b) => sum + Number(b.total_seconds || 0), 0);
+                        const lunchDeductSec = lunchBreaks
+                          .filter((b) => Boolean(b.returned_at))
+                          .reduce((sum, b) => sum + Number(b.deductible_seconds || 0), 0);
+
+                        const manualLunchOut = !firstLunch ? String(log.lunch_out || '').trim() : '';
+                        const manualLunchIn = !firstLunch ? String(log.lunch_in || '').trim() : '';
+                        const manualLunchOutMins = parseTimeToMinutes(manualLunchOut);
+                        const manualLunchInMins = parseTimeToMinutes(manualLunchIn);
+                        let manualLunchTotalMins: number | null = null;
+                        if (manualLunchOutMins !== null && manualLunchInMins !== null) {
+                          manualLunchTotalMins =
+                            manualLunchInMins >= manualLunchOutMins
+                              ? manualLunchInMins - manualLunchOutMins
+                              : 1440 - manualLunchOutMins + manualLunchInMins;
+                        }
+                        const manualLunchDeductSec = Math.max(0, Math.round(Number(log.lunch_break_hours || 0) * 3600));
+
+                        const hasLunchRecord = Boolean(firstLunch || manualLunchOut || manualLunchIn);
+                        const lunchStartLabel = firstLunch?.departed_at
+                          ? formatAmmanShortTime12Ar(firstLunch.departed_at)
+                          : formatHHMM12Ar(manualLunchOut);
+                        const lunchEndLabel = openLunchBreak
+                          ? 'الآن'
+                          : lastLunch?.returned_at
+                            ? formatAmmanShortTime12Ar(lastLunch.returned_at)
+                            : manualLunchIn
+                              ? formatHHMM12Ar(manualLunchIn)
+                              : manualLunchOut
+                                ? 'لم يعد بعد'
+                                : '';
+                        const isLunchCurrentlyOpen = Boolean(openLunchBreak || (manualLunchOut && !manualLunchIn));
+                        const displayLunchTotalSec = firstLunch
+                          ? lunchTotalSec
+                          : manualLunchTotalMins !== null
+                            ? manualLunchTotalMins * 60
+                            : 0;
+                        const displayLunchDeductSec = firstLunch ? lunchDeductSec : manualLunchDeductSec;
+
+                        return (
                         <tr key={log.id}>
                           <td>
                             <div style={{ fontWeight: 800 }}>{log.employee_name}</div>
@@ -1608,6 +1682,67 @@ export default function AttendanceSettingsPanel() {
                               </div>
                             )}
                           </td>
+                          <td style={{ textAlign: 'center', background: hasLunchRecord ? '#f0f9ff' : 'transparent' }}>
+                            {hasLunchRecord ? (
+                              <div>
+                                <div style={{ fontWeight: 800, color: '#075985', fontSize: '0.82rem', whiteSpace: 'nowrap' }}>
+                                  {lunchStartLabel}
+                                  {lunchEndLabel ? ` ← ${lunchEndLabel}` : ''}
+                                </div>
+                                {isLunchCurrentlyOpen ? (
+                                  <div
+                                    style={{
+                                      display: 'inline-block',
+                                      marginTop: 3,
+                                      padding: '1px 7px',
+                                      borderRadius: 999,
+                                      fontSize: '0.7rem',
+                                      fontWeight: 800,
+                                      background: '#fef3c7',
+                                      color: '#92400e',
+                                      border: '1px solid #fcd34d'
+                                    }}
+                                  >
+                                    🍽️ في مغادرة غداء
+                                  </div>
+                                ) : displayLunchDeductSec > 0 ? (
+                                  <div
+                                    style={{
+                                      display: 'inline-block',
+                                      marginTop: 3,
+                                      padding: '1px 7px',
+                                      borderRadius: 999,
+                                      fontSize: '0.7rem',
+                                      fontWeight: 800,
+                                      background: '#fee2e2',
+                                      color: '#b91c1c',
+                                      border: '1px solid #fca5a5'
+                                    }}
+                                  >
+                                    🍽️ {formatSecondsHoursMinutesAr(displayLunchTotalSec)} (خصم {formatSecondsHoursMinutesAr(displayLunchDeductSec)})
+                                  </div>
+                                ) : (
+                                  <div
+                                    style={{
+                                      display: 'inline-block',
+                                      marginTop: 3,
+                                      padding: '1px 7px',
+                                      borderRadius: 999,
+                                      fontSize: '0.7rem',
+                                      fontWeight: 800,
+                                      background: '#dcfce7',
+                                      color: '#047857',
+                                      border: '1px solid #86efac'
+                                    }}
+                                  >
+                                    🍽️ {formatSecondsHoursMinutesAr(displayLunchTotalSec)} (مجانية)
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <span style={{ color: '#94a3b8' }}>—</span>
+                            )}
+                          </td>
                           <td style={{ textAlign: 'center' }}>
                             {log.check_out_at ? formatAmmanShortTime12Ar(log.check_out_at) : '—'}
                           </td>
@@ -1680,7 +1815,8 @@ export default function AttendanceSettingsPanel() {
                             )}
                           </td>
                         </tr>
-                      ))
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
