@@ -1,5 +1,6 @@
 export type ErpPageKey =
   | 'daily'
+  | 'pos'
   | 'sales'
   | 'expenses'
   | 'suppliers'
@@ -43,6 +44,7 @@ export interface ErpPageMeta {
 
 export const ALL_ERP_PAGES: ErpPageMeta[] = [
   { key: 'daily', label: 'دفتر اليومية', icon: '📅', group: 'operations', description: 'إدخال ومتابعة الحركات اليومية والمبيعات والمصاريف' },
+  { key: 'pos', label: 'نقاط البيع والمخزون (POS)', icon: '🛍️', group: 'operations', description: 'شاشة الكاشير السريعة، إدارة منتجات ومتغيرات الألبسة، المرتجعات والتبديل، والمخزون' },
   { key: 'sales', label: 'المبيعات', icon: '🛒', group: 'operations', description: 'كشف وتحليلات المبيعات اليومية والشهرية' },
   { key: 'expenses', label: 'المصاريف', icon: '💳', group: 'operations', description: 'سجل المصاريف التشغيلية والثابتة وعدد القطع المباعة' },
   { key: 'suppliers', label: 'الموردون', icon: '🚚', group: 'operations', description: 'حسابات وفواتير ودفعات الموردين' },
@@ -152,6 +154,7 @@ export const ROLE_TEMPLATES: RoleTemplateMeta[] = [
     permissions: {
       pages: [
         'daily',
+        'pos',
         'sales',
         'expenses',
         'suppliers',
@@ -182,7 +185,7 @@ export const ROLE_TEMPLATES: RoleTemplateMeta[] = [
     bg: '#dcfce7',
     description: 'إدخال دفتر اليومية ومتابعة المبيعات والمصاريف لليوم الحالي فقط بدون حذف',
     permissions: {
-      pages: ['daily', 'sales', 'expenses'],
+      pages: ['daily', 'pos', 'sales', 'expenses'],
       actions: {
         can_create_edit: true,
         can_delete: false,

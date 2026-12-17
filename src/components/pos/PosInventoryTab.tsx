@@ -1,0 +1,661 @@
+'use client';
+import React, { useState, useMemo } from 'react';
+import type { PosLang, PosProduct, PosVariant } from '@/lib/posTypes';
+import { getPosText } from '@/lib/posI18n';
+
+interface PosInventoryTabProps {
+  lang: PosLang;
+  isManager: boolean;
+  products: PosProduct[];
+  categories: string[];
+  currencySymbol: string;
+  onRefresh: () => Promise<void>;
+  onSeedDemo: () => Promise<void>;
+  seeding: boolean;
+}
+
+interface VariantDraft {
+  id?: number;
+  color: string;
+  size: string;
+  sku: string;
+  barcode: string;
+  cost_price: string;
+  sale_price: string;
+  discount_percent: string;
+  stock_qty: string;
+  min_stock_alert: string;
+}
+
+const EMPTY_VARIANT = (): VariantDraft => ({
+  color: '',
+  size: '',
+  sku: '',
+  barcode: '',
+  cost_price: '',
+  sale_price: '',
+  discount_percent: '0',
+  stock_qty: '0',
+  min_stock_alert: '3'
+});
+
+function fmt(val: number): string {
+  return (Number(val) || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+
+export default function PosInventoryTab({
+  lang,
+  isManager,
+  products,
+  categories,
+  currencySymbol,
+  onRefresh,
+  onSeedDemo,
+  seeding
+}: PosInventoryTabProps) {
+  const t = getPosText(lang);
+  const isAr = lang === 'ar';
+
+  const [search, setSearch] = useState('');
+  const [catFilter, setCatFilter] = useState('all');
+  const [stockFilter, setStockFilter] = useState<'all' | 'low' | 'out'>('all');
+
+  // Product modal state
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingId, setEditingId] = useState<number | null>(null);
+  const [name, setName] = useState('');
+  const [nameEn, setNameEn] = useState('');
+  const [modelCode, setModelCode] = useState('');
+  const [category, setCategory] = useState('');
+  const [brand, setBrand] = useState('');
+  const [season, setSeason] = useState('');
+  const [fabric, setFabric] = useState('');
+  const [variantsDraft, setVariantsDraft] = useState<VariantDraft[]>([EMPTY_VARIANT()]);
+  const [saving, setSaving] = useState(false);
+
+  // Stock adjustment modal
+  const [adjustVariant, setAdjustVariant] = useState<PosVariant | null>(null);
+  const [adjustMode, setAdjustMode] = useState<'set' | 'delta'>('delta');
+  const [adjustQty, setAdjustQty] = useState('');
+  const [adjustNotes, setAdjustNotes] = useState('');
+  const [adjustSaving, setAdjustSaving] = useState(false);
+
+  const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const filteredProducts = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return products.filter((p) => {
+      if (catFilter !== 'all' && p.category !== catFilter) return false;
+      if (stockFilter === 'low' && !p.variants.some((v) => v.stock_qty > 0 && v.stock_qty <= v.min_stock_alert)) {
+        return false;
+      }
+      if (stockFilter === 'out' && !p.variants.some((v) => v.stock_qty <= 0)) {
+        return false;
+      }
+      if (!q) return true;
+      if (
+        p.name.toLowerCase().includes(q) ||
+        p.name_en.toLowerCase().includes(q) ||
+        p.model_code.toLowerCase().includes(q) ||
+        p.brand.toLowerCase().includes(q) ||
+        p.category.toLowerCase().includes(q)
+      ) {
+        return true;
+      }
+      return p.variants.some(
+        (v) =>
+          v.sku.toLowerCase().includes(q) ||
+          v.barcode.toLowerCase().includes(q) ||
+          v.color.toLowerCase().includes(q) ||
+          v.size.toLowerCase().includes(q)
+      );
+    });
+  }, [products, search, catFilter, stockFilter]);
+
+  const openCreateModal = () => {
+    setEditingId(null);
+    setName('');
+    setNameEn('');
+    setModelCode('');
+    setCategory(categories[0] || 'قمصان رجالي');
+    setBrand('');
+    setSeason('كل المواسم');
+    setFabric('');
+    setVariantsDraft([EMPTY_VARIANT()]);
+    setModalOpen(true);
+  };
+
+  const openEditModal = (p: PosProduct) => {
+    setEditingId(p.id);
+    setName(p.name);
+    setNameEn(p.name_en);
+    setModelCode(p.model_code);
+    setCategory(p.category);
+    setBrand(p.brand);
+    setSeason(p.season);
+    setFabric(p.fabric);
+    setVariantsDraft(
+      p.variants.length > 0
+        ? p.variants.map((v) => ({
+            id: v.id,
+            color: v.color,
+            size: v.size,
+            sku: v.sku,
+            barcode: v.barcode,
+            cost_price: String(v.cost_price),
+            sale_price: String(v.sale_price),
+            discount_percent: String(v.discount_percent),
+            stock_qty: String(v.stock_qty),
+            min_stock_alert: String(v.min_stock_alert)
+          }))
+        : [EMPTY_VARIANT()]
+    );
+    setModalOpen(true);
+  };
+
+  const handleSaveProduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) return;
+    setSaving(true);
+    setMsg(null);
+    try {
+      const payload = {
+        name: name.trim(),
+        name_en: nameEn.trim(),
+        model_code: modelCode.trim(),
+        category: category.trim() || 'عام',
+        brand: brand.trim(),
+        season: season.trim(),
+        fabric: fabric.trim(),
+        variants: variantsDraft.map((v) => ({
+          id: v.id,
+          color: v.color.trim() || 'افتراضي',
+          size: v.size.trim() || 'Free',
+          sku: v.sku.trim(),
+          barcode: v.barcode.trim(),
+          cost_price: parseFloat(v.cost_price) || 0,
+          sale_price: parseFloat(v.sale_price) || 0,
+          discount_percent: parseFloat(v.discount_percent) || 0,
+          stock_qty: parseInt(v.stock_qty, 10) || 0,
+          min_stock_alert: parseInt(v.min_stock_alert, 10) || 3
+        }))
+      };
+
+      const url = editingId ? `/api/pos/products/${editingId}` : '/api/pos/products';
+      const method = editingId ? 'PUT' : 'POST';
+      const res = await fetch(url, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data?.error || 'فشل حفظ المنتج');
+      setModalOpen(false);
+      setMsg({ type: 'ok', text: isAr ? '✅ تم حفظ المنتج ومتغيراته بنجاح' : '✅ Product saved successfully' });
+      await onRefresh();
+    } catch (err: any) {
+      setMsg({ type: 'err', text: err?.message || 'Error' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteProduct = async (p: PosProduct) => {
+    const ok = window.confirm(
+      isAr ? `هل تريد حذف/أرشفة المنتج "${p.name}"؟` : `Delete/archive product "${p.name_en || p.name}"?`
+    );
+    if (!ok) return;
+    try {
+      const res = await fetch(`/api/pos/products/${p.id}`, { method: 'DELETE' });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data?.error || 'فشل الحذف');
+      await onRefresh();
+    } catch (err: any) {
+      setMsg({ type: 'err', text: err?.message || 'Error' });
+    }
+  };
+
+  const handleQuickAdjustSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adjustVariant) return;
+    setAdjustSaving(true);
+    try {
+      const res = await fetch('/api/pos/stock-adjustment', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          variant_id: adjustVariant.id,
+          mode: adjustMode,
+          quantity: parseInt(adjustQty, 10) || 0,
+          notes: adjustNotes.trim()
+        })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data?.error || 'فشل تعديل المخزون');
+      setAdjustVariant(null);
+      setAdjustQty('');
+      setAdjustNotes('');
+      setMsg({ type: 'ok', text: isAr ? '✅ تم تحديث كمية المخزون وتسجيل حركة الجرد' : '✅ Stock adjusted & logged' });
+      await onRefresh();
+    } catch (err: any) {
+      setMsg({ type: 'err', text: err?.message || 'Error' });
+    } finally {
+      setAdjustSaving(false);
+    }
+  };
+
+  return (
+    <div style={{ display: 'grid', gap: '0.85rem' }}>
+      {/* Action & Filter Bar */}
+      <div className="card" style={{ padding: '0.85rem', marginBottom: 0 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem', marginBottom: '0.7rem' }}>
+          <div style={{ fontWeight: 900, fontSize: '1rem', color: '#0f172a' }}>
+            👕 {t.tabInventory} ({products.length})
+          </div>
+          <div style={{ display: 'flex', gap: '0.45rem', flexWrap: 'wrap' }}>
+            {products.length === 0 && isManager && (
+              <button type="button" className="btn btn-secondary btn-sm" disabled={seeding} onClick={onSeedDemo}>
+                ✨ {seeding ? t.processing : t.seedDemoBtn}
+              </button>
+            )}
+            {isManager && (
+              <button type="button" className="btn btn-primary btn-sm" onClick={openCreateModal} style={{ fontWeight: 800 }}>
+                {t.addProductBtn}
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+          <input
+            type="text"
+            className="form-input"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder={t.searchPlaceholder}
+            style={{ flex: 1, minWidth: '220px', height: '36px' }}
+          />
+          <select
+            className="form-input"
+            value={catFilter}
+            onChange={(e) => setCatFilter(e.target.value)}
+            style={{ height: '36px', fontWeight: 700 }}
+          >
+            <option value="all">{t.allCategories}</option>
+            {categories.map((c) => (
+              <option key={c} value={c}>{c}</option>
+            ))}
+          </select>
+          <div style={{ display: 'inline-flex', gap: '0.3rem' }}>
+            {(['all', 'low', 'out'] as const).map((sf) => (
+              <button
+                key={sf}
+                type="button"
+                onClick={() => setStockFilter(sf)}
+                style={{
+                  height: '36px',
+                  padding: '0 10px',
+                  borderRadius: '8px',
+                  border: '1px solid',
+                  borderColor: stockFilter === sf ? '#2563eb' : '#cbd5e1',
+                  background: stockFilter === sf ? '#eff6ff' : '#fff',
+                  color: stockFilter === sf ? '#1d4ed8' : '#334155',
+                  fontWeight: 700,
+                  fontSize: '0.78rem',
+                  cursor: 'pointer'
+                }}
+              >
+                {sf === 'all' ? (isAr ? 'الكل' : 'All') : sf === 'low' ? `⚠️ ${t.lowStock}` : `⛔ ${t.outOfStock}`}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {msg && (
+          <div
+            style={{
+              marginTop: '0.6rem',
+              padding: '0.5rem 0.75rem',
+              borderRadius: '8px',
+              fontSize: '0.82rem',
+              fontWeight: 700,
+              background: msg.type === 'ok' ? '#ecfdf5' : '#fef2f2',
+              color: msg.type === 'ok' ? '#047857' : '#b91c1c'
+            }}
+          >
+            {msg.text}
+          </div>
+        )}
+      </div>
+
+      {/* Products & Variants Table */}
+      <div className="card" style={{ padding: '0.85rem', marginBottom: 0 }}>
+        <div className="table-responsive">
+          <table className="custom-table">
+            <thead>
+              <tr>
+                <th>{t.productName} / {t.modelCode}</th>
+                <th>{t.category}</th>
+                <th>{t.color} / {t.size}</th>
+                <th>{t.sku} / {t.barcode}</th>
+                {isManager && <th style={{ textAlign: 'center' }}>{t.costPrice}</th>}
+                <th style={{ textAlign: 'center' }}>{t.salePrice}</th>
+                <th style={{ textAlign: 'center' }}>{t.stockQty}</th>
+                {isManager && <th style={{ textAlign: 'center' }}>{t.actions}</th>}
+              </tr>
+            </thead>
+            <tbody>
+              {filteredProducts.length === 0 ? (
+                <tr>
+                  <td colSpan={isManager ? 8 : 6} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                    {t.noData}
+                  </td>
+                </tr>
+              ) : (
+                filteredProducts.flatMap((p) =>
+                  p.variants.map((v, idx) => {
+                    const out = v.stock_qty <= 0;
+                    const low = !out && v.stock_qty <= v.min_stock_alert;
+                    return (
+                      <tr key={v.id}>
+                        {idx === 0 && (
+                          <td rowSpan={p.variants.length} style={{ verticalAlign: 'top', background: '#f8fafc', fontWeight: 800 }}>
+                            <div>{isAr ? p.name : p.name_en || p.name}</div>
+                            <div style={{ fontSize: '0.74rem', color: '#64748b', fontWeight: 600 }}>
+                              {p.model_code} {p.brand ? `• ${p.brand}` : ''} {p.fabric ? `• ${p.fabric}` : ''}
+                            </div>
+                            {isManager && (
+                              <div style={{ display: 'flex', gap: '0.35rem', marginTop: '0.45rem' }}>
+                                <button type="button" className="btn btn-secondary btn-sm" style={{ fontSize: '0.72rem', padding: '2px 8px' }} onClick={() => openEditModal(p)}>
+                                  ✏️ {t.edit}
+                                </button>
+                                <button type="button" className="btn btn-secondary btn-sm" style={{ fontSize: '0.72rem', padding: '2px 8px', color: '#dc2626' }} onClick={() => handleDeleteProduct(p)}>
+                                  🗑️
+                                </button>
+                              </div>
+                            )}
+                          </td>
+                        )}
+                        {idx === 0 && (
+                          <td rowSpan={p.variants.length} style={{ verticalAlign: 'top', fontWeight: 700, color: '#334155' }}>
+                            {p.category}
+                          </td>
+                        )}
+                        <td style={{ fontWeight: 700 }}>
+                          <span style={{ color: '#0f172a' }}>{v.color}</span> /{' '}
+                          <span style={{ color: '#1d4ed8', fontWeight: 800 }}>{v.size}</span>
+                        </td>
+                        <td style={{ fontSize: '0.78rem', fontFamily: 'monospace', color: '#475569' }}>
+                          <div>{v.sku}</div>
+                          <div style={{ color: '#94a3b8' }}>{v.barcode}</div>
+                        </td>
+                        {isManager && (
+                          <td style={{ textAlign: 'center', fontWeight: 700, color: '#475569' }}>
+                            {fmt(v.cost_price)} {currencySymbol}
+                          </td>
+                        )}
+                        <td style={{ textAlign: 'center', fontWeight: 800, color: '#059669' }}>
+                          {fmt(v.sale_price)} {currencySymbol}
+                          {v.discount_percent > 0 && (
+                            <span style={{ display: 'block', fontSize: '0.7rem', color: '#dc2626' }}>
+                              -{v.discount_percent}%
+                            </span>
+                          )}
+                        </td>
+                        <td style={{ textAlign: 'center' }}>
+                          <span
+                            style={{
+                              display: 'inline-block',
+                              padding: '3px 10px',
+                              borderRadius: '14px',
+                              fontWeight: 900,
+                              fontSize: '0.82rem',
+                              background: out ? '#fee2e2' : low ? '#fef3c7' : '#dcfce7',
+                              color: out ? '#b91c1c' : low ? '#b45309' : '#15803d'
+                            }}
+                          >
+                            {v.stock_qty}
+                          </span>
+                        </td>
+                        {isManager && (
+                          <td style={{ textAlign: 'center' }}>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              style={{ fontSize: '0.74rem', padding: '3px 8px' }}
+                              onClick={() => {
+                                setAdjustVariant({ ...v, product_name: p.name });
+                                setAdjustMode('delta');
+                                setAdjustQty('');
+                                setAdjustNotes('');
+                              }}
+                            >
+                              ⚖️ {t.adjustStockBtn}
+                            </button>
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })
+                )
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Add / Edit Product + Variants Modal */}
+      {modalOpen && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15,23,42,0.55)',
+            zIndex: 9998,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '1rem'
+          }}
+          onClick={() => setModalOpen(false)}
+        >
+          <div
+            style={{
+              background: '#fff',
+              borderRadius: '14px',
+              width: '920px',
+              maxWidth: '96vw',
+              maxHeight: '92vh',
+              overflowY: 'auto',
+              padding: '1.1rem',
+              boxShadow: '0 24px 60px rgba(15,23,42,0.3)'
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.85rem' }}>
+              <h3 style={{ margin: 0, fontWeight: 900, color: '#0f172a' }}>
+                {editingId ? (isAr ? '✏️ تعديل المنتج ومتغيراته' : '✏️ Edit Product & Variants') : t.addProductBtn}
+              </h3>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setModalOpen(false)}>✕</button>
+            </div>
+
+            <form onSubmit={handleSaveProduct}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '0.6rem', marginBottom: '0.85rem' }}>
+                <div>
+                  <label style={{ fontSize: '0.78rem', fontWeight: 700 }}>{t.productName} *</label>
+                  <input type="text" className="form-input" required value={name} onChange={(e) => setName(e.target.value)} style={{ width: '100%' }} />
+                </div>
+                <div>
+                  <label style={{ fontSize: '0.78rem', fontWeight: 700 }}>{t.productNameEn}</label>
+                  <input type="text" className="form-input" value={nameEn} onChange={(e) => setNameEn(e.target.value)} style={{ width: '100%' }} />
+                </div>
+                <div>
+                  <label style={{ fontSize: '0.78rem', fontWeight: 700 }}>{t.modelCode}</label>
+                  <input type="text" className="form-input" value={modelCode} onChange={(e) => setModelCode(e.target.value)} placeholder="SH-101" style={{ width: '100%' }} />
+                </div>
+                <div>
+                  <label style={{ fontSize: '0.78rem', fontWeight: 700 }}>{t.category}</label>
+                  <input type="text" className="form-input" value={category} onChange={(e) => setCategory(e.target.value)} placeholder="قمصان رجالي" style={{ width: '100%' }} />
+                </div>
+                <div>
+                  <label style={{ fontSize: '0.78rem', fontWeight: 700 }}>{t.brand}</label>
+                  <input type="text" className="form-input" value={brand} onChange={(e) => setBrand(e.target.value)} style={{ width: '100%' }} />
+                </div>
+                <div>
+                  <label style={{ fontSize: '0.78rem', fontWeight: 700 }}>{t.season}</label>
+                  <input type="text" className="form-input" value={season} onChange={(e) => setSeason(e.target.value)} style={{ width: '100%' }} />
+                </div>
+                <div>
+                  <label style={{ fontSize: '0.78rem', fontWeight: 700 }}>{t.fabric}</label>
+                  <input type="text" className="form-input" value={fabric} onChange={(e) => setFabric(e.target.value)} style={{ width: '100%' }} />
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.45rem' }}>
+                <div style={{ fontWeight: 800, fontSize: '0.9rem', color: '#1e3a8a' }}>{t.variantsTitle}</div>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setVariantsDraft((prev) => [...prev, EMPTY_VARIANT()])}
+                >
+                  {t.addVariantRow}
+                </button>
+              </div>
+
+              <div className="table-responsive" style={{ marginBottom: '0.9rem' }}>
+                <table className="custom-table">
+                  <thead>
+                    <tr>
+                      <th>{t.color}</th>
+                      <th>{t.size}</th>
+                      <th>{t.sku}</th>
+                      <th>{t.barcode}</th>
+                      <th>{t.costPrice}</th>
+                      <th>{t.salePrice}</th>
+                      <th>{t.discountPct}</th>
+                      <th>{t.stockQty}</th>
+                      <th>{t.minAlert}</th>
+                      <th></th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {variantsDraft.map((vd, i) => (
+                      <tr key={i}>
+                        <td>
+                          <input type="text" className="table-input" placeholder="أسود" value={vd.color} onChange={(e) => setVariantsDraft((p) => p.map((x, idx) => (idx === i ? { ...x, color: e.target.value } : x)))} />
+                        </td>
+                        <td>
+                          <input type="text" className="table-input" placeholder="M / 34" style={{ width: '64px' }} value={vd.size} onChange={(e) => setVariantsDraft((p) => p.map((x, idx) => (idx === i ? { ...x, size: e.target.value } : x)))} />
+                        </td>
+                        <td>
+                          <input type="text" className="table-input" placeholder="Auto" style={{ width: '95px' }} value={vd.sku} onChange={(e) => setVariantsDraft((p) => p.map((x, idx) => (idx === i ? { ...x, sku: e.target.value } : x)))} />
+                        </td>
+                        <td>
+                          <input type="text" className="table-input" placeholder="Auto" style={{ width: '115px' }} value={vd.barcode} onChange={(e) => setVariantsDraft((p) => p.map((x, idx) => (idx === i ? { ...x, barcode: e.target.value } : x)))} />
+                        </td>
+                        <td>
+                          <input type="number" step="any" min="0" className="table-input" style={{ width: '72px' }} value={vd.cost_price} onChange={(e) => setVariantsDraft((p) => p.map((x, idx) => (idx === i ? { ...x, cost_price: e.target.value } : x)))} />
+                        </td>
+                        <td>
+                          <input type="number" step="any" min="0" className="table-input" style={{ width: '72px' }} value={vd.sale_price} onChange={(e) => setVariantsDraft((p) => p.map((x, idx) => (idx === i ? { ...x, sale_price: e.target.value } : x)))} />
+                        </td>
+                        <td>
+                          <input type="number" step="any" min="0" max="100" className="table-input" style={{ width: '55px' }} value={vd.discount_percent} onChange={(e) => setVariantsDraft((p) => p.map((x, idx) => (idx === i ? { ...x, discount_percent: e.target.value } : x)))} />
+                        </td>
+                        <td>
+                          <input type="number" min="0" className="table-input" style={{ width: '60px' }} value={vd.stock_qty} onChange={(e) => setVariantsDraft((p) => p.map((x, idx) => (idx === i ? { ...x, stock_qty: e.target.value } : x)))} />
+                        </td>
+                        <td>
+                          <input type="number" min="0" className="table-input" style={{ width: '55px' }} value={vd.min_stock_alert} onChange={(e) => setVariantsDraft((p) => p.map((x, idx) => (idx === i ? { ...x, min_stock_alert: e.target.value } : x)))} />
+                        </td>
+                        <td>
+                          {variantsDraft.length > 1 && !vd.id && (
+                            <button type="button" onClick={() => setVariantsDraft((p) => p.filter((_, idx) => idx !== i))} style={{ border: 'none', background: 'none', color: '#dc2626', cursor: 'pointer', fontWeight: 900 }}>
+                              ✕
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setModalOpen(false)}>
+                  {t.cancel}
+                </button>
+                <button type="submit" className="btn btn-primary btn-sm" disabled={saving} style={{ fontWeight: 800 }}>
+                  {saving ? t.processing : `💾 ${t.save}`}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Stock Audit / Adjustment Modal */}
+      {adjustVariant && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15,23,42,0.55)',
+            zIndex: 9998,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '1rem'
+          }}
+          onClick={() => setAdjustVariant(null)}
+        >
+          <div
+            style={{ background: '#fff', borderRadius: '12px', width: '420px', maxWidth: '94vw', padding: '1rem' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 style={{ margin: '0 0 0.65rem', fontWeight: 900 }}>
+              ⚖️ {t.adjustStockBtn}
+            </h3>
+            <div style={{ fontSize: '0.84rem', fontWeight: 700, color: '#334155', marginBottom: '0.75rem' }}>
+              {adjustVariant.product_name} ({adjustVariant.color} / {adjustVariant.size}) —{' '}
+              <span style={{ color: '#1d4ed8' }}>{isAr ? 'الرصيد الحالي:' : 'Current:'} {adjustVariant.stock_qty}</span>
+            </div>
+            <form onSubmit={handleQuickAdjustSubmit} style={{ display: 'grid', gap: '0.6rem' }}>
+              <select
+                className="form-input"
+                value={adjustMode}
+                onChange={(e) => setAdjustMode(e.target.value as 'set' | 'delta')}
+              >
+                <option value="delta">{isAr ? 'إضافة / خصم كمية (مثال: +5 أو -2)' : 'Add / Subtract Delta (+5 or -2)'}</option>
+                <option value="set">{isAr ? 'تحديد الرصيد الفعلي بعد الجرد' : 'Set Exact Counted Stock'}</option>
+              </select>
+              <input
+                type="number"
+                required
+                className="form-input"
+                placeholder={adjustMode === 'delta' ? '+5 / -2' : String(adjustVariant.stock_qty)}
+                value={adjustQty}
+                onChange={(e) => setAdjustQty(e.target.value)}
+              />
+              <input
+                type="text"
+                className="form-input"
+                placeholder={isAr ? 'ملاحظات الجرد (مثال: جرد شهري / تالف)' : 'Audit note'}
+                value={adjustNotes}
+                onChange={(e) => setAdjustNotes(e.target.value)}
+              />
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setAdjustVariant(null)}>
+                  {t.cancel}
+                </button>
+                <button type="submit" className="btn btn-primary btn-sm" disabled={adjustSaving}>
+                  {adjustSaving ? t.processing : t.save}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

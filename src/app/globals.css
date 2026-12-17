@@ -2802,3 +2802,11 @@ body.erp-no-print #btnPrint {
   display: none !important;
 }
 
+
+
+/* POS & Inventory Responsive Layout */
+@media (max-width: 980px) {
+  .pos-checkout-grid {
+    grid-template-columns: 1fr !important;
+  }
+}

@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import HeaderSection from './HeaderSection';
 import DailyJournalSection from './DailyJournalSection';
+import PosSection from './pos/PosSection';
 import SalesModuleSection from './SalesModuleSection';
 import FinancialModulesSection from './FinancialModulesSection';
 import SoldItemsLedgerSection from './SoldItemsLedgerSection';
@@ -181,6 +182,7 @@ function ErpWorkspaceShell({ user }: { user: ClientErpUser }) {
       <HeaderSection />
       <main className="main-content">
         <DailyJournalSection />
+        <PosSection />
         <SalesModuleSection />
         <FinancialModulesSection />
         <ChecksSection />

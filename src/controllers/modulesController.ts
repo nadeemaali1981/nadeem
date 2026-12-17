@@ -7223,7 +7223,7 @@ window.switchTab = function(targetTab) {
 
   // Views mapping
   const allViews = [
-    'tabDailyView', 'tabSalesView', 'tabExpensesView', 'tabSuppliersView',
+    'tabDailyView', 'tabPosView', 'tabSalesView', 'tabExpensesView', 'tabSuppliersView',
     'tabEmployeesView', 'tabReceivablesView', 'tabChecksView', 'tabPartnersView',
     'tabInvestmentsView', 'tabImportsView', 'tabProfitLossView', 'tabAccountsView',
     'tabSettingsView', 'tabSystemCommandsView', 'tabBanksView', 'tabSoldItemsLedgerView', 'tabGoodsCostView'
@@ -7231,6 +7231,7 @@ window.switchTab = function(targetTab) {
 
   const viewIdMap = {
     daily: 'tabDailyView',
+    pos: 'tabPosView',
     sales: 'tabSalesView',
     expenses: 'tabExpensesView',
     suppliers: 'tabSuppliersView',
@@ -7262,6 +7263,7 @@ window.switchTab = function(targetTab) {
       (window as any).refreshDailyBankAccounts(true);
     }
   }
+  if (targetTab === 'pos' && typeof (window as any).loadPosTab === 'function') (window as any).loadPosTab();
   if (targetTab === 'sales') loadSalesTab();
   if (targetTab === 'expenses') loadExpensesTab();
   if (targetTab === 'suppliers') loadSuppliersTab();

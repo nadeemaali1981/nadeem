@@ -1,0 +1,2113 @@
+// @ts-nocheck
+import db, { pool, initSchema, withTransaction, resolveBranchId } from './db';
+import { getAmmanDateString } from './ammanTime';
+import type {
+  PosCardChannel,
+  PosDashboardData,
+  PosProduct,
+  PosReturnRecord,
+  PosSale,
+  PosSettings,
+  PosStockMovement,
+  PosVariant
+} from './posTypes';
+
+const DAY_NAMES_AR = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+
+const VALID_CARD_CHANNELS: PosCardChannel[] = [
+  'sales_visa',
+  'sales_ittihad',
+  'sales_ittihad_qr',
+  'sales_cliq'
+];
+
+export const DEFAULT_POS_SETTINGS: PosSettings = {
+  return_policy_ar: 'يُسمح بالتبديل خلال 14 يوماً والاسترجاع خلال 7 أيام بشرط إحضار الفاتورة الأصلية وبقاء القطعة بحالتها الأصلية مع التاغ.',
+  return_policy_en: 'Exchange within 14 days & return within 7 days with original receipt and unworn tags intact.',
+  receipt_footer_ar: 'شكراً لتسوقكم معنا — نسعد بخدمتكم دائماً ✨',
+  receipt_footer_en: 'Thank you for shopping with us! ✨',
+  default_tax_rate: 0,
+  auto_sync_daily_journal: true,
+  default_card_channel: 'sales_visa',
+  store_phone: '',
+  store_address: ''
+};
+
+function round2(n: any): number {
+  const v = Number(n) || 0;
+  return Math.round(v * 100) / 100;
+}
+
+function round3(n: any): number {
+  const v = Number(n) || 0;
+  return Math.round(v * 1000) / 1000;
+}
+
+function getArabicDayName(dateStr: string): string {
+  if (!dateStr) return '';
+  const parts = String(dateStr).split('-');
+  if (parts.length === 3) {
+    const dt = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10), 12, 0, 0);
+    if (!isNaN(dt.getTime())) return DAY_NAMES_AR[dt.getDay()];
+  }
+  return '';
+}
+
+function sanitizeCardChannel(raw: any): PosCardChannel {
+  const str = String(raw || '').trim() as PosCardChannel;
+  return VALID_CARD_CHANNELS.includes(str) ? str : 'sales_visa';
+}
+
+function generateAutoSku(modelCode: string, color: string, size: string, suffix?: string): string {
+  const clean = (s: string) =>
+    String(s || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9\u0621-\u064A]+/g, '')
+      .slice(0, 6);
+  const m = clean(modelCode) || 'PRD';
+  const c = clean(color).slice(0, 3) || 'CLR';
+  const sz = clean(size).slice(0, 4) || 'STD';
+  const rnd = suffix || String(Math.floor(100 + Math.random() * 900));
+  return `${m}-${c}-${sz}-${rnd}`;
+}
+
+function generateAutoBarcode(): string {
+  const base = String(Date.now()).slice(-7) + String(Math.floor(10000 + Math.random() * 89999));
+  return `628${base.slice(0, 10)}`;
+}
+
+let posSchemaReady = false;
+let posSchemaPromise: Promise<void> | null = null;
+
+export async function initPosSchema(): Promise<void> {
+  if (posSchemaReady) return;
+  if (posSchemaPromise) return posSchemaPromise;
+  posSchemaPromise = (async () => {
+    await initSchema();
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS pos_products (
+        id SERIAL PRIMARY KEY,
+        branch_id INTEGER NOT NULL REFERENCES branches(id),
+        name TEXT NOT NULL,
+        name_en TEXT DEFAULT '',
+        model_code TEXT DEFAULT '',
+        category TEXT DEFAULT 'عام',
+        brand TEXT DEFAULT '',
+        season TEXT DEFAULT '',
+        fabric TEXT DEFAULT '',
+        description TEXT DEFAULT '',
+        image_url TEXT DEFAULT '',
+        is_active BOOLEAN DEFAULT TRUE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_pos_products_branch ON pos_products(branch_id);
+      CREATE INDEX IF NOT EXISTS idx_pos_products_category ON pos_products(branch_id, category);
+
+      CREATE TABLE IF NOT EXISTS pos_product_variants (
+        id SERIAL PRIMARY KEY,
+        branch_id INTEGER NOT NULL REFERENCES branches(id),
+        product_id INTEGER NOT NULL REFERENCES pos_products(id) ON DELETE CASCADE,
+        sku TEXT NOT NULL,
+        barcode TEXT DEFAULT '',
+        color TEXT DEFAULT '',
+        size TEXT DEFAULT '',
+        cost_price NUMERIC DEFAULT 0,
+        sale_price NUMERIC DEFAULT 0,
+        discount_percent NUMERIC DEFAULT 0,
+        stock_qty INTEGER DEFAULT 0,
+        min_stock_alert INTEGER DEFAULT 3,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_pos_variants_branch ON pos_product_variants(branch_id);
+      CREATE INDEX IF NOT EXISTS idx_pos_variants_product ON pos_product_variants(product_id);
+      CREATE INDEX IF NOT EXISTS idx_pos_variants_sku ON pos_product_variants(branch_id, sku);
+      CREATE INDEX IF NOT EXISTS idx_pos_variants_barcode ON pos_product_variants(branch_id, barcode);
+
+      CREATE TABLE IF NOT EXISTS pos_sales (
+        id SERIAL PRIMARY KEY,
+        branch_id INTEGER NOT NULL REFERENCES branches(id),
+        invoice_number TEXT NOT NULL,
+        sale_date TEXT NOT NULL,
+        day_name TEXT DEFAULT '',
+        customer_id INTEGER NULL REFERENCES contacts(id) ON DELETE SET NULL,
+        customer_name TEXT DEFAULT '',
+        customer_phone TEXT DEFAULT '',
+        cashier_user_id INTEGER NULL,
+        cashier_name TEXT DEFAULT '',
+        subtotal NUMERIC DEFAULT 0,
+        item_discount_total NUMERIC DEFAULT 0,
+        invoice_discount_type TEXT DEFAULT 'fixed',
+        invoice_discount_value NUMERIC DEFAULT 0,
+        invoice_discount_amount NUMERIC DEFAULT 0,
+        tax_rate NUMERIC DEFAULT 0,
+        tax_amount NUMERIC DEFAULT 0,
+        total_amount NUMERIC DEFAULT 0,
+        total_cost NUMERIC DEFAULT 0,
+        gross_profit NUMERIC DEFAULT 0,
+        payment_method TEXT DEFAULT 'cash',
+        card_channel TEXT DEFAULT 'sales_visa',
+        paid_cash NUMERIC DEFAULT 0,
+        paid_card NUMERIC DEFAULT 0,
+        change_amount NUMERIC DEFAULT 0,
+        status TEXT DEFAULT 'completed',
+        synced_to_daily BOOLEAN DEFAULT TRUE,
+        notes TEXT DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_pos_sales_branch_date ON pos_sales(branch_id, sale_date);
+      CREATE INDEX IF NOT EXISTS idx_pos_sales_invoice ON pos_sales(branch_id, invoice_number);
+      CREATE INDEX IF NOT EXISTS idx_pos_sales_customer ON pos_sales(customer_id);
+
+      CREATE TABLE IF NOT EXISTS pos_sale_items (
+        id SERIAL PRIMARY KEY,
+        sale_id INTEGER NOT NULL REFERENCES pos_sales(id) ON DELETE CASCADE,
+        product_id INTEGER NOT NULL,
+        variant_id INTEGER NOT NULL,
+        product_name TEXT NOT NULL,
+        model_code TEXT DEFAULT '',
+        sku TEXT DEFAULT '',
+        barcode TEXT DEFAULT '',
+        color TEXT DEFAULT '',
+        size TEXT DEFAULT '',
+        quantity INTEGER NOT NULL DEFAULT 1,
+        returned_qty INTEGER NOT NULL DEFAULT 0,
+        unit_cost NUMERIC DEFAULT 0,
+        unit_price NUMERIC DEFAULT 0,
+        discount_type TEXT DEFAULT 'fixed',
+        discount_value NUMERIC DEFAULT 0,
+        discount_amount NUMERIC DEFAULT 0,
+        line_total NUMERIC DEFAULT 0,
+        line_profit NUMERIC DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_pos_sale_items_sale ON pos_sale_items(sale_id);
+      CREATE INDEX IF NOT EXISTS idx_pos_sale_items_variant ON pos_sale_items(variant_id);
+
+      CREATE TABLE IF NOT EXISTS pos_returns (
+        id SERIAL PRIMARY KEY,
+        branch_id INTEGER NOT NULL REFERENCES branches(id),
+        return_number TEXT NOT NULL,
+        original_sale_id INTEGER NOT NULL REFERENCES pos_sales(id) ON DELETE CASCADE,
+        original_invoice_number TEXT NOT NULL,
+        return_type TEXT NOT NULL DEFAULT 'return',
+        return_date TEXT NOT NULL,
+        customer_id INTEGER NULL REFERENCES contacts(id) ON DELETE SET NULL,
+        customer_name TEXT DEFAULT '',
+        processed_by_user_id INTEGER NULL,
+        processed_by_name TEXT DEFAULT '',
+        returned_amount NUMERIC DEFAULT 0,
+        exchange_amount NUMERIC DEFAULT 0,
+        price_difference NUMERIC DEFAULT 0,
+        refund_method TEXT DEFAULT 'cash',
+        card_channel TEXT DEFAULT 'sales_visa',
+        reason TEXT DEFAULT '',
+        items_json TEXT DEFAULT '{}',
+        synced_to_daily BOOLEAN DEFAULT TRUE,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_pos_returns_branch_date ON pos_returns(branch_id, return_date);
+      CREATE INDEX IF NOT EXISTS idx_pos_returns_sale ON pos_returns(original_sale_id);
+
+      CREATE TABLE IF NOT EXISTS pos_stock_movements (
+        id SERIAL PRIMARY KEY,
+        branch_id INTEGER NOT NULL REFERENCES branches(id),
+        variant_id INTEGER NOT NULL REFERENCES pos_product_variants(id) ON DELETE CASCADE,
+        product_id INTEGER NOT NULL REFERENCES pos_products(id) ON DELETE CASCADE,
+        movement_type TEXT NOT NULL,
+        qty_change INTEGER NOT NULL,
+        qty_before INTEGER NOT NULL DEFAULT 0,
+        qty_after INTEGER NOT NULL DEFAULT 0,
+        unit_cost NUMERIC DEFAULT 0,
+        reference_type TEXT DEFAULT '',
+        reference_id INTEGER NULL,
+        reference_number TEXT DEFAULT '',
+        notes TEXT DEFAULT '',
+        created_by TEXT DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_pos_movements_branch ON pos_stock_movements(branch_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_pos_movements_variant ON pos_stock_movements(variant_id);
+    `);
+    posSchemaReady = true;
+  })();
+  try {
+    await posSchemaPromise;
+  } catch (err) {
+    posSchemaPromise = null;
+    throw err;
+  }
+}
+
+// =========================================================================
+// POS SETTINGS (Per-Branch in existing app_settings table)
+// =========================================================================
+export async function getPosSettings(explicitBranchId?: number | null): Promise<PosSettings> {
+  await initPosSchema();
+  const branchId = await resolveBranchId(explicitBranchId);
+  const key = `pos_settings_branch_${branchId}`;
+  const res = await pool.query('SELECT setting_value FROM app_settings WHERE setting_key = $1', [key]);
+  const fallback =
+    res.rows[0] ||
+    (await pool.query('SELECT setting_value FROM app_settings WHERE setting_key = $1', ['pos_settings_v1'])).rows[0];
+  if (!fallback?.setting_value) return { ...DEFAULT_POS_SETTINGS };
+  try {
+    const parsed = JSON.parse(fallback.setting_value);
+    return {
+      ...DEFAULT_POS_SETTINGS,
+      ...parsed,
+      default_tax_rate: Math.max(0, Math.min(100, Number(parsed?.default_tax_rate) || 0)),
+      auto_sync_daily_journal: parsed?.auto_sync_daily_journal !== false,
+      default_card_channel: sanitizeCardChannel(parsed?.default_card_channel)
+    };
+  } catch {
+    return { ...DEFAULT_POS_SETTINGS };
+  }
+}
+
+export async function savePosSettings(payload: Partial<PosSettings>): Promise<PosSettings> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const current = await getPosSettings(branchId);
+  const merged: PosSettings = {
+    ...current,
+    return_policy_ar: String(payload?.return_policy_ar ?? current.return_policy_ar).trim(),
+    return_policy_en: String(payload?.return_policy_en ?? current.return_policy_en).trim(),
+    receipt_footer_ar: String(payload?.receipt_footer_ar ?? current.receipt_footer_ar).trim(),
+    receipt_footer_en: String(payload?.receipt_footer_en ?? current.receipt_footer_en).trim(),
+    default_tax_rate: Math.max(0, Math.min(100, Number(payload?.default_tax_rate ?? current.default_tax_rate) || 0)),
+    auto_sync_daily_journal:
+      payload?.auto_sync_daily_journal !== undefined
+        ? Boolean(payload.auto_sync_daily_journal)
+        : current.auto_sync_daily_journal,
+    default_card_channel: sanitizeCardChannel(payload?.default_card_channel ?? current.default_card_channel),
+    store_phone: String(payload?.store_phone ?? current.store_phone).trim(),
+    store_address: String(payload?.store_address ?? current.store_address).trim()
+  };
+  const key = `pos_settings_branch_${branchId}`;
+  await pool.query(
+    `INSERT INTO app_settings (setting_key, setting_value, updated_at)
+     VALUES ($1, $2, CURRENT_TIMESTAMP)
+     ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value, updated_at = CURRENT_TIMESTAMP`,
+    [key, JSON.stringify(merged)]
+  );
+  return merged;
+}
+
+// =========================================================================
+// DAILY JOURNAL AUTOMATIC SYNC HELPER (Zero duplication with existing ERP!)
+// =========================================================================
+async function syncDeltaToDailySheetTx(
+  tx: any,
+  branchId: number,
+  dateStr: string,
+  deltas: {
+    cashDelta?: number;
+    cardChannel?: PosCardChannel;
+    cardDelta?: number;
+    itemsDelta?: number;
+  }
+) {
+  const cashDelta = round2(deltas.cashDelta || 0);
+  const cardDelta = round2(deltas.cardDelta || 0);
+  const itemsDelta = Math.trunc(Number(deltas.itemsDelta || 0));
+  const cardCol = sanitizeCardChannel(deltas.cardChannel);
+
+  if (cashDelta === 0 && cardDelta === 0 && itemsDelta === 0) return;
+
+  let sheet = await tx.get(
+    'SELECT * FROM daily_sheets WHERE branch_id = ? AND sheet_date = ?',
+    [branchId, dateStr]
+  );
+
+  if (!sheet) {
+    const dayName = getArabicDayName(dateStr);
+    const salesCash = Math.max(0, cashDelta);
+    const salesVisa = cardCol === 'sales_visa' ? Math.max(0, cardDelta) : 0;
+    const salesIttihad = cardCol === 'sales_ittihad' ? Math.max(0, cardDelta) : 0;
+    const salesIttihadQr = cardCol === 'sales_ittihad_qr' ? Math.max(0, cardDelta) : 0;
+    const salesCliq = cardCol === 'sales_cliq' ? Math.max(0, cardDelta) : 0;
+    const itemsCount = Math.max(0, itemsDelta);
+
+    await tx.run(
+      `INSERT INTO daily_sheets (
+        branch_id, sheet_date, day_name,
+        sales_cash, sales_delivery, sales_visa, sales_ittihad, sales_ittihad_qr, sales_cliq, sales_other,
+        sales_items_count, notes
+      ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, '')`,
+      [branchId, dateStr, dayName, salesCash, salesVisa, salesIttihad, salesIttihadQr, salesCliq, itemsCount]
+    );
+    return;
+  }
+
+  const nextCash = Math.max(0, round2(Number(sheet.sales_cash || 0) + cashDelta));
+  const nextCard = Math.max(0, round2(Number(sheet[cardCol] || 0) + cardDelta));
+  const nextItems = Math.max(0, Math.trunc(Number(sheet.sales_items_count || 0)) + itemsDelta);
+
+  await tx.run(
+    `UPDATE daily_sheets
+     SET sales_cash = ?, ${cardCol} = ?, sales_items_count = ?, updated_at = CURRENT_TIMESTAMP
+     WHERE id = ? AND branch_id = ?`,
+    [nextCash, nextCard, nextItems, sheet.id, branchId]
+  );
+}
+
+// =========================================================================
+// PRODUCTS & VARIANTS CRUD
+// =========================================================================
+function mapVariantRow(r: any, hideCost = false): PosVariant {
+  return {
+    id: Number(r.id),
+    branch_id: Number(r.branch_id),
+    product_id: Number(r.product_id),
+    sku: String(r.sku || ''),
+    barcode: String(r.barcode || ''),
+    color: String(r.color || ''),
+    size: String(r.size || ''),
+    cost_price: hideCost ? 0 : round3(r.cost_price),
+    sale_price: round2(r.sale_price),
+    discount_percent: round2(r.discount_percent),
+    stock_qty: Math.trunc(Number(r.stock_qty || 0)),
+    min_stock_alert: Math.trunc(Number(r.min_stock_alert ?? 3)),
+    created_at: r.created_at,
+    updated_at: r.updated_at,
+    product_name: r.product_name,
+    product_name_en: r.product_name_en,
+    model_code: r.model_code,
+    category: r.category,
+    brand: r.brand,
+    season: r.season,
+    fabric: r.fabric
+  };
+}
+
+export async function getPosProducts(options?: {
+  hideCost?: boolean;
+  includeInactive?: boolean;
+  search?: string;
+  category?: string;
+}): Promise<PosProduct[]> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const hideCost = Boolean(options?.hideCost);
+
+  const [prodRes, varRes] = await Promise.all([
+    pool.query(
+      `SELECT * FROM pos_products
+       WHERE branch_id = $1 ${options?.includeInactive ? '' : 'AND is_active = TRUE'}
+       ORDER BY id DESC`,
+      [branchId]
+    ),
+    pool.query(
+      `SELECT * FROM pos_product_variants
+       WHERE branch_id = $1
+       ORDER BY product_id DESC, id ASC`,
+      [branchId]
+    )
+  ]);
+
+  const variantsByProduct = new Map<number, PosVariant[]>();
+  for (const vr of varRes.rows) {
+    const pid = Number(vr.product_id);
+    if (!variantsByProduct.has(pid)) variantsByProduct.set(pid, []);
+    variantsByProduct.get(pid)!.push(mapVariantRow(vr, hideCost));
+  }
+
+  let products: PosProduct[] = prodRes.rows.map((p: any) => {
+    const vars = variantsByProduct.get(Number(p.id)) || [];
+    const totalStock = vars.reduce((acc, v) => acc + v.stock_qty, 0);
+    const lowStockCount = vars.filter((v) => v.stock_qty <= v.min_stock_alert).length;
+    return {
+      id: Number(p.id),
+      branch_id: Number(p.branch_id),
+      name: String(p.name || ''),
+      name_en: String(p.name_en || ''),
+      model_code: String(p.model_code || ''),
+      category: String(p.category || 'عام'),
+      brand: String(p.brand || ''),
+      season: String(p.season || ''),
+      fabric: String(p.fabric || ''),
+      description: String(p.description || ''),
+      image_url: String(p.image_url || ''),
+      is_active: p.is_active !== false,
+      created_at: p.created_at,
+      updated_at: p.updated_at,
+      variants: vars,
+      total_stock: totalStock,
+      low_stock_count: lowStockCount
+    };
+  });
+
+  if (options?.category && options.category !== 'all') {
+    products = products.filter((p) => p.category === options.category);
+  }
+  if (options?.search && options.search.trim()) {
+    const q = options.search.trim().toLowerCase();
+    products = products.filter((p) => {
+      const prodMatch =
+        p.name.toLowerCase().includes(q) ||
+        p.name_en.toLowerCase().includes(q) ||
+        p.model_code.toLowerCase().includes(q) ||
+        p.category.toLowerCase().includes(q) ||
+        p.brand.toLowerCase().includes(q);
+      if (prodMatch) return true;
+      return p.variants.some(
+        (v) =>
+          v.sku.toLowerCase().includes(q) ||
+          v.barcode.toLowerCase().includes(q) ||
+          v.color.toLowerCase().includes(q) ||
+          v.size.toLowerCase().includes(q)
+      );
+    });
+  }
+
+  return products;
+}
+
+export async function lookupPosVariantByQuery(query: string, hideCost = false): Promise<PosVariant[]> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const q = String(query || '').trim();
+  if (!q) return [];
+  const like = `%${q}%`;
+  const res = await pool.query(
+    `SELECT
+       v.*,
+       p.name AS product_name,
+       p.name_en AS product_name_en,
+       p.model_code,
+       p.category,
+       p.brand,
+       p.season,
+       p.fabric
+     FROM pos_product_variants v
+     INNER JOIN pos_products p ON p.id = v.product_id
+     WHERE v.branch_id = $1 AND p.is_active = TRUE
+       AND (
+         LOWER(v.barcode) = LOWER($2)
+         OR LOWER(v.sku) = LOWER($2)
+         OR v.barcode ILIKE $3
+         OR v.sku ILIKE $3
+         OR p.name ILIKE $3
+         OR p.name_en ILIKE $3
+         OR p.model_code ILIKE $3
+       )
+     ORDER BY
+       CASE WHEN LOWER(v.barcode) = LOWER($2) OR LOWER(v.sku) = LOWER($2) THEN 0 ELSE 1 END,
+       v.stock_qty DESC,
+       v.id ASC
+     LIMIT 30`,
+    [branchId, q, like]
+  );
+  return res.rows.map((r: any) => mapVariantRow(r, hideCost));
+}
+
+export async function createPosProduct(payload: any, actorName = 'النظام'): Promise<PosProduct> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const name = String(payload?.name || '').trim();
+  if (!name) throw new Error('اسم المنتج مطلوب');
+
+  const variantsInput = Array.isArray(payload?.variants) ? payload.variants : [];
+  if (variantsInput.length === 0) {
+    throw new Error('يجب إضافة متغير واحد على الأقل (لون / مقاس / سعر)');
+  }
+
+  const productId = await withTransaction(async (tx) => {
+    const prodIns = await tx.run(
+      `INSERT INTO pos_products (
+        branch_id, name, name_en, model_code, category, brand, season, fabric, description, image_url, is_active
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE)`,
+      [
+        branchId,
+        name,
+        String(payload?.name_en || '').trim(),
+        String(payload?.model_code || '').trim(),
+        String(payload?.category || 'عام').trim() || 'عام',
+        String(payload?.brand || '').trim(),
+        String(payload?.season || '').trim(),
+        String(payload?.fabric || '').trim(),
+        String(payload?.description || '').trim(),
+        String(payload?.image_url || '').trim()
+      ]
+    );
+    const pid = Number(prodIns.lastInsertRowid);
+
+    for (let i = 0; i < variantsInput.length; i++) {
+      const v = variantsInput[i];
+      const color = String(v?.color || '').trim() || 'افتراضي';
+      const size = String(v?.size || '').trim() || 'Free';
+      const sku = String(v?.sku || '').trim() || generateAutoSku(payload?.model_code || name, color, size, String(i + 1));
+      const barcode = String(v?.barcode || '').trim() || generateAutoBarcode();
+      const costPrice = Math.max(0, round3(v?.cost_price));
+      const salePrice = Math.max(0, round2(v?.sale_price));
+      const discountPercent = Math.max(0, Math.min(100, round2(v?.discount_percent)));
+      const stockQty = Math.max(0, Math.trunc(Number(v?.stock_qty || 0)));
+      const minAlert = Math.max(0, Math.trunc(Number(v?.min_stock_alert ?? 3)));
+
+      const varIns = await tx.run(
+        `INSERT INTO pos_product_variants (
+          branch_id, product_id, sku, barcode, color, size,
+          cost_price, sale_price, discount_percent, stock_qty, min_stock_alert
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [branchId, pid, sku, barcode, color, size, costPrice, salePrice, discountPercent, stockQty, minAlert]
+      );
+      const vid = Number(varIns.lastInsertRowid);
+
+      if (stockQty > 0) {
+        await tx.run(
+          `INSERT INTO pos_stock_movements (
+            branch_id, variant_id, product_id, movement_type,
+            qty_change, qty_before, qty_after, unit_cost,
+            reference_type, reference_id, reference_number, notes, created_by
+          ) VALUES (?, ?, ?, 'adjustment', ?, 0, ?, ?, 'product_init', ?, ?, 'رصيد افتتاحي عند تعريف الصنف', ?)`,
+          [branchId, vid, pid, stockQty, stockQty, costPrice, pid, sku, actorName]
+        );
+      }
+    }
+    return pid;
+  });
+
+  const allProducts = await getPosProducts({ includeInactive: true });
+  return allProducts.find((p) => p.id === productId)!;
+}
+
+export async function updatePosProduct(productId: number, payload: any, actorName = 'النظام'): Promise<PosProduct> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const existing = await pool.query('SELECT * FROM pos_products WHERE id = $1 AND branch_id = $2', [productId, branchId]);
+  if (!existing.rows[0]) throw new Error('المنتج غير موجود');
+
+  await withTransaction(async (tx) => {
+    await tx.run(
+      `UPDATE pos_products SET
+         name = ?, name_en = ?, model_code = ?, category = ?, brand = ?,
+         season = ?, fabric = ?, description = ?, image_url = ?, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND branch_id = ?`,
+      [
+        String(payload?.name ?? existing.rows[0].name).trim(),
+        String(payload?.name_en ?? existing.rows[0].name_en).trim(),
+        String(payload?.model_code ?? existing.rows[0].model_code).trim(),
+        String(payload?.category ?? existing.rows[0].category).trim() || 'عام',
+        String(payload?.brand ?? existing.rows[0].brand).trim(),
+        String(payload?.season ?? existing.rows[0].season).trim(),
+        String(payload?.fabric ?? existing.rows[0].fabric).trim(),
+        String(payload?.description ?? existing.rows[0].description).trim(),
+        String(payload?.image_url ?? existing.rows[0].image_url).trim(),
+        productId,
+        branchId
+      ]
+    );
+
+    if (Array.isArray(payload?.variants)) {
+      for (const v of payload.variants) {
+        const color = String(v?.color || '').trim() || 'افتراضي';
+        const size = String(v?.size || '').trim() || 'Free';
+        const costPrice = Math.max(0, round3(v?.cost_price));
+        const salePrice = Math.max(0, round2(v?.sale_price));
+        const discountPercent = Math.max(0, Math.min(100, round2(v?.discount_percent)));
+        const stockQty = Math.max(0, Math.trunc(Number(v?.stock_qty ?? 0)));
+        const minAlert = Math.max(0, Math.trunc(Number(v?.min_stock_alert ?? 3)));
+
+        if (v.id) {
+          const oldVar = await tx.get(
+            'SELECT * FROM pos_product_variants WHERE id = ? AND product_id = ? AND branch_id = ?',
+            [Number(v.id), productId, branchId]
+          );
+          if (oldVar) {
+            const oldQty = Math.trunc(Number(oldVar.stock_qty || 0));
+            const diff = stockQty - oldQty;
+            await tx.run(
+              `UPDATE pos_product_variants SET
+                 sku = ?, barcode = ?, color = ?, size = ?,
+                 cost_price = ?, sale_price = ?, discount_percent = ?,
+                 stock_qty = ?, min_stock_alert = ?, updated_at = CURRENT_TIMESTAMP
+               WHERE id = ? AND branch_id = ?`,
+              [
+                String(v.sku || oldVar.sku).trim(),
+                String(v.barcode ?? oldVar.barcode).trim(),
+                color,
+                size,
+                costPrice,
+                salePrice,
+                discountPercent,
+                stockQty,
+                minAlert,
+                Number(v.id),
+                branchId
+              ]
+            );
+            if (diff !== 0) {
+              await tx.run(
+                `INSERT INTO pos_stock_movements (
+                  branch_id, variant_id, product_id, movement_type,
+                  qty_change, qty_before, qty_after, unit_cost,
+                  reference_type, reference_id, reference_number, notes, created_by
+                ) VALUES (?, ?, ?, 'adjustment', ?, ?, ?, ?, 'product_edit', ?, ?, 'تعديل الكمية من بطاقة الصنف', ?)`,
+                [branchId, Number(v.id), productId, diff, oldQty, stockQty, costPrice, productId, oldVar.sku, actorName]
+              );
+            }
+          }
+        } else {
+          const sku = String(v.sku || '').trim() || generateAutoSku(payload?.model_code || existing.rows[0].name, color, size);
+          const barcode = String(v.barcode || '').trim() || generateAutoBarcode();
+          const varIns = await tx.run(
+            `INSERT INTO pos_product_variants (
+              branch_id, product_id, sku, barcode, color, size,
+              cost_price, sale_price, discount_percent, stock_qty, min_stock_alert
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [branchId, productId, sku, barcode, color, size, costPrice, salePrice, discountPercent, stockQty, minAlert]
+          );
+          const vid = Number(varIns.lastInsertRowid);
+          if (stockQty > 0) {
+            await tx.run(
+              `INSERT INTO pos_stock_movements (
+                branch_id, variant_id, product_id, movement_type,
+                qty_change, qty_before, qty_after, unit_cost,
+                reference_type, reference_id, reference_number, notes, created_by
+              ) VALUES (?, ?, ?, 'adjustment', ?, 0, ?, ?, 'variant_add', ?, ?, 'إضافة متغير جديد', ?)`,
+              [branchId, vid, productId, stockQty, stockQty, costPrice, productId, sku, actorName]
+            );
+          }
+        }
+      }
+    }
+  });
+
+  const allProducts = await getPosProducts({ includeInactive: true });
+  return allProducts.find((p) => p.id === productId)!;
+}
+
+export async function deletePosProduct(productId: number): Promise<void> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const soldCheck = await pool.query(
+    'SELECT COUNT(*)::int AS cnt FROM pos_sale_items WHERE product_id = $1',
+    [productId]
+  );
+  if ((soldCheck.rows[0]?.cnt || 0) > 0) {
+    // Soft archive so historical invoices remain intact
+    await pool.query(
+      'UPDATE pos_products SET is_active = FALSE, updated_at = CURRENT_TIMESTAMP WHERE id = $1 AND branch_id = $2',
+      [productId, branchId]
+    );
+  } else {
+    await pool.query('DELETE FROM pos_products WHERE id = $1 AND branch_id = $2', [productId, branchId]);
+  }
+}
+
+export async function deletePosVariant(variantId: number): Promise<void> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const soldCheck = await pool.query(
+    'SELECT COUNT(*)::int AS cnt FROM pos_sale_items WHERE variant_id = $1',
+    [variantId]
+  );
+  if ((soldCheck.rows[0]?.cnt || 0) > 0) {
+    throw new Error('لا يمكن حذف هذا المتغير لوجود فواتير مبيعات مرتبطة به؛ يمكنك تصفير كميته بدلاً من ذلك');
+  }
+  await pool.query('DELETE FROM pos_product_variants WHERE id = $1 AND branch_id = $2', [variantId, branchId]);
+}
+
+// =========================================================================
+// POS CHECKOUT SALE (Atomic Transaction + Stock + Daily Journal Sync)
+// =========================================================================
+export async function createPosSale(
+  payload: any,
+  user?: { id?: number; full_name?: string; username?: string } | null
+): Promise<PosSale> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const settings = await getPosSettings(branchId);
+
+  const rawItems = Array.isArray(payload?.items) ? payload.items : [];
+  if (rawItems.length === 0) throw new Error('السلة فارغة — يرجى إضافة قطعة واحدة على الأقل');
+
+  const saleDate = String(payload?.sale_date || '').trim() || getAmmanDateString();
+  const dayName = getArabicDayName(saleDate);
+  const paymentMethod = ['cash', 'card', 'mixed'].includes(payload?.payment_method)
+    ? payload.payment_method
+    : 'cash';
+  const cardChannel = sanitizeCardChannel(payload?.card_channel || settings.default_card_channel);
+  const syncToDaily =
+    payload?.synced_to_daily !== undefined
+      ? Boolean(payload.synced_to_daily)
+      : settings.auto_sync_daily_journal;
+
+  const invDiscountType = payload?.invoice_discount_type === 'percent' ? 'percent' : 'fixed';
+  const invDiscountValue = Math.max(0, round2(payload?.invoice_discount_value));
+  const taxRate = Math.max(0, Math.min(100, round2(payload?.tax_rate ?? settings.default_tax_rate)));
+
+  const cashierId = user?.id ? Number(user.id) : null;
+  const cashierName = String(user?.full_name || user?.username || payload?.cashier_name || 'كاشير').trim();
+
+  const saleId = await withTransaction(async (tx) => {
+    // 1. Validate customer if provided
+    let customerId: number | null = payload?.customer_id ? Number(payload.customer_id) : null;
+    let customerName = String(payload?.customer_name || '').trim();
+    let customerPhone = String(payload?.customer_phone || '').trim();
+    if (customerId) {
+      const cust = await tx.get(
+        "SELECT id, name, phone FROM contacts WHERE id = ? AND branch_id = ? AND type = 'customer'",
+        [customerId, branchId]
+      );
+      if (cust) {
+        customerName = String(cust.name || customerName);
+        customerPhone = String(cust.phone || customerPhone);
+      } else {
+        customerId = null;
+      }
+    }
+
+    // 2. Lock & verify stock for each cart line
+    const preparedLines: any[] = [];
+    let subtotal = 0;
+    let itemDiscountTotal = 0;
+    let totalCost = 0;
+    let totalPieces = 0;
+
+    for (const line of rawItems) {
+      const variantId = Number(line?.variant_id);
+      const qty = Math.max(1, Math.trunc(Number(line?.quantity || 1)));
+      const vr = await tx.get(
+        `SELECT v.*, p.name AS product_name, p.model_code
+         FROM pos_product_variants v
+         INNER JOIN pos_products p ON p.id = v.product_id
+         WHERE v.id = ? AND v.branch_id = ?
+         FOR UPDATE OF v`,
+        [variantId, branchId]
+      );
+      if (!vr) throw new Error(`الصنف غير موجود في المخزون (ID: ${variantId})`);
+      const currentQty = Math.trunc(Number(vr.stock_qty || 0));
+      if (currentQty < qty) {
+        throw new Error(
+          `الكمية المطلوبة (${qty}) أكبر من المتوفر (${currentQty}) للصنف: ${vr.product_name} (${vr.color} / ${vr.size})`
+        );
+      }
+
+      const unitPrice = Math.max(0, round2(line?.unit_price !== undefined ? line.unit_price : vr.sale_price));
+      const unitCost = Math.max(0, round3(vr.cost_price));
+      const grossLine = round2(unitPrice * qty);
+
+      const dType = line?.discount_type === 'percent' ? 'percent' : 'fixed';
+      const dVal = Math.max(0, round2(line?.discount_value ?? (vr.discount_percent > 0 ? vr.discount_percent : 0)));
+      const effectiveDType = line?.discount_type ? dType : vr.discount_percent > 0 ? 'percent' : 'fixed';
+      const discAmt =
+        effectiveDType === 'percent'
+          ? round2(grossLine * (Math.min(100, dVal) / 100))
+          : Math.min(grossLine, round2(dVal));
+
+      const lineTotal = round2(grossLine - discAmt);
+      const lineCost = round2(unitCost * qty);
+      const lineProfit = round2(lineTotal - lineCost);
+
+      subtotal = round2(subtotal + grossLine);
+      itemDiscountTotal = round2(itemDiscountTotal + discAmt);
+      totalCost = round2(totalCost + lineCost);
+      totalPieces += qty;
+
+      preparedLines.push({
+        product_id: Number(vr.product_id),
+        variant_id: Number(vr.id),
+        product_name: String(vr.product_name),
+        model_code: String(vr.model_code || ''),
+        sku: String(vr.sku || ''),
+        barcode: String(vr.barcode || ''),
+        color: String(vr.color || ''),
+        size: String(vr.size || ''),
+        quantity: qty,
+        qty_before: currentQty,
+        qty_after: currentQty - qty,
+        unit_cost: unitCost,
+        unit_price: unitPrice,
+        discount_type: effectiveDType,
+        discount_value: dVal,
+        discount_amount: discAmt,
+        line_total: lineTotal,
+        line_profit: lineProfit
+      });
+    }
+
+    const afterItemDisc = round2(subtotal - itemDiscountTotal);
+    const invoiceDiscountAmount =
+      invDiscountType === 'percent'
+        ? round2(afterItemDisc * (Math.min(100, invDiscountValue) / 100))
+        : Math.min(afterItemDisc, round2(invDiscountValue));
+
+    const taxableAmount = round2(Math.max(0, afterItemDisc - invoiceDiscountAmount));
+    const taxAmount = round2(taxableAmount * (taxRate / 100));
+    const totalAmount = round2(taxableAmount + taxAmount);
+    const grossProfit = round2(taxableAmount - totalCost);
+
+    // Payment calculation
+    let paidCash = 0;
+    let paidCard = 0;
+    let changeAmount = 0;
+
+    if (paymentMethod === 'cash') {
+      const tendered = payload?.paid_cash !== undefined ? round2(payload.paid_cash) : totalAmount;
+      if (tendered + 0.009 < totalAmount) {
+        throw new Error('المبلغ النقدي المدفوع أقل من إجمالي الفاتورة');
+      }
+      paidCash = tendered;
+      changeAmount = round2(Math.max(0, tendered - totalAmount));
+    } else if (paymentMethod === 'card') {
+      paidCard = totalAmount;
+      paidCash = 0;
+      changeAmount = 0;
+    } else {
+      // mixed
+      paidCash = Math.max(0, round2(payload?.paid_cash));
+      paidCard = Math.max(0, round2(payload?.paid_card));
+      const paidSum = round2(paidCash + paidCard);
+      if (paidSum + 0.009 < totalAmount) {
+        throw new Error('مجموع الدفع النقدي والبطاقة أقل من إجمالي الفاتورة');
+      }
+      changeAmount = round2(Math.max(0, paidSum - totalAmount));
+    }
+
+    // Generate sequential invoice number: POS-YYYYMMDD-XXXX
+    const dateCompact = saleDate.replace(/-/g, '');
+    const countRow = await tx.get(
+      'SELECT COUNT(*)::int AS cnt FROM pos_sales WHERE branch_id = ? AND sale_date = ?',
+      [branchId, saleDate]
+    );
+    const seq = String((countRow?.cnt || 0) + 1).padStart(4, '0');
+    const invoiceNumber = `POS-${dateCompact}-${seq}`;
+
+    const saleIns = await tx.run(
+      `INSERT INTO pos_sales (
+        branch_id, invoice_number, sale_date, day_name,
+        customer_id, customer_name, customer_phone,
+        cashier_user_id, cashier_name,
+        subtotal, item_discount_total,
+        invoice_discount_type, invoice_discount_value, invoice_discount_amount,
+        tax_rate, tax_amount, total_amount, total_cost, gross_profit,
+        payment_method, card_channel, paid_cash, paid_card, change_amount,
+        status, synced_to_daily, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?)`,
+      [
+        branchId,
+        invoiceNumber,
+        saleDate,
+        dayName,
+        customerId,
+        customerName,
+        customerPhone,
+        cashierId,
+        cashierName,
+        subtotal,
+        itemDiscountTotal,
+        invDiscountType,
+        invDiscountValue,
+        invoiceDiscountAmount,
+        taxRate,
+        taxAmount,
+        totalAmount,
+        totalCost,
+        grossProfit,
+        paymentMethod,
+        cardChannel,
+        paidCash,
+        paidCard,
+        changeAmount,
+        syncToDaily,
+        String(payload?.notes || '').trim()
+      ]
+    );
+    const newSaleId = Number(saleIns.lastInsertRowid);
+
+    for (const line of preparedLines) {
+      await tx.run(
+        `INSERT INTO pos_sale_items (
+          sale_id, product_id, variant_id, product_name, model_code, sku, barcode, color, size,
+          quantity, returned_qty, unit_cost, unit_price,
+          discount_type, discount_value, discount_amount, line_total, line_profit
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          newSaleId,
+          line.product_id,
+          line.variant_id,
+          line.product_name,
+          line.model_code,
+          line.sku,
+          line.barcode,
+          line.color,
+          line.size,
+          line.quantity,
+          line.unit_cost,
+          line.unit_price,
+          line.discount_type,
+          line.discount_value,
+          line.discount_amount,
+          line.line_total,
+          line.line_profit
+        ]
+      );
+
+      await tx.run(
+        'UPDATE pos_product_variants SET stock_qty = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND branch_id = ?',
+        [line.qty_after, line.variant_id, branchId]
+      );
+
+      await tx.run(
+        `INSERT INTO pos_stock_movements (
+          branch_id, variant_id, product_id, movement_type,
+          qty_change, qty_before, qty_after, unit_cost,
+          reference_type, reference_id, reference_number, notes, created_by
+        ) VALUES (?, ?, ?, 'sale', ?, ?, ?, ?, 'pos_sale', ?, ?, ?, ?)`,
+        [
+          branchId,
+          line.variant_id,
+          line.product_id,
+          -line.quantity,
+          line.qty_before,
+          line.qty_after,
+          line.unit_cost,
+          newSaleId,
+          invoiceNumber,
+          `بيع POS (${line.color} / ${line.size})`,
+          cashierName
+        ]
+      );
+    }
+
+    // 3. Auto-Sync to Daily Journal (net cash received + card received + pieces count)
+    if (syncToDaily) {
+      const netCashCollected = round2(Math.max(0, paidCash - changeAmount));
+      const netCardCollected = round2(paidCard);
+      await syncDeltaToDailySheetTx(tx, branchId, saleDate, {
+        cashDelta: netCashCollected,
+        cardChannel,
+        cardDelta: netCardCollected,
+        itemsDelta: totalPieces
+      });
+    }
+
+    return newSaleId;
+  });
+
+  return (await getPosSaleById(saleId))!;
+}
+
+export async function getPosSaleById(saleId: number, hideCost = false): Promise<PosSale | null> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const sRes = await pool.query('SELECT * FROM pos_sales WHERE id = $1 AND branch_id = $2', [saleId, branchId]);
+  if (!sRes.rows[0]) return null;
+  const iRes = await pool.query('SELECT * FROM pos_sale_items WHERE sale_id = $1 ORDER BY id ASC', [saleId]);
+  return mapSaleRow(sRes.rows[0], iRes.rows, hideCost);
+}
+
+export async function getPosSaleByNumber(invoiceNumber: string, hideCost = false): Promise<PosSale | null> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const clean = String(invoiceNumber || '').trim();
+  if (!clean) return null;
+  const sRes = await pool.query(
+    'SELECT * FROM pos_sales WHERE branch_id = $1 AND LOWER(invoice_number) = LOWER($2) LIMIT 1',
+    [branchId, clean]
+  );
+  if (!sRes.rows[0]) return null;
+  const iRes = await pool.query('SELECT * FROM pos_sale_items WHERE sale_id = $1 ORDER BY id ASC', [sRes.rows[0].id]);
+  return mapSaleRow(sRes.rows[0], iRes.rows, hideCost);
+}
+
+function mapSaleRow(s: any, items: any[], hideCost = false): PosSale {
+  return {
+    id: Number(s.id),
+    branch_id: Number(s.branch_id),
+    invoice_number: String(s.invoice_number),
+    sale_date: String(s.sale_date),
+    day_name: String(s.day_name || ''),
+    customer_id: s.customer_id ? Number(s.customer_id) : null,
+    customer_name: String(s.customer_name || ''),
+    customer_phone: String(s.customer_phone || ''),
+    cashier_user_id: s.cashier_user_id ? Number(s.cashier_user_id) : null,
+    cashier_name: String(s.cashier_name || ''),
+    subtotal: round2(s.subtotal),
+    item_discount_total: round2(s.item_discount_total),
+    invoice_discount_type: s.invoice_discount_type === 'percent' ? 'percent' : 'fixed',
+    invoice_discount_value: round2(s.invoice_discount_value),
+    invoice_discount_amount: round2(s.invoice_discount_amount),
+    tax_rate: round2(s.tax_rate),
+    tax_amount: round2(s.tax_amount),
+    total_amount: round2(s.total_amount),
+    total_cost: hideCost ? 0 : round2(s.total_cost),
+    gross_profit: hideCost ? 0 : round2(s.gross_profit),
+    payment_method: s.payment_method || 'cash',
+    card_channel: sanitizeCardChannel(s.card_channel),
+    paid_cash: round2(s.paid_cash),
+    paid_card: round2(s.paid_card),
+    change_amount: round2(s.change_amount),
+    status: s.status || 'completed',
+    synced_to_daily: Boolean(s.synced_to_daily),
+    notes: String(s.notes || ''),
+    created_at: s.created_at,
+    items: items.map((it: any) => ({
+      id: Number(it.id),
+      sale_id: Number(it.sale_id),
+      product_id: Number(it.product_id),
+      variant_id: Number(it.variant_id),
+      product_name: String(it.product_name),
+      model_code: String(it.model_code || ''),
+      sku: String(it.sku || ''),
+      barcode: String(it.barcode || ''),
+      color: String(it.color || ''),
+      size: String(it.size || ''),
+      quantity: Math.trunc(Number(it.quantity || 0)),
+      returned_qty: Math.trunc(Number(it.returned_qty || 0)),
+      unit_cost: hideCost ? 0 : round3(it.unit_cost),
+      unit_price: round2(it.unit_price),
+      discount_type: it.discount_type === 'percent' ? 'percent' : 'fixed',
+      discount_value: round2(it.discount_value),
+      discount_amount: round2(it.discount_amount),
+      line_total: round2(it.line_total),
+      line_profit: hideCost ? 0 : round2(it.line_profit)
+    }))
+  };
+}
+
+export async function getPosSalesList(options?: {
+  from?: string;
+  to?: string;
+  limit?: number;
+  customerId?: number;
+  hideCost?: boolean;
+}): Promise<PosSale[]> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const params: any[] = [branchId];
+  let where = 'WHERE branch_id = $1';
+  if (options?.from) {
+    params.push(options.from);
+    where += ` AND sale_date >= $${params.length}`;
+  }
+  if (options?.to) {
+    params.push(options.to);
+    where += ` AND sale_date <= $${params.length}`;
+  }
+  if (options?.customerId) {
+    params.push(options.customerId);
+    where += ` AND customer_id = $${params.length}`;
+  }
+  const lim = Math.min(200, Math.max(1, Number(options?.limit || 50)));
+  params.push(lim);
+
+  const sRes = await pool.query(
+    `SELECT * FROM pos_sales ${where} ORDER BY id DESC LIMIT $${params.length}`,
+    params
+  );
+  if (sRes.rows.length === 0) return [];
+  const saleIds = sRes.rows.map((r: any) => Number(r.id));
+  const iRes = await pool.query(
+    'SELECT * FROM pos_sale_items WHERE sale_id = ANY($1::int[]) ORDER BY id ASC',
+    [saleIds]
+  );
+  const itemsBySale = new Map<number, any[]>();
+  for (const it of iRes.rows) {
+    const sid = Number(it.sale_id);
+    if (!itemsBySale.has(sid)) itemsBySale.set(sid, []);
+    itemsBySale.get(sid)!.push(it);
+  }
+  return sRes.rows.map((s: any) => mapSaleRow(s, itemsBySale.get(Number(s.id)) || [], Boolean(options?.hideCost)));
+}
+
+// =========================================================================
+// RETURNS & EXCHANGES (Atomic Transaction + Price Difference + Stock + Daily Sync)
+// =========================================================================
+export async function createPosReturnOrExchange(
+  payload: any,
+  user?: { id?: number; full_name?: string; username?: string } | null
+): Promise<PosReturnRecord> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const settings = await getPosSettings(branchId);
+
+  const originalSaleId = Number(payload?.original_sale_id);
+  const returnedInput = Array.isArray(payload?.returned_items) ? payload.returned_items : [];
+  const exchangeInput = Array.isArray(payload?.exchange_items) ? payload.exchange_items : [];
+
+  if (!originalSaleId || returnedInput.length === 0) {
+    throw new Error('يرجى تحديد الفاتورة الأصلية وقطعة واحدة على الأقل للإرجاع أو التبديل');
+  }
+
+  const returnType: 'return' | 'exchange' =
+    payload?.return_type === 'exchange' || exchangeInput.length > 0 ? 'exchange' : 'return';
+  const returnDate = String(payload?.return_date || '').trim() || getAmmanDateString();
+  const refundMethod: 'cash' | 'card' = payload?.refund_method === 'card' ? 'card' : 'cash';
+  const cardChannel = sanitizeCardChannel(payload?.card_channel || settings.default_card_channel);
+  const syncToDaily =
+    payload?.synced_to_daily !== undefined
+      ? Boolean(payload.synced_to_daily)
+      : settings.auto_sync_daily_journal;
+  const actorName = String(user?.full_name || user?.username || 'كاشير').trim();
+  const actorId = user?.id ? Number(user.id) : null;
+
+  const returnId = await withTransaction(async (tx) => {
+    const sale = await tx.get(
+      'SELECT * FROM pos_sales WHERE id = ? AND branch_id = ? FOR UPDATE',
+      [originalSaleId, branchId]
+    );
+    if (!sale) throw new Error('الفاتورة الأصلية غير موجودة');
+
+    const saleItems = await tx.all(
+      'SELECT * FROM pos_sale_items WHERE sale_id = ? ORDER BY id ASC',
+      [originalSaleId]
+    );
+    const saleItemsMap = new Map<number, any>();
+    for (const si of saleItems) saleItemsMap.set(Number(si.id), si);
+
+    // Proportional invoice discount ratio so refund reflects exact paid amount per unit
+    const afterItemDiscTotal = Math.max(0.01, round2(Number(sale.subtotal || 0) - Number(sale.item_discount_total || 0)));
+    const invDiscRatio = round2(Number(sale.invoice_discount_amount || 0)) / afterItemDiscTotal;
+    const taxMultiplier = 1 + (Number(sale.tax_rate || 0) / 100);
+
+    let returnedAmount = 0;
+    let returnedPieces = 0;
+    const recordedReturns: any[] = [];
+
+    for (const rItem of returnedInput) {
+      const siId = Number(rItem?.sale_item_id);
+      const qty = Math.max(1, Math.trunc(Number(rItem?.quantity || 1)));
+      const si = saleItemsMap.get(siId);
+      if (!si) throw new Error(`البند غير موجود في الفاتورة الأصلية (ID: ${siId})`);
+
+      const remainingReturnable = Math.trunc(Number(si.quantity || 0)) - Math.trunc(Number(si.returned_qty || 0));
+      if (qty > remainingReturnable) {
+        throw new Error(`الكمية المراد إرجاعها (${qty}) تتجاوز المتبقي القابل للإرجاع (${remainingReturnable}) للصنف ${si.product_name}`);
+      }
+
+      const unitNetBeforeInvDisc = Number(si.line_total || 0) / Math.max(1, Number(si.quantity || 1));
+      const unitRefund = round2(unitNetBeforeInvDisc * (1 - invDiscRatio) * taxMultiplier);
+      const lineRefund = round2(unitRefund * qty);
+      returnedAmount = round2(returnedAmount + lineRefund);
+      returnedPieces += qty;
+
+      // Update returned_qty on sale item
+      await tx.run(
+        'UPDATE pos_sale_items SET returned_qty = returned_qty + ? WHERE id = ?',
+        [qty, siId]
+      );
+
+      // Restore variant stock
+      const vr = await tx.get(
+        'SELECT * FROM pos_product_variants WHERE id = ? AND branch_id = ? FOR UPDATE',
+        [Number(si.variant_id), branchId]
+      );
+      if (vr) {
+        const before = Math.trunc(Number(vr.stock_qty || 0));
+        const after = before + qty;
+        await tx.run(
+          'UPDATE pos_product_variants SET stock_qty = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+          [after, vr.id]
+        );
+        recordedReturns.push({
+          sale_item_id: siId,
+          variant_id: Number(si.variant_id),
+          product_id: Number(si.product_id),
+          product_name: si.product_name,
+          sku: si.sku,
+          color: si.color,
+          size: si.size,
+          quantity: qty,
+          unit_refund: unitRefund,
+          unit_cost: round3(vr.cost_price),
+          qty_before: before,
+          qty_after: after
+        });
+      }
+    }
+
+    // Handle exchange replacement items (deduct from inventory)
+    let exchangeAmount = 0;
+    let exchangePieces = 0;
+    const recordedExchanges: any[] = [];
+
+    if (returnType === 'exchange') {
+      for (const exItem of exchangeInput) {
+        const vid = Number(exItem?.variant_id);
+        const qty = Math.max(1, Math.trunc(Number(exItem?.quantity || 1)));
+        const vr = await tx.get(
+          `SELECT v.*, p.name AS product_name, p.model_code
+           FROM pos_product_variants v
+           INNER JOIN pos_products p ON p.id = v.product_id
+           WHERE v.id = ? AND v.branch_id = ?
+           FOR UPDATE OF v`,
+          [vid, branchId]
+        );
+        if (!vr) throw new Error(`الصنف البديل غير موجود (ID: ${vid})`);
+        const before = Math.trunc(Number(vr.stock_qty || 0));
+        if (before < qty) {
+          throw new Error(`الكمية المتوفرة غير كافية للبديل: ${vr.product_name} (${vr.color}/${vr.size})`);
+        }
+        const defaultNetPrice = round2(Number(vr.sale_price || 0) * (1 - Number(vr.discount_percent || 0) / 100));
+        const unitPrice = round2(exItem?.unit_price !== undefined ? exItem.unit_price : defaultNetPrice);
+        const lineExTotal = round2(unitPrice * qty * taxMultiplier);
+        exchangeAmount = round2(exchangeAmount + lineExTotal);
+        exchangePieces += qty;
+
+        const after = before - qty;
+        await tx.run(
+          'UPDATE pos_product_variants SET stock_qty = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+          [after, vr.id]
+        );
+
+        recordedExchanges.push({
+          variant_id: Number(vr.id),
+          product_id: Number(vr.product_id),
+          product_name: vr.product_name,
+          sku: vr.sku,
+          color: vr.color,
+          size: vr.size,
+          quantity: qty,
+          unit_price: unitPrice,
+          unit_cost: round3(vr.cost_price),
+          qty_before: before,
+          qty_after: after
+        });
+      }
+    }
+
+    // Price difference: positive => customer pays extra; negative => store refunds customer
+    const priceDifference = round2(exchangeAmount - returnedAmount);
+
+    // Update original sale status
+    const updatedItems = await tx.all('SELECT quantity, returned_qty FROM pos_sale_items WHERE sale_id = ?', [originalSaleId]);
+    const allReturned = updatedItems.every((it: any) => Number(it.returned_qty || 0) >= Number(it.quantity || 0));
+    await tx.run(
+      'UPDATE pos_sales SET status = ? WHERE id = ?',
+      [allReturned ? 'returned' : 'partial_return', originalSaleId]
+    );
+
+    // Generate return number
+    const dateCompact = returnDate.replace(/-/g, '');
+    const cRow = await tx.get(
+      'SELECT COUNT(*)::int AS cnt FROM pos_returns WHERE branch_id = ? AND return_date = ?',
+      [branchId, returnDate]
+    );
+    const seq = String((cRow?.cnt || 0) + 1).padStart(3, '0');
+    const returnNumber = `${returnType === 'exchange' ? 'EXC' : 'RET'}-${dateCompact}-${seq}`;
+
+    const retIns = await tx.run(
+      `INSERT INTO pos_returns (
+        branch_id, return_number, original_sale_id, original_invoice_number,
+        return_type, return_date, customer_id, customer_name,
+        processed_by_user_id, processed_by_name,
+        returned_amount, exchange_amount, price_difference,
+        refund_method, card_channel, reason, items_json, synced_to_daily
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        branchId,
+        returnNumber,
+        originalSaleId,
+        sale.invoice_number,
+        returnType,
+        returnDate,
+        sale.customer_id || null,
+        sale.customer_name || '',
+        actorId,
+        actorName,
+        returnedAmount,
+        exchangeAmount,
+        priceDifference,
+        refundMethod,
+        cardChannel,
+        String(payload?.reason || '').trim(),
+        JSON.stringify({ returned_items: recordedReturns, exchange_items: recordedExchanges }),
+        syncToDaily
+      ]
+    );
+    const newRetId = Number(retIns.lastInsertRowid);
+
+    // Log stock movements
+    for (const r of recordedReturns) {
+      await tx.run(
+        `INSERT INTO pos_stock_movements (
+          branch_id, variant_id, product_id, movement_type,
+          qty_change, qty_before, qty_after, unit_cost,
+          reference_type, reference_id, reference_number, notes, created_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pos_return', ?, ?, ?, ?)`,
+        [
+          branchId,
+          r.variant_id,
+          r.product_id,
+          returnType === 'exchange' ? 'exchange_in' : 'return',
+          r.quantity,
+          r.qty_before,
+          r.qty_after,
+          r.unit_cost,
+          newRetId,
+          returnNumber,
+          `${returnType === 'exchange' ? 'مرتجع تبديل' : 'مرتجع فاتورة'} ${sale.invoice_number}`,
+          actorName
+        ]
+      );
+    }
+
+    for (const ex of recordedExchanges) {
+      await tx.run(
+        `INSERT INTO pos_stock_movements (
+          branch_id, variant_id, product_id, movement_type,
+          qty_change, qty_before, qty_after, unit_cost,
+          reference_type, reference_id, reference_number, notes, created_by
+        ) VALUES (?, ?, ?, 'exchange_out', ?, ?, ?, ?, 'pos_return', ?, ?, ?, ?)`,
+        [
+          branchId,
+          ex.variant_id,
+          ex.product_id,
+          -ex.quantity,
+          ex.qty_before,
+          ex.qty_after,
+          ex.unit_cost,
+          newRetId,
+          returnNumber,
+          `قطعة بديلة في تبديل ${sale.invoice_number}`,
+          actorName
+        ]
+      );
+    }
+
+    // Sync price difference & pieces delta to Daily Journal
+    if (syncToDaily) {
+      const itemsDelta = exchangePieces - returnedPieces;
+      await syncDeltaToDailySheetTx(tx, branchId, returnDate, {
+        cashDelta: refundMethod === 'cash' ? priceDifference : 0,
+        cardChannel,
+        cardDelta: refundMethod === 'card' ? priceDifference : 0,
+        itemsDelta
+      });
+    }
+
+    return newRetId;
+  });
+
+  const rows = await getPosReturnsList(1, returnId);
+  return rows[0];
+}
+
+export async function getPosReturnsList(limit = 50, exactId?: number): Promise<PosReturnRecord[]> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const res = exactId
+    ? await pool.query('SELECT * FROM pos_returns WHERE id = $1 AND branch_id = $2', [exactId, branchId])
+    : await pool.query('SELECT * FROM pos_returns WHERE branch_id = $1 ORDER BY id DESC LIMIT $2', [branchId, limit]);
+
+  return res.rows.map((r: any) => {
+    let parsed = { returned_items: [], exchange_items: [] };
+    try {
+      parsed = JSON.parse(r.items_json || '{}');
+    } catch {}
+    return {
+      id: Number(r.id),
+      branch_id: Number(r.branch_id),
+      return_number: String(r.return_number),
+      original_sale_id: Number(r.original_sale_id),
+      original_invoice_number: String(r.original_invoice_number),
+      return_type: r.return_type === 'exchange' ? 'exchange' : 'return',
+      return_date: String(r.return_date),
+      customer_id: r.customer_id ? Number(r.customer_id) : null,
+      customer_name: String(r.customer_name || ''),
+      processed_by_user_id: r.processed_by_user_id ? Number(r.processed_by_user_id) : null,
+      processed_by_name: String(r.processed_by_name || ''),
+      returned_amount: round2(r.returned_amount),
+      exchange_amount: round2(r.exchange_amount),
+      price_difference: round2(r.price_difference),
+      refund_method: r.refund_method === 'card' ? 'card' : 'cash',
+      card_channel: sanitizeCardChannel(r.card_channel),
+      reason: String(r.reason || ''),
+      items_json: {
+        returned_items: Array.isArray(parsed?.returned_items) ? parsed.returned_items : [],
+        exchange_items: Array.isArray(parsed?.exchange_items) ? parsed.exchange_items : []
+      },
+      synced_to_daily: Boolean(r.synced_to_daily),
+      created_at: r.created_at
+    };
+  });
+}
+
+// =========================================================================
+// STOCK MOVEMENTS, MANUAL ADJUSTMENTS & SUPPLIER PURCHASES (WEIGHTED AVG COST)
+// =========================================================================
+export async function getPosStockMovements(options?: {
+  variantId?: number;
+  type?: string;
+  limit?: number;
+  hideCost?: boolean;
+}): Promise<PosStockMovement[]> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const params: any[] = [branchId];
+  let where = 'WHERE m.branch_id = $1';
+
+  if (options?.variantId) {
+    params.push(options.variantId);
+    where += ` AND m.variant_id = $${params.length}`;
+  }
+  if (options?.type && options.type !== 'all') {
+    params.push(options.type);
+    where += ` AND m.movement_type = $${params.length}`;
+  }
+  const lim = Math.min(300, Math.max(1, Number(options?.limit || 100)));
+  params.push(lim);
+
+  const res = await pool.query(
+    `SELECT
+       m.*,
+       p.name AS product_name,
+       p.model_code,
+       v.sku,
+       v.color,
+       v.size
+     FROM pos_stock_movements m
+     INNER JOIN pos_product_variants v ON v.id = m.variant_id
+     INNER JOIN pos_products p ON p.id = m.product_id
+     ${where}
+     ORDER BY m.id DESC
+     LIMIT $${params.length}`,
+    params
+  );
+
+  return res.rows.map((r: any) => ({
+    id: Number(r.id),
+    branch_id: Number(r.branch_id),
+    variant_id: Number(r.variant_id),
+    product_id: Number(r.product_id),
+    movement_type: r.movement_type,
+    qty_change: Math.trunc(Number(r.qty_change || 0)),
+    qty_before: Math.trunc(Number(r.qty_before || 0)),
+    qty_after: Math.trunc(Number(r.qty_after || 0)),
+    unit_cost: options?.hideCost ? 0 : round3(r.unit_cost),
+    reference_type: String(r.reference_type || ''),
+    reference_id: r.reference_id ? Number(r.reference_id) : null,
+    reference_number: String(r.reference_number || ''),
+    notes: String(r.notes || ''),
+    created_by: String(r.created_by || ''),
+    created_at: r.created_at,
+    product_name: String(r.product_name || ''),
+    model_code: String(r.model_code || ''),
+    sku: String(r.sku || ''),
+    color: String(r.color || ''),
+    size: String(r.size || '')
+  }));
+}
+
+export async function adjustPosVariantStock(
+  payload: { variant_id: number; mode: 'set' | 'delta'; quantity: number; notes?: string },
+  actorName = 'مدير'
+): Promise<PosVariant> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const variantId = Number(payload?.variant_id);
+  const qtyVal = Math.trunc(Number(payload?.quantity || 0));
+
+  const updated = await withTransaction(async (tx) => {
+    const vr = await tx.get(
+      'SELECT * FROM pos_product_variants WHERE id = ? AND branch_id = ? FOR UPDATE',
+      [variantId, branchId]
+    );
+    if (!vr) throw new Error('المتغير غير موجود');
+
+    const before = Math.trunc(Number(vr.stock_qty || 0));
+    const after = payload.mode === 'set' ? Math.max(0, qtyVal) : Math.max(0, before + qtyVal);
+    const change = after - before;
+
+    await tx.run(
+      'UPDATE pos_product_variants SET stock_qty = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+      [after, variantId]
+    );
+
+    if (change !== 0) {
+      await tx.run(
+        `INSERT INTO pos_stock_movements (
+          branch_id, variant_id, product_id, movement_type,
+          qty_change, qty_before, qty_after, unit_cost,
+          reference_type, reference_id, reference_number, notes, created_by
+        ) VALUES (?, ?, ?, 'adjustment', ?, ?, ?, ?, 'stock_audit', ?, ?, ?, ?)`,
+        [
+          branchId,
+          variantId,
+          Number(vr.product_id),
+          change,
+          before,
+          after,
+          round3(vr.cost_price),
+          variantId,
+          vr.sku,
+          String(payload?.notes || 'جرد / تعديل مخزون يدوي').trim(),
+          actorName
+        ]
+      );
+    }
+    return { ...vr, stock_qty: after };
+  });
+
+  return mapVariantRow(updated, false);
+}
+
+/**
+ * Receive purchase stock from an existing ERP Supplier:
+ * 1. Updates variant stock_qty
+ * 2. Computes Weighted Average Cost (متوسط التكلفة المرجح)
+ * 3. Logs 'purchase' in pos_stock_movements
+ * 4. Optionally creates a linked Supplier Invoice + Items in existing ERP `supplier_invoices` & `supplier_invoice_items`!
+ */
+export async function receivePosPurchaseFromSupplier(
+  payload: any,
+  actorName = 'مدير'
+): Promise<{ supplier_invoice_id: number | null; total_cost: number; total_pieces: number }> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const items = Array.isArray(payload?.items) ? payload.items : [];
+  if (items.length === 0) throw new Error('يرجى إضافة صنف واحد على الأقل للتوريد');
+
+  const supplierId = payload?.supplier_id ? Number(payload.supplier_id) : null;
+  const supplierName = String(payload?.supplier_name || '').trim();
+  const invoiceDate = String(payload?.invoice_date || '').trim() || getAmmanDateString();
+  const invoiceNumber = String(payload?.invoice_number || '').trim() || `PUR-${invoiceDate.replace(/-/g, '')}`;
+  const paidAmount = Math.max(0, round2(payload?.paid_amount));
+  const syncSupplierInvoice = payload?.sync_supplier_invoice !== false && Boolean(supplierId || supplierName);
+  const notes = String(payload?.notes || '').trim();
+
+  const invoiceLinesForErp: any[] = [];
+  let totalCost = 0;
+  let totalPieces = 0;
+
+  // Step 1: Update variants with Weighted Average Cost & log stock movements
+  await withTransaction(async (tx) => {
+    for (const line of items) {
+      const vid = Number(line?.variant_id);
+      const addedQty = Math.max(1, Math.trunc(Number(line?.quantity || 0)));
+      const purchaseUnitCost = Math.max(0, round3(line?.unit_cost));
+
+      const vr = await tx.get(
+        `SELECT v.*, p.name AS product_name, p.model_code, p.category, p.fabric, p.season
+         FROM pos_product_variants v
+         INNER JOIN pos_products p ON p.id = v.product_id
+         WHERE v.id = ? AND v.branch_id = ?
+         FOR UPDATE OF v`,
+        [vid, branchId]
+      );
+      if (!vr) throw new Error(`الصنف غير موجود (ID: ${vid})`);
+
+      const oldQty = Math.max(0, Math.trunc(Number(vr.stock_qty || 0)));
+      const oldCost = Math.max(0, round3(vr.cost_price));
+      const newQty = oldQty + addedQty;
+
+      // Weighted Average Cost formula
+      const newAvgCost =
+        newQty > 0
+          ? round3(((oldQty * oldCost) + (addedQty * purchaseUnitCost)) / newQty)
+          : purchaseUnitCost;
+
+      await tx.run(
+        `UPDATE pos_product_variants
+         SET stock_qty = ?, cost_price = ?, updated_at = CURRENT_TIMESTAMP
+         WHERE id = ? AND branch_id = ?`,
+        [newQty, newAvgCost, vid, branchId]
+      );
+
+      await tx.run(
+        `INSERT INTO pos_stock_movements (
+          branch_id, variant_id, product_id, movement_type,
+          qty_change, qty_before, qty_after, unit_cost,
+          reference_type, reference_id, reference_number, notes, created_by
+        ) VALUES (?, ?, ?, 'purchase', ?, ?, ?, ?, 'supplier_purchase', ?, ?, ?, ?)`,
+        [
+          branchId,
+          vid,
+          Number(vr.product_id),
+          addedQty,
+          oldQty,
+          newQty,
+          purchaseUnitCost,
+          supplierId,
+          invoiceNumber,
+          `توريد من المورد: ${supplierName || 'مورد'} (متوسط التكلفة الجديد: ${newAvgCost})`,
+          actorName
+        ]
+      );
+
+      const lineTotal = round2(addedQty * purchaseUnitCost);
+      totalCost = round2(totalCost + lineTotal);
+      totalPieces += addedQty;
+
+      invoiceLinesForErp.push({
+        item_category: vr.category || 'ملابس',
+        fabric_description: vr.fabric || vr.color || '',
+        model_description: `${vr.product_name} (${vr.color} / ${vr.size})`,
+        model_number: vr.model_code || vr.sku,
+        season: vr.season || '',
+        quantity: addedQty,
+        unit_price: purchaseUnitCost,
+        line_total: lineTotal
+      });
+    }
+  });
+
+  // Step 2: Sync directly into existing ERP `supplier_invoices` + `supplier_invoice_items` (so Suppliers & Goods Cost reflect it!)
+  let supplierInvoiceId: number | null = null;
+  if (syncSupplierInvoice && (supplierId || supplierName)) {
+    const createdInv = await db.createSupplierInvoice({
+      supplier_id: supplierId,
+      supplier_name: supplierName,
+      invoice_date: invoiceDate,
+      invoice_number: invoiceNumber,
+      invoice_amount: totalCost,
+      discount_amount: 0,
+      return_amount: 0,
+      paid_amount: paidAmount,
+      notes: notes || `فاتورة توريد مخزون POS (${totalPieces} قطعة)`,
+      items: invoiceLinesForErp
+    });
+    supplierInvoiceId = createdInv?.id ? Number(createdInv.id) : null;
+  }
+
+  return {
+    supplier_invoice_id: supplierInvoiceId,
+    total_cost: totalCost,
+    total_pieces: totalPieces
+  };
+}
+
+// =========================================================================
+// CUSTOMERS (Reusing existing ERP `contacts` table with type = 'customer')
+// =========================================================================
+export async function getPosCustomers(search = '') {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const params: any[] = [branchId];
+  let where = "WHERE c.branch_id = $1 AND c.type = 'customer'";
+  if (search && search.trim()) {
+    params.push(`%${search.trim()}%`);
+    where += ` AND (c.name ILIKE $${params.length} OR COALESCE(c.phone, '') ILIKE $${params.length})`;
+  }
+  const res = await pool.query(
+    `SELECT
+       c.id, c.branch_id, c.name, COALESCE(c.phone, '') AS phone,
+       COALESCE(c.email, '') AS email, COALESCE(c.address, '') AS address, c.created_at,
+       COUNT(s.id)::int AS total_orders,
+       COALESCE(SUM(s.total_amount), 0) AS total_spent,
+       MAX(s.sale_date) AS last_order_date
+     FROM contacts c
+     LEFT JOIN pos_sales s ON s.customer_id = c.id AND s.branch_id = c.branch_id
+     ${where}
+     GROUP BY c.id
+     ORDER BY total_spent DESC, c.id DESC`,
+    params
+  );
+
+  return res.rows.map((r: any) => ({
+    id: Number(r.id),
+    branch_id: Number(r.branch_id),
+    name: String(r.name),
+    phone: String(r.phone || ''),
+    email: String(r.email || ''),
+    address: String(r.address || ''),
+    total_orders: Math.trunc(Number(r.total_orders || 0)),
+    total_spent: round2(r.total_spent),
+    last_order_date: r.last_order_date || null,
+    created_at: r.created_at
+  }));
+}
+
+export async function createPosCustomer(payload: {
+  name: string;
+  phone?: string;
+  email?: string;
+  address?: string;
+}) {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const name = String(payload?.name || '').trim();
+  if (!name) throw new Error('اسم العميل مطلوب');
+  const phone = String(payload?.phone || '').trim();
+
+  const ins = await pool.query(
+    `INSERT INTO contacts (branch_id, type, name, phone, email, address, opening_balance)
+     VALUES ($1, 'customer', $2, $3, $4, $5, 0)
+     RETURNING *`,
+    [branchId, name, phone, String(payload?.email || '').trim(), String(payload?.address || '').trim()]
+  );
+  const c = ins.rows[0];
+  return {
+    id: Number(c.id),
+    branch_id: Number(c.branch_id),
+    name: String(c.name),
+    phone: String(c.phone || ''),
+    email: String(c.email || ''),
+    address: String(c.address || ''),
+    total_orders: 0,
+    total_spent: 0,
+    last_order_date: null,
+    created_at: c.created_at
+  };
+}
+
+// =========================================================================
+// DASHBOARD ANALYTICS & REPORTS
+// =========================================================================
+export async function getPosDashboard(options?: {
+  from?: string;
+  to?: string;
+  hideCost?: boolean;
+}): Promise<PosDashboardData> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+  const hideCost = Boolean(options?.hideCost);
+
+  const today = getAmmanDateString();
+  const monthStart = `${today.slice(0, 7)}-01`;
+  const from = String(options?.from || '').trim() || monthStart;
+  const to = String(options?.to || '').trim() || today;
+
+  const [
+    todayRes,
+    periodRes,
+    returnsRes,
+    topModelsRes,
+    topSizesRes,
+    topColorsRes,
+    trendRes,
+    lowStockRes,
+    invSummaryRes
+  ] = await Promise.all([
+    pool.query(
+      `SELECT
+         COALESCE(SUM(s.total_amount), 0) AS sales,
+         COUNT(s.id)::int AS invoices,
+         COALESCE(SUM(s.gross_profit), 0) AS profit,
+         COALESCE((SELECT SUM(si.quantity - si.returned_qty) FROM pos_sale_items si INNER JOIN pos_sales s2 ON s2.id = si.sale_id WHERE s2.branch_id = $1 AND s2.sale_date = $2), 0)::int AS items_sold
+       FROM pos_sales s
+       WHERE s.branch_id = $1 AND s.sale_date = $2`,
+      [branchId, today]
+    ),
+    pool.query(
+      `SELECT
+         COALESCE(SUM(s.total_amount), 0) AS sales,
+         COUNT(s.id)::int AS invoices,
+         COALESCE(SUM(s.total_cost), 0) AS cogs,
+         COALESCE(SUM(s.gross_profit), 0) AS profit,
+         COALESCE(SUM(GREATEST(0, s.paid_cash - s.change_amount)), 0) AS cash_total,
+         COALESCE(SUM(s.paid_card), 0) AS card_total,
+         SUM(CASE WHEN s.payment_method = 'mixed' THEN 1 ELSE 0 END)::int AS mixed_count,
+         COALESCE((SELECT SUM(si.quantity - si.returned_qty) FROM pos_sale_items si INNER JOIN pos_sales s2 ON s2.id = si.sale_id WHERE s2.branch_id = $1 AND s2.sale_date >= $2 AND s2.sale_date <= $3), 0)::int AS items_sold
+       FROM pos_sales s
+       WHERE s.branch_id = $1 AND s.sale_date >= $2 AND s.sale_date <= $3`,
+      [branchId, from, to]
+    ),
+    pool.query(
+      `SELECT
+         COALESCE(SUM(returned_amount), 0) AS returned_total,
+         COALESCE(SUM(exchange_amount), 0) AS exchange_total
+       FROM pos_returns
+       WHERE branch_id = $1 AND return_date >= $2 AND return_date <= $3`,
+      [branchId, from, to]
+    ),
+    pool.query(
+      `SELECT
+         si.product_id,
+         MAX(si.product_name) AS product_name,
+         MAX(si.model_code) AS model_code,
+         COALESCE(MAX(p.category), 'عام') AS category,
+         SUM(si.quantity - si.returned_qty)::int AS qty_sold,
+         COALESCE(SUM(si.line_total), 0) AS revenue,
+         COALESCE(SUM(si.line_profit), 0) AS profit
+       FROM pos_sale_items si
+       INNER JOIN pos_sales s ON s.id = si.sale_id
+       LEFT JOIN pos_products p ON p.id = si.product_id
+       WHERE s.branch_id = $1 AND s.sale_date >= $2 AND s.sale_date <= $3
+       GROUP BY si.product_id
+       ORDER BY qty_sold DESC, revenue DESC
+       LIMIT 8`,
+      [branchId, from, to]
+    ),
+    pool.query(
+      `SELECT
+         COALESCE(NULLIF(si.size, ''), 'غير محدد') AS size,
+         SUM(si.quantity - si.returned_qty)::int AS qty_sold,
+         COALESCE(SUM(si.line_total), 0) AS revenue
+       FROM pos_sale_items si
+       INNER JOIN pos_sales s ON s.id = si.sale_id
+       WHERE s.branch_id = $1 AND s.sale_date >= $2 AND s.sale_date <= $3
+       GROUP BY 1
+       ORDER BY qty_sold DESC
+       LIMIT 8`,
+      [branchId, from, to]
+    ),
+    pool.query(
+      `SELECT
+         COALESCE(NULLIF(si.color, ''), 'غير محدد') AS color,
+         SUM(si.quantity - si.returned_qty)::int AS qty_sold,
+         COALESCE(SUM(si.line_total), 0) AS revenue
+       FROM pos_sale_items si
+       INNER JOIN pos_sales s ON s.id = si.sale_id
+       WHERE s.branch_id = $1 AND s.sale_date >= $2 AND s.sale_date <= $3
+       GROUP BY 1
+       ORDER BY qty_sold DESC
+       LIMIT 8`,
+      [branchId, from, to]
+    ),
+    pool.query(
+      `SELECT
+         sale_date,
+         COALESCE(SUM(total_amount), 0) AS sales,
+         COUNT(id)::int AS invoices,
+         COALESCE(SUM(gross_profit), 0) AS profit
+       FROM pos_sales
+       WHERE branch_id = $1 AND sale_date >= $2 AND sale_date <= $3
+       GROUP BY sale_date
+       ORDER BY sale_date ASC`,
+      [branchId, from, to]
+    ),
+    pool.query(
+      `SELECT
+         v.*, p.name AS product_name, p.name_en AS product_name_en,
+         p.model_code, p.category, p.brand
+       FROM pos_product_variants v
+       INNER JOIN pos_products p ON p.id = v.product_id
+       WHERE v.branch_id = $1 AND p.is_active = TRUE AND v.stock_qty <= v.min_stock_alert
+       ORDER BY v.stock_qty ASC, v.id ASC
+       LIMIT 30`,
+      [branchId]
+    ),
+    pool.query(
+      `SELECT
+         COUNT(DISTINCT p.id)::int AS total_products,
+         COUNT(v.id)::int AS total_variants,
+         COALESCE(SUM(v.stock_qty), 0)::int AS total_pieces,
+         SUM(CASE WHEN v.stock_qty > 0 AND v.stock_qty <= v.min_stock_alert THEN 1 ELSE 0 END)::int AS low_stock_count,
+         SUM(CASE WHEN v.stock_qty <= 0 THEN 1 ELSE 0 END)::int AS out_of_stock_count,
+         COALESCE(SUM(v.stock_qty * v.cost_price), 0) AS inv_cost,
+         COALESCE(SUM(v.stock_qty * v.sale_price), 0) AS inv_retail
+       FROM pos_products p
+       LEFT JOIN pos_product_variants v ON v.product_id = p.id
+       WHERE p.branch_id = $1 AND p.is_active = TRUE`,
+      [branchId]
+    )
+  ]);
+
+  const td = todayRes.rows[0] || {};
+  const pd = periodRes.rows[0] || {};
+  const rt = returnsRes.rows[0] || {};
+  const inv = invSummaryRes.rows[0] || {};
+
+  const periodSales = round2(pd.sales);
+  const periodReturns = round2(Math.max(0, Number(rt.returned_total || 0) - Number(rt.exchange_total || 0)));
+  const periodNetSales = round2(Math.max(0, periodSales - periodReturns));
+  const periodCogs = round2(pd.cogs);
+  const periodProfit = round2(pd.profit);
+  const marginPct = periodSales > 0 ? round2((periodProfit / periodSales) * 100) : 0;
+
+  return {
+    period: { from, to },
+    today_sales: round2(td.sales),
+    today_invoices: Math.trunc(Number(td.invoices || 0)),
+    today_items_sold: Math.trunc(Number(td.items_sold || 0)),
+    today_profit: hideCost ? null : round2(td.profit),
+    period_sales: periodSales,
+    period_returns: periodReturns,
+    period_net_sales: periodNetSales,
+    period_invoices: Math.trunc(Number(pd.invoices || 0)),
+    period_items_sold: Math.trunc(Number(pd.items_sold || 0)),
+    period_cogs: hideCost ? null : periodCogs,
+    period_gross_profit: hideCost ? null : periodProfit,
+    period_margin_percent: hideCost ? null : marginPct,
+    payment_breakdown: {
+      cash: round2(pd.cash_total),
+      card: round2(pd.card_total),
+      mixed_count: Math.trunc(Number(pd.mixed_count || 0))
+    },
+    top_products: topModelsRes.rows.map((r: any) => ({
+      product_id: Number(r.product_id),
+      product_name: String(r.product_name),
+      model_code: String(r.model_code || ''),
+      category: String(r.category || ''),
+      qty_sold: Math.trunc(Number(r.qty_sold || 0)),
+      revenue: round2(r.revenue),
+      profit: hideCost ? null : round2(r.profit)
+    })),
+    top_sizes: topSizesRes.rows.map((r: any) => ({
+      size: String(r.size),
+      qty_sold: Math.trunc(Number(r.qty_sold || 0)),
+      revenue: round2(r.revenue)
+    })),
+    top_colors: topColorsRes.rows.map((r: any) => ({
+      color: String(r.color),
+      qty_sold: Math.trunc(Number(r.qty_sold || 0)),
+      revenue: round2(r.revenue)
+    })),
+    daily_trend: trendRes.rows.map((r: any) => ({
+      sale_date: String(r.sale_date),
+      sales: round2(r.sales),
+      invoices: Math.trunc(Number(r.invoices || 0)),
+      profit: hideCost ? null : round2(r.profit)
+    })),
+    low_stock_variants: lowStockRes.rows.map((r: any) => mapVariantRow(r, hideCost)),
+    inventory_summary: {
+      total_products: Math.trunc(Number(inv.total_products || 0)),
+      total_variants: Math.trunc(Number(inv.total_variants || 0)),
+      total_pieces: Math.trunc(Number(inv.total_pieces || 0)),
+      low_stock_count: Math.trunc(Number(inv.low_stock_count || 0)),
+      out_of_stock_count: Math.trunc(Number(inv.out_of_stock_count || 0)),
+      inventory_cost_value: hideCost ? null : round2(inv.inv_cost),
+      inventory_retail_value: round2(inv.inv_retail)
+    }
+  };
+}
+
+// =========================================================================
+// SEED DATA FOR CLOTHING STORE (Ready for Immediate Testing)
+// =========================================================================
+export async function seedPosSampleData(actorName = 'النظام'): Promise<{
+  products_created: number;
+  variants_created: number;
+  customers_created: number;
+}> {
+  await initPosSchema();
+  const branchId = await resolveBranchId();
+
+  const existingCountRes = await pool.query(
+    'SELECT COUNT(*)::int AS cnt FROM pos_products WHERE branch_id = $1 AND is_active = TRUE',
+    [branchId]
+  );
+  if ((existingCountRes.rows[0]?.cnt || 0) > 0) {
+    return { products_created: 0, variants_created: 0, customers_created: 0 };
+  }
+
+  const demoCatalog = [
+    {
+      name: 'قميص أوكسفورد قطن فاخر',
+      name_en: 'Classic Cotton Oxford Shirt',
+      model_code: 'SH-101',
+      category: 'قمصان رجالي',
+      brand: 'Nadeem Classic',
+      season: 'كل المواسم',
+      fabric: 'قطن 100%',
+      variants: [
+        { sku: 'SH101-WHT-M', barcode: '6281001010011', color: 'أبيض', size: 'M', cost_price: 9.5, sale_price: 22, discount_percent: 0, stock_qty: 14, min_stock_alert: 3 },
+        { sku: 'SH101-WHT-L', barcode: '6281001010028', color: 'أبيض', size: 'L', cost_price: 9.5, sale_price: 22, discount_percent: 0, stock_qty: 10, min_stock_alert: 3 },
+        { sku: 'SH101-SKY-L', barcode: '6281001010035', color: 'سماوي', size: 'L', cost_price: 9.5, sale_price: 22, discount_percent: 0, stock_qty: 2, min_stock_alert: 3 },
+        { sku: 'SH101-NVY-XL', barcode: '6281001010042', color: 'كحلي', size: 'XL', cost_price: 9.5, sale_price: 22, discount_percent: 10, stock_qty: 8, min_stock_alert: 3 }
+      ]
+    },
+    {
+      name: 'بنطلون جينز سليم فيت تركي',
+      name_en: 'Turkish Slim Fit Denim Jeans',
+      model_code: 'JN-205',
+      category: 'بناطيل جينز',
+      brand: 'Istanbul Denim',
+      season: 'كل المواسم',
+      fabric: 'دنيم ليكرا',
+      variants: [
+        { sku: 'JN205-BLU-32', barcode: '6281002050015', color: 'أزرق داكن', size: '32', cost_price: 12, sale_price: 28, discount_percent: 0, stock_qty: 12, min_stock_alert: 3 },
+        { sku: 'JN205-BLU-34', barcode: '6281002050022', color: 'أزرق داكن', size: '34', cost_price: 12, sale_price: 28, discount_percent: 0, stock_qty: 15, min_stock_alert: 3 },
+        { sku: 'JN205-BLK-34', barcode: '6281002050039', color: 'أسود', size: '34', cost_price: 12.5, sale_price: 29, discount_percent: 0, stock_qty: 0, min_stock_alert: 3 },
+        { sku: 'JN205-BLK-36', barcode: '6281002050046', color: 'أسود', size: '36', cost_price: 12.5, sale_price: 29, discount_percent: 0, stock_qty: 7, min_stock_alert: 3 }
+      ]
+    },
+    {
+      name: 'هودي شتوي مبطن قطن ثقيل',
+      name_en: 'Heavy Fleece Winter Hoodie',
+      model_code: 'HD-310',
+      category: 'سويت شيرت وهودي',
+      brand: 'Urban Line',
+      season: 'شتوي',
+      fabric: 'قطن مبطن 380GSM',
+      variants: [
+        { sku: 'HD310-BLK-M', barcode: '6281003100018', color: 'أسود', size: 'M', cost_price: 11, sale_price: 26, discount_percent: 0, stock_qty: 9, min_stock_alert: 3 },
+        { sku: 'HD310-BLK-L', barcode: '6281003100025', color: 'أسود', size: 'L', cost_price: 11, sale_price: 26, discount_percent: 0, stock_qty: 11, min_stock_alert: 3 },
+        { sku: 'HD310-BEG-XL', barcode: '6281003100032', color: 'بيج', size: 'XL', cost_price: 11, sale_price: 26, discount_percent: 15, stock_qty: 2, min_stock_alert: 4 }
+      ]
+    },
+    {
+      name: 'جاكيت جلد بومبر أنيق',
+      name_en: 'Classic Leather Bomber Jacket',
+      model_code: 'JK-408',
+      category: 'جاكيتات ومعاطف',
+      brand: 'Nadeem Premium',
+      season: 'شتوي',
+      fabric: 'جلد صناعي فاخر',
+      variants: [
+        { sku: 'JK408-BLK-L', barcode: '6281004080012', color: 'أسود', size: 'L', cost_price: 24, sale_price: 55, discount_percent: 0, stock_qty: 6, min_stock_alert: 2 },
+        { sku: 'JK408-BRN-XL', barcode: '6281004080029', color: 'بني', size: 'XL', cost_price: 24, sale_price: 55, discount_percent: 0, stock_qty: 4, min_stock_alert: 2 }
+      ]
+    },
+    {
+      name: 'تيشيرت بولو بيكيه صيفي',
+      name_en: 'Pique Cotton Polo Shirt',
+      model_code: 'PL-502',
+      category: 'تيشيرت وبولو',
+      brand: 'Nadeem Sport',
+      season: 'صيفي',
+      fabric: 'قطن بيكيه',
+      variants: [
+        { sku: 'PL502-OLV-S', barcode: '6281005020017', color: 'زيتي', size: 'S', cost_price: 6.5, sale_price: 15, discount_percent: 0, stock_qty: 10, min_stock_alert: 3 },
+        { sku: 'PL502-OLV-M', barcode: '6281005020024', color: 'زيتي', size: 'M', cost_price: 6.5, sale_price: 15, discount_percent: 0, stock_qty: 18, min_stock_alert: 3 },
+        { sku: 'PL502-WHT-L', barcode: '6281005020031', color: 'أبيض', size: 'L', cost_price: 6.5, sale_price: 15, discount_percent: 0, stock_qty: 12, min_stock_alert: 3 }
+      ]
+    },
+    {
+      name: 'فستان كاجوال كتان نسائي',
+      name_en: 'Women Linen Casual Dress',
+      model_code: 'DR-601',
+      category: 'ملابس نسائية',
+      brand: 'Elegance',
+      season: 'ربيعي / صيفي',
+      fabric: 'كتان طبيعي',
+      variants: [
+        { sku: 'DR601-CRM-S', barcode: '6281006010017', color: 'كريمي', size: 'S', cost_price: 15, sale_price: 38, discount_percent: 0, stock_qty: 8, min_stock_alert: 2 },
+        { sku: 'DR601-CRM-M', barcode: '6281006010024', color: 'كريمي', size: 'M', cost_price: 15, sale_price: 38, discount_percent: 0, stock_qty: 6, min_stock_alert: 2 },
+        { sku: 'DR601-ROS-L', barcode: '6281006010031', color: 'وردي', size: 'L', cost_price: 15, sale_price: 38, discount_percent: 10, stock_qty: 1, min_stock_alert: 2 }
+      ]
+    },
+    {
+      name: 'حذاء رياضي كاجوال مريح',
+      name_en: 'Comfort Everyday Sneakers',
+      model_code: 'SN-701',
+      category: 'أحذية وإكسسوارات',
+      brand: 'StepPro',
+      season: 'كل المواسم',
+      fabric: 'شبك + نعل طبي',
+      variants: [
+        { sku: 'SN701-WHT-41', barcode: '6281007010014', color: 'أبيض', size: '41', cost_price: 14, sale_price: 34, discount_percent: 0, stock_qty: 7, min_stock_alert: 2 },
+        { sku: 'SN701-WHT-42', barcode: '6281007010021', color: 'أبيض', size: '42', cost_price: 14, sale_price: 34, discount_percent: 0, stock_qty: 9, min_stock_alert: 2 },
+        { sku: 'SN701-BLK-43', barcode: '6281007010038', color: 'أسود', size: '43', cost_price: 14, sale_price: 34, discount_percent: 0, stock_qty: 5, min_stock_alert: 2 }
+      ]
+    }
+  ];
+
+  let productsCreated = 0;
+  let variantsCreated = 0;
+
+  for (const item of demoCatalog) {
+    await createPosProduct(item, actorName);
+    productsCreated++;
+    variantsCreated += item.variants.length;
+  }
+
+  // Seed 3 sample customers if none exist in contacts (type='customer')
+  let customersCreated = 0;
+  const custCount = await pool.query(
+    "SELECT COUNT(*)::int AS cnt FROM contacts WHERE branch_id = $1 AND type = 'customer'",
+    [branchId]
+  );
+  if ((custCount.rows[0]?.cnt || 0) === 0) {
+    const sampleCustomers = [
+      { name: 'أحمد العلي', phone: '0795123456', address: 'عمان - الشميساني' },
+      { name: 'سارة منصور', phone: '0788654321', address: 'عمان - عبدون' },
+      { name: 'خالد الزعبي', phone: '0777987654', address: 'الزرقاء - الجديد' }
+    ];
+    for (const c of sampleCustomers) {
+      await createPosCustomer(c);
+      customersCreated++;
+    }
+  }
+
+  return {
+    products_created: productsCreated,
+    variants_created: variantsCreated,
+    customers_created: customersCreated
+  };
+}

@@ -4,6 +4,7 @@ import { cors } from 'hono/cors';
 import db from './db';
 import * as attendanceDb from './attendanceDb';
 import * as authDb from './authDb';
+import { registerPosRoutes } from './posRoutes';
 import { ErpPageKey } from './authPermissions';
 import { getAmmanDateString } from './ammanTime';
 import { generateEmployeeDeviceId, verifyEmployeeSessionToken } from './attendanceCrypto';
@@ -121,6 +122,7 @@ function getAllowedPagesForApiRoute(path: string, method: string): ErpPageKey[] 
   }
   if (path.startsWith('/api/media')) return null;
 
+  if (path.startsWith('/api/pos')) return ['pos'];
   if (path.startsWith('/api/daily-sheet') || path.startsWith('/api/daily-sheets')) return ['daily'];
   if (path.startsWith('/api/modules/sales-summary')) return ['sales', 'daily'];
   if (path.startsWith('/api/modules/expenses') || path.startsWith('/api/modules/sold-items-ledger')) return ['expenses', 'daily'];
@@ -1804,5 +1806,7 @@ app.post('/api/attendance/admin/logs/:id/force-checkout', async (c) => {
     return c.json({ success: false, error: err?.message || 'تعذر إنهاء الشفت إدارياً' }, 500);
   }
 });
+
+registerPosRoutes(app);
 
 app.all('/api/*', (c) => c.json({ error: 'نقطة الاتصال غير موجودة' }, 404));
