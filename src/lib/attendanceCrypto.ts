@@ -234,9 +234,16 @@ export function generateEmployeeDeviceId(): string {
 // ------------------------------------------------------------------
 // 4. PIN Verification & User-Agent Parsing
 // ------------------------------------------------------------------
+function normalizePinDigits(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
+}
+
 export function safeVerifyPin(inputPin: string, expectedPin: string): boolean {
-  const a = String(inputPin || '').trim();
-  const b = String(expectedPin || '').trim();
+  const a = normalizePinDigits(inputPin);
+  const b = normalizePinDigits(expectedPin);
   if (!a || !b) return false;
   return safeEqual(a, b);
 }

@@ -19,10 +19,13 @@ import { mountDailyController } from '@/controllers/dailyController';
 import {
   BRANCH_CHANGED_EVENT,
   installBranchFetchInterceptor,
-  loadBranchesFromServer
+  loadBranchesFromServer,
+  resetBranchClientMemory,
+  syncBranchWithAuthUser
 } from '@/lib/branchClient';
 import {
   applyAuthPermissionsToDom,
+  AUTH_CHANGED_EVENT,
   AUTH_EXPIRED_EVENT,
   canAccessPage,
   ClientErpUser,
@@ -33,7 +36,8 @@ import {
 
 function ErpWorkspaceShell({ user }: { user: ClientErpUser }) {
   useEffect(() => {
-    // 0. Install global multi-branch + auth interceptor BEFORE mounting controllers
+    // 0. Sync stored active branch with this user's allowed branches BEFORE installing interceptor / mounting controllers
+    syncBranchWithAuthUser(user);
     installBranchFetchInterceptor();
 
     // 0.5 Apply role/page/action permissions to DOM BEFORE controllers boot
@@ -211,16 +215,27 @@ export default function ErpDashboard() {
 
     const handleExpired = (ev: Event) => {
       const msg = (ev as CustomEvent)?.detail?.message || 'انتهت جلسة الدخول — يرجى تسجيل الدخول مجدداً';
+      resetBranchClientMemory();
       setCurrentErpUser(null);
       setCurrentUser(null);
       setExpiredReason(msg);
       setAuthStatus('unauthenticated');
     };
 
+    const handleAuthChanged = (ev: Event) => {
+      const nextUser = (ev as CustomEvent)?.detail?.user as ClientErpUser | null | undefined;
+      if (nextUser) {
+        syncBranchWithAuthUser(nextUser);
+        setCurrentUser(nextUser);
+      }
+    };
+
     window.addEventListener(AUTH_EXPIRED_EVENT, handleExpired);
+    window.addEventListener(AUTH_CHANGED_EVENT, handleAuthChanged);
     return () => {
       mounted = false;
       window.removeEventListener(AUTH_EXPIRED_EVENT, handleExpired);
+      window.removeEventListener(AUTH_CHANGED_EVENT, handleAuthChanged);
     };
   }, []);
 

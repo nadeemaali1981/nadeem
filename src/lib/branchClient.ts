@@ -45,6 +45,35 @@ function readSavedBranchId(): number | null {
   }
 }
 
+export function resetBranchClientMemory(): void {
+  activeBranchIdMemory = null;
+  branchesListMemory = [];
+}
+
+export function syncBranchWithAuthUser(user: {
+  role?: string;
+  permissions?: { all_branches?: boolean; allowed_branch_ids?: number[] };
+} | null): void {
+  if (!user || user.role === 'owner') return;
+  const perms = user.permissions;
+  if (!perms || perms.all_branches !== false) return;
+  const allowed = Array.isArray(perms.allowed_branch_ids)
+    ? perms.allowed_branch_ids.map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0)
+    : [];
+  if (allowed.length === 0) return;
+
+  const currentId = getActiveBranchId();
+  if (!currentId || !allowed.includes(Number(currentId))) {
+    const nextId = allowed[0];
+    activeBranchIdMemory = nextId;
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(ACTIVE_BRANCH_STORAGE_KEY, String(nextId));
+      } catch {}
+    }
+  }
+}
+
 export function getActiveBranchId(): number | null {
   if (activeBranchIdMemory && activeBranchIdMemory > 0) return activeBranchIdMemory;
   const saved = readSavedBranchId();

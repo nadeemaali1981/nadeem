@@ -5819,6 +5819,53 @@ function renderEmployeeAttendanceTable() {
 }
 (window as any).renderEmployeeAttendanceTable = renderEmployeeAttendanceTable;
 
+const DEFAULT_CLOUD_PUBLIC_URL = 'https://nadeem-h8rz.onrender.com';
+
+function resolveEmployeePublicOrigin(configuredBaseUrl?: string): string {
+  const clean = String(configuredBaseUrl || '').trim().replace(/\/+$/, '');
+  if (clean) return clean;
+  try {
+    const origin = window.location.origin;
+    const host = window.location.hostname;
+    if (origin && host !== 'localhost' && host !== '127.0.0.1' && host !== '::1') {
+      return origin;
+    }
+  } catch {}
+  return DEFAULT_CLOUD_PUBLIC_URL;
+}
+
+async function copyTextToClipboard(text: string, successToast?: string): Promise<boolean> {
+  const str = String(text || '');
+  if (!str) return false;
+  let copied = false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(str);
+      copied = true;
+    }
+  } catch {}
+  if (!copied) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = str;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      copied = document.execCommand('copy');
+      document.body.removeChild(ta);
+    } catch {}
+  }
+  if (copied && successToast) {
+    notifyToastSafe(successToast);
+  } else if (!copied) {
+    notifyToastSafe('تعذر النسخ تلقائياً');
+  }
+  return copied;
+}
+(window as any).copyTextToClipboard = copyTextToClipboard;
+
 // Personal QR Phone Link + Live Attendance Schedule Sync for Active Employee
 async function fetchActiveEmployeePersonalLink() {
   if (!activeEmployeeDetailId) {
@@ -5833,7 +5880,7 @@ async function fetchActiveEmployeePersonalLink() {
   }
   return {
     ...data,
-    fullUrl: window.location.origin + data.path
+    fullUrl: resolveEmployeePublicOrigin(data.public_base_url) + data.path
   };
 }
 
@@ -5841,8 +5888,10 @@ async function fetchActiveEmployeePersonalLink() {
   try {
     const info = await fetchActiveEmployeePersonalLink();
     if (!info) return;
-    await navigator.clipboard.writeText(info.fullUrl);
-    notifyToastSafe(`تم نسخ رابط هاتف الموظف (${info.name}) بنجاح — أرسله له لمسح QR المحل من هاتفه`);
+    await copyTextToClipboard(
+      info.fullUrl,
+      `تم نسخ رابط هاتف الموظف (${info.name}) بنجاح — أرسله له لمسح QR المحل من هاتفه`
+    );
   } catch {
     notifyToastSafe('تعذر نسخ الرابط تلقائياً');
   }
@@ -6666,7 +6715,7 @@ window.openEditEmployeeModal = function(empId: number, source?: string) {
       .then(r => r.ok ? r.json() : null)
       .then(linkData => {
         if (linkData?.success && linkData?.path && Number(editingEmployeeId) === Number(emp.id)) {
-          const fullUrl = window.location.origin + linkData.path;
+          const fullUrl = resolveEmployeePublicOrigin(linkData.public_base_url) + linkData.path;
           empEditModalQrUrl = fullUrl;
           if (qrPreviewInp) qrPreviewInp.value = fullUrl;
         }
@@ -7206,7 +7255,13 @@ window.switchTab = function(targetTab) {
   });
 
   // Call loader
-  if (targetTab === 'daily' && typeof (window as any).refreshDailyBankAccounts === 'function') (window as any).refreshDailyBankAccounts(true);
+  if (targetTab === 'daily') {
+    if (!(window as any).__dailyJournalMounted && typeof (window as any).initDailyJournal === 'function') {
+      (window as any).initDailyJournal();
+    } else if (typeof (window as any).refreshDailyBankAccounts === 'function') {
+      (window as any).refreshDailyBankAccounts(true);
+    }
+  }
   if (targetTab === 'sales') loadSalesTab();
   if (targetTab === 'expenses') loadExpensesTab();
   if (targetTab === 'suppliers') loadSuppliersTab();
@@ -7354,9 +7409,23 @@ window.showSettingsSection = function(secId, btnEl) {
     return;
   }
 
-  // Update buttons
+  // Enforce permission BEFORE switching visible section!
+  if (secId === 'sec_users_permissions') {
+    if (
+      typeof (window as any).__erpCanPerformAction === 'function' &&
+      !(window as any).__erpCanPerformAction('can_manage_users')
+    ) {
+      if (typeof (window as any).showToast === 'function') {
+        (window as any).showToast('⛔ ليس لديك صلاحية إدارة المستخدمين وتفويض الصلاحيات');
+      }
+      return;
+    }
+  }
+
+  // Update buttons (resolve button automatically if not passed explicitly)
+  const resolvedBtn = btnEl || document.querySelector(`.settings-nav-btn[data-sec="${secId}"]`);
   document.querySelectorAll('.settings-nav-btn').forEach(b => b.classList.remove('active'));
-  if (btnEl) btnEl.classList.add('active');
+  if (resolvedBtn) resolvedBtn.classList.add('active');
 
   // Update panels
   document.querySelectorAll('.settings-sec-panel').forEach(p => p.classList.remove('active'));
@@ -7368,15 +7437,6 @@ window.showSettingsSection = function(secId, btnEl) {
     window.renderExpenseSettingsTables();
   }
   if (secId === 'sec_users_permissions') {
-    if (
-      typeof (window as any).__erpCanPerformAction === 'function' &&
-      !(window as any).__erpCanPerformAction('can_manage_users')
-    ) {
-      if (typeof (window as any).showToast === 'function') {
-        (window as any).showToast('⛔ ليس لديك صلاحية إدارة المستخدمين وتفويض الصلاحيات');
-      }
-      return;
-    }
     window.dispatchEvent(new CustomEvent('users-permissions-opened'));
   }
   if (secId === 'sec_attendance_qr') {
@@ -7384,6 +7444,10 @@ window.showSettingsSection = function(secId, btnEl) {
   }
   if (secId === 'sec_system_general') {
     loadCompanySystemSettings(true);
+    const curOriginInput = document.getElementById('settingCurrentOriginUrl') as HTMLInputElement | null;
+    if (curOriginInput && typeof window !== 'undefined') {
+      curOriginInput.value = window.location.origin;
+    }
   }
   if (secId === 'sec_daily_sales') {
     const activeBranch = document.querySelector('.daily-settings-branch-panel.active') || document.getElementById('branch_daily_sales_fields');
@@ -7417,38 +7481,66 @@ window.populateSettingsFieldInputs = function() {
   });
 };
 
-window.saveSalesFieldNames = function() {
-  const custom = {};
+window.saveSalesFieldNames = async function() {
+  if (
+    typeof (window as any).__erpCanPerformAction === 'function' &&
+    !(window as any).__erpCanPerformAction('can_create_edit')
+  ) {
+    notifyToastSafe('⛔ حسابك في وضع العرض فقط — ليس لديك صلاحية تعديل مسميات الخانات');
+    return;
+  }
+  const custom: Record<string, string> = {};
   Object.keys(DEFAULT_SALES_FIELD_NAMES).forEach(key => {
-    const inp = document.getElementById(`custName_${key}`);
+    const inp = document.getElementById(`custName_${key}`) as HTMLInputElement | null;
     if (inp && inp.value.trim()) {
       custom[key] = inp.value.trim();
     }
   });
-  localStorage.setItem(branchStorageKey('custom_sales_field_names'), JSON.stringify(custom));
-  fetch('/api/settings/sales-field-names', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ names: custom })
-  }).catch(() => {});
-  window.applyCustomFieldNames();
-  if (typeof showToast === 'function') {
-    showToast('تم حفظ وتطبيق أسماء الخانات الجديدة لهذا الفرع بنجاح!');
+  try {
+    const res = await fetch('/api/settings/sales-field-names', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ names: custom })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.success === false) {
+      notifyToastSafe(data?.error || 'تعذر حفظ مسميات الخانات');
+      return;
+    }
+    localStorage.setItem(branchStorageKey('custom_sales_field_names'), JSON.stringify(custom));
+    window.applyCustomFieldNames();
+    notifyToastSafe('تم حفظ وتطبيق أسماء الخانات الجديدة لهذا الفرع بنجاح!');
+  } catch {
+    notifyToastSafe('حدث خطأ في الاتصال بالخادم أثناء حفظ المسميات');
   }
 };
 
-window.resetSalesFieldNames = function() {
+window.resetSalesFieldNames = async function() {
+  if (
+    typeof (window as any).__erpCanPerformAction === 'function' &&
+    !(window as any).__erpCanPerformAction('can_create_edit')
+  ) {
+    notifyToastSafe('⛔ حسابك في وضع العرض فقط — ليس لديك صلاحية استعادة المسميات');
+    return;
+  }
   if (!confirm('هل أنت متأكد من رغبتك في استعادة الأسماء الافتراضية الأصلية لكافة خانات المبيعات في هذا الفرع؟')) return;
-  localStorage.removeItem(branchStorageKey('custom_sales_field_names'));
-  fetch('/api/settings/sales-field-names', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ names: {} })
-  }).catch(() => {});
-  window.populateSettingsFieldInputs();
-  window.applyCustomFieldNames();
-  if (typeof showToast === 'function') {
-    showToast('تمت استعادة الأسماء الافتراضية بنجاح.');
+  try {
+    const res = await fetch('/api/settings/sales-field-names', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ names: {} })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.success === false) {
+      notifyToastSafe(data?.error || 'تعذر استعادة الأسماء الافتراضية');
+      return;
+    }
+    localStorage.removeItem(branchStorageKey('custom_sales_field_names'));
+    window.populateSettingsFieldInputs();
+    window.applyCustomFieldNames();
+    notifyToastSafe('تمت استعادة الأسماء الافتراضية بنجاح.');
+  } catch {
+    notifyToastSafe('حدث خطأ في الاتصال بالخادم أثناء استعادة المسميات');
   }
 };
 
@@ -7550,10 +7642,17 @@ window.applyCustomFieldNames = function() {
 
 window.loadSettingsTab = function() {
   loadCompanySystemSettings(true);
+  const curOriginInput = document.getElementById('settingCurrentOriginUrl') as HTMLInputElement | null;
+  if (curOriginInput && typeof window !== 'undefined') {
+    curOriginInput.value = window.location.origin;
+  }
   window.populateSettingsFieldInputs();
   window.applyCustomFieldNames();
   if (typeof window.renderExpenseSettingsTables === 'function') {
     window.renderExpenseSettingsTables();
+  }
+  if (typeof (window as any).__erpApplyAuthPermissionsToDom === 'function') {
+    (window as any).__erpApplyAuthPermissionsToDom();
   }
 };
 
@@ -7703,6 +7802,13 @@ function getExpenseSettingsData() {
 }
 
 function saveExpenseSettingsData(data) {
+  if (
+    typeof (window as any).__erpCanPerformAction === 'function' &&
+    !(window as any).__erpCanPerformAction('can_create_edit')
+  ) {
+    notifyToastSafe('⛔ حسابك في وضع العرض فقط — ليس لديك صلاحية تعديل إعدادات المصاريف');
+    return;
+  }
   try {
     localStorage.setItem(branchStorageKey('erp_expense_settings_v1'), JSON.stringify(data));
     if (typeof (window as any).renderInternalExpensesTable === 'function') {
@@ -7718,7 +7824,14 @@ function saveExpenseSettingsData(data) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data)
-    }).catch(() => {});
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          const d = await res.json().catch(() => ({}));
+          notifyToastSafe(d?.error || 'تعذر حفظ إعدادات المصاريف على الخادم');
+        }
+      })
+      .catch(() => {});
   } catch (e) {}
 }
 

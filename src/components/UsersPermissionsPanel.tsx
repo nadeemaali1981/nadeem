@@ -12,7 +12,13 @@ import {
   getRoleTemplate,
   ROLE_TEMPLATES
 } from '@/lib/authPermissions';
-import { ClientErpUser, getCurrentErpUser, setCurrentErpUser } from '@/lib/authClient';
+import {
+  AUTH_CHANGED_EVENT,
+  canPerformAction,
+  ClientErpUser,
+  getCurrentErpUser,
+  setCurrentErpUser
+} from '@/lib/authClient';
 import { formatAmmanDateTimeAr } from '@/lib/ammanTime';
 
 interface LinkedEmployeeOption {
@@ -80,10 +86,21 @@ export default function UsersPermissionsPanel() {
   const [pwdModalUser, setPwdModalUser] = useState<ClientErpUser | null>(null);
   const [newResetPassword, setNewResetPassword] = useState('');
   const [showResetPassword, setShowResetPassword] = useState(true);
+  const [modalError, setModalError] = useState('');
+  const [pwdModalError, setPwdModalError] = useState('');
+  const [currentUser, setCurrentUserState] = useState<ClientErpUser | null>(() => getCurrentErpUser());
 
-  const currentUser = getCurrentErpUser();
+  const canManageUsers = Boolean(
+    currentUser && (currentUser.role === 'owner' || canPerformAction('can_manage_users', currentUser))
+  );
+  const isCurrentUserOwner = currentUser?.role === 'owner';
 
   const loadUsersData = useCallback(async (silent = false) => {
+    const activeUser = getCurrentErpUser();
+    if (!activeUser || (activeUser.role !== 'owner' && !canPerformAction('can_manage_users', activeUser))) {
+      if (!silent) setLoading(false);
+      return;
+    }
     if (!silent) setLoading(true);
     try {
       const res = await fetch('/api/auth/users', { cache: 'no-store' });
@@ -103,13 +120,23 @@ export default function UsersPermissionsPanel() {
   }, []);
 
   useEffect(() => {
-    loadUsersData(false);
+    const onAuthChanged = (ev: Event) => {
+      const nextUser = (ev as CustomEvent)?.detail?.user ?? getCurrentErpUser();
+      setCurrentUserState(nextUser);
+    };
+    window.addEventListener(AUTH_CHANGED_EVENT, onAuthChanged);
+    if (canManageUsers) {
+      loadUsersData(false);
+    } else {
+      setLoading(false);
+    }
     const onOpened = () => loadUsersData(true);
     window.addEventListener('users-permissions-opened', onOpened);
     return () => {
+      window.removeEventListener(AUTH_CHANGED_EVENT, onAuthChanged);
       window.removeEventListener('users-permissions-opened', onOpened);
     };
-  }, [loadUsersData]);
+  }, [loadUsersData, canManageUsers]);
 
   const openCreateModal = () => {
     setEditingUser(null);
@@ -129,10 +156,15 @@ export default function UsersPermissionsPanel() {
       allowed_branch_ids: []
     });
     setBanner(null);
+    setModalError('');
     setEditorOpen(true);
   };
 
   const openEditModal = (u: ClientErpUser) => {
+    if (u.role === 'owner' && !isCurrentUserOwner) {
+      setBanner({ type: 'error', text: '⛔ لا يمكن تعديل حساب المالك إلا من خلال حساب المالك نفسه' });
+      return;
+    }
     setEditingUser(u);
     setFormFullName(u.full_name || '');
     setFormUsername(u.username || '');
@@ -149,6 +181,7 @@ export default function UsersPermissionsPanel() {
       allowed_branch_ids: [...(u.permissions?.allowed_branch_ids || [])]
     });
     setBanner(null);
+    setModalError('');
     setEditorOpen(true);
   };
 
@@ -227,24 +260,29 @@ export default function UsersPermissionsPanel() {
 
   const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
+    setModalError('');
     if (!formFullName.trim()) {
-      setBanner({ type: 'error', text: 'يرجى إدخال الاسم الكامل للمستخدم' });
+      setModalError('يرجى إدخال الاسم الكامل للمستخدم');
       return;
     }
-    if (formUsername.trim().length < 2) {
-      setBanner({ type: 'error', text: 'اسم المستخدم يجب أن يتكون من حرفين على الأقل' });
+    if (formUsername.trim().replace(/^@+/, '').length < 2) {
+      setModalError('اسم المستخدم يجب أن يتكون من حرفين على الأقل');
       return;
     }
-    if (!editingUser && formPassword.length < 4) {
-      setBanner({ type: 'error', text: 'كلمة المرور يجب أن تكون 4 أحرف أو أرقام على الأقل' });
+    if (!editingUser && formPassword.trim().length < 4) {
+      setModalError('كلمة المرور يجب أن تكون 4 أحرف أو أرقام على الأقل (بدون مسافات فارغة)');
+      return;
+    }
+    if (editingUser && formPassword.length > 0 && formPassword.trim().length < 4) {
+      setModalError('كلمة المرور الجديدة يجب أن تكون 4 أحرف أو أرقام على الأقل');
       return;
     }
     if (formRole !== 'owner' && formPermissions.pages.length === 0) {
-      setBanner({ type: 'error', text: 'يرجى اختيار صفحة واحدة على الأقل للسماح بها لهذا المستخدم' });
+      setModalError('يرجى اختيار صفحة واحدة على الأقل للسماح بها لهذا المستخدم');
       return;
     }
     if (formRole !== 'owner' && !formPermissions.all_branches && formPermissions.allowed_branch_ids.length === 0) {
-      setBanner({ type: 'error', text: 'يرجى اختيار فرع واحد على الأقل أو تفعيل خيار "جميع الفروع"' });
+      setModalError('يرجى اختيار فرع واحد على الأقل أو تفعيل خيار "جميع الفروع"');
       return;
     }
 
@@ -253,14 +291,14 @@ export default function UsersPermissionsPanel() {
     try {
       const payload: Record<string, any> = {
         full_name: formFullName.trim(),
-        username: formUsername.trim(),
+        username: formUsername.trim().replace(/^@+/, ''),
         role: formRole,
         employee_id: formEmployeeId ? Number(formEmployeeId) : null,
         is_active: formIsActive,
         notes: formNotes.trim(),
         permissions: formPermissions
       };
-      if (formPassword.trim()) {
+      if (formPassword.length > 0) {
         payload.password = formPassword;
       }
 
@@ -273,7 +311,7 @@ export default function UsersPermissionsPanel() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.success) {
-        setBanner({ type: 'error', text: data?.error || 'تعذر حفظ بيانات المستخدم' });
+        setModalError(data?.error || 'تعذر حفظ بيانات المستخدم');
         return;
       }
 
@@ -282,6 +320,7 @@ export default function UsersPermissionsPanel() {
       }
 
       setEditorOpen(false);
+      setModalError('');
       setBanner({
         type: 'success',
         text: editingUser
@@ -291,7 +330,7 @@ export default function UsersPermissionsPanel() {
       notifyToast(editingUser ? 'تم تحديث صلاحيات المستخدم بنجاح' : 'تم إنشاء حساب المستخدم بنجاح');
       await loadUsersData(true);
     } catch {
-      setBanner({ type: 'error', text: 'حدث خطأ في الاتصال بالخادم' });
+      setModalError('حدث خطأ في الاتصال بالخادم');
     } finally {
       setSaving(false);
     }
@@ -320,8 +359,9 @@ export default function UsersPermissionsPanel() {
   const handleSaveResetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!pwdModalUser) return;
-    if (newResetPassword.length < 4) {
-      setBanner({ type: 'error', text: 'كلمة المرور يجب أن تكون 4 أحرف أو أرقام على الأقل' });
+    setPwdModalError('');
+    if (newResetPassword.trim().length < 4) {
+      setPwdModalError('كلمة المرور يجب أن تكون 4 أحرف أو أرقام على الأقل (بدون مسافات فارغة)');
       return;
     }
     setSaving(true);
@@ -333,28 +373,26 @@ export default function UsersPermissionsPanel() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.success) {
-        setBanner({ type: 'error', text: data?.error || 'تعذر تحديث كلمة المرور' });
+        setPwdModalError(data?.error || 'تعذر تحديث كلمة المرور');
         return;
       }
       const isSelf = currentUser && Number(pwdModalUser.id) === Number(currentUser.id);
+      if (isSelf && data.user) {
+        setCurrentErpUser(data.user);
+      }
       setPwdModalUser(null);
       setNewResetPassword('');
+      setPwdModalError('');
       notifyToast(`تم تحديث كلمة مرور "${pwdModalUser.full_name}" بنجاح`);
-      if (isSelf) {
-        setBanner({
-          type: 'success',
-          text: 'تم تحديث كلمة المرور بنجاح — يرجى تسجيل الدخول مجدداً بكلمة المرور الجديدة'
-        });
-        window.setTimeout(() => window.location.reload(), 1200);
-      } else {
-        setBanner({
-          type: 'success',
-          text: `تم تحديث كلمة مرور "${pwdModalUser.full_name}" وإلغاء جلساته القديمة فوراً`
-        });
-        await loadUsersData(true);
-      }
+      setBanner({
+        type: 'success',
+        text: isSelf
+          ? 'تم تحديث كلمة مرور حسابك بنجاح مع استمرار جلستك الحالية'
+          : `تم تحديث كلمة مرور "${pwdModalUser.full_name}" وإلغاء جلساته القديمة فوراً`
+      });
+      await loadUsersData(true);
     } catch {
-      setBanner({ type: 'error', text: 'تعذر الاتصال بالخادم' });
+      setPwdModalError('تعذر الاتصال بالخادم');
     } finally {
       setSaving(false);
     }
@@ -692,49 +730,59 @@ export default function UsersPermissionsPanel() {
 
                       <td style={{ textAlign: 'center' }}>
                         <div style={{ display: 'flex', gap: 4, justifyContent: 'center', flexWrap: 'wrap' }}>
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            onClick={() => openEditModal(u)}
-                            style={{ fontWeight: 700, fontSize: '0.74rem' }}
-                          >
-                            ✏️ صلاحيات
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() => {
-                              setPwdModalUser(u);
-                              setNewResetPassword('');
-                              setShowResetPassword(true);
-                            }}
-                            style={{
-                              background: '#fffbeb',
-                              color: '#b45309',
-                              border: '1px solid #fcd34d',
-                              fontWeight: 700,
-                              fontSize: '0.74rem'
-                            }}
-                            title="تغيير كلمة المرور"
-                          >
-                            🔑
-                          </button>
-                          {!(currentUser && Number(currentUser.id) === Number(u.id)) && (
-                            <button
-                              type="button"
-                              className="btn btn-sm"
-                              onClick={() => handleDeleteUser(u)}
-                              style={{
-                                background: '#fef2f2',
-                                color: '#b91c1c',
-                                border: '1px solid #fca5a5',
-                                fontWeight: 700,
-                                fontSize: '0.74rem'
-                              }}
-                              title="حذف الحساب"
-                            >
-                              🗑️
-                            </button>
+                          {(!isOwner || isCurrentUserOwner) && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => openEditModal(u)}
+                                style={{ fontWeight: 700, fontSize: '0.74rem' }}
+                              >
+                                ✏️ صلاحيات
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => {
+                                  setPwdModalError('');
+                                  setPwdModalUser(u);
+                                  setNewResetPassword('');
+                                  setShowResetPassword(true);
+                                }}
+                                style={{
+                                  background: '#fffbeb',
+                                  color: '#b45309',
+                                  border: '1px solid #fcd34d',
+                                  fontWeight: 700,
+                                  fontSize: '0.74rem'
+                                }}
+                                title="تغيير كلمة المرور"
+                              >
+                                🔑
+                              </button>
+                              {!(currentUser && Number(currentUser.id) === Number(u.id)) && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm"
+                                  onClick={() => handleDeleteUser(u)}
+                                  style={{
+                                    background: '#fef2f2',
+                                    color: '#b91c1c',
+                                    border: '1px solid #fca5a5',
+                                    fontWeight: 700,
+                                    fontSize: '0.74rem'
+                                  }}
+                                  title="حذف الحساب"
+                                >
+                                  🗑️
+                                </button>
+                              )}
+                            </>
+                          )}
+                          {isOwner && !isCurrentUserOwner && (
+                            <span style={{ fontSize: '0.72rem', color: '#92400e', fontWeight: 700 }}>
+                              👑 محمي
+                            </span>
                           )}
                         </div>
                       </td>
@@ -815,6 +863,21 @@ export default function UsersPermissionsPanel() {
             </div>
 
             <form onSubmit={handleSaveUser} style={{ padding: '1.2rem', display: 'flex', flexDirection: 'column', gap: '1.1rem' }}>
+              {modalError && (
+                <div
+                  style={{
+                    background: '#fef2f2',
+                    border: '1.5px solid #fca5a5',
+                    color: '#991b1b',
+                    borderRadius: 10,
+                    padding: '0.7rem 0.9rem',
+                    fontSize: '0.84rem',
+                    fontWeight: 800
+                  }}
+                >
+                  ❌ {modalError}
+                </div>
+              )}
               {/* 1. Identity & Login Credentials */}
               <div
                 style={{
@@ -942,7 +1005,7 @@ export default function UsersPermissionsPanel() {
                   2️⃣ اختر قالب صلاحيات جاهز (يمكنك تخصيصه بالأسفل)
                 </div>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '0.55rem' }}>
-                  {ROLE_TEMPLATES.map((t) => {
+                  {ROLE_TEMPLATES.filter((t) => t.key !== 'owner' || isCurrentUserOwner).map((t) => {
                     const selected = formRole === t.key;
                     return (
                       <button
@@ -1288,6 +1351,22 @@ export default function UsersPermissionsPanel() {
             <div style={{ fontSize: '0.83rem', color: '#475569', fontWeight: 700 }}>
               المستخدم: <b>{pwdModalUser.full_name}</b> (<code dir="ltr">@{pwdModalUser.username}</code>)
             </div>
+
+            {pwdModalError && (
+              <div
+                style={{
+                  background: '#fef2f2',
+                  border: '1px solid #fca5a5',
+                  color: '#991b1b',
+                  borderRadius: 8,
+                  padding: '0.55rem 0.75rem',
+                  fontSize: '0.8rem',
+                  fontWeight: 700
+                }}
+              >
+                ❌ {pwdModalError}
+              </div>
+            )}
 
             <div style={{ display: 'flex', gap: 6 }}>
               <input

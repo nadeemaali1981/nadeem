@@ -60,7 +60,14 @@ export function applyAuthPermissionsToDom(user: ClientErpUser | null = currentUs
   if (typeof document === 'undefined') return;
   const body = document.body;
   if (!user) {
-    body.classList.remove('erp-no-delete', 'erp-read-only', 'erp-no-print', 'erp-no-branch-switch', 'erp-can-manage-users');
+    body.classList.remove(
+      'erp-no-delete',
+      'erp-read-only',
+      'erp-no-print',
+      'erp-no-branch-switch',
+      'erp-can-manage-users',
+      'erp-is-owner'
+    );
     return;
   }
 
@@ -79,6 +86,7 @@ export function applyAuthPermissionsToDom(user: ClientErpUser | null = currentUs
   body.classList.toggle('erp-no-print', !canPrint);
   body.classList.toggle('erp-no-branch-switch', !canSwitchBranches);
   body.classList.toggle('erp-can-manage-users', canManageUsers);
+  body.classList.toggle('erp-is-owner', isOwner);
 
   // Filter top navigation tabs
   document.querySelectorAll('.nav-tab').forEach((el) => {
@@ -108,6 +116,24 @@ export function applyAuthPermissionsToDom(user: ClientErpUser | null = currentUs
   document.querySelectorAll('.branch-scope-toggle').forEach((el) => {
     (el as HTMLElement).style.display = hideAllScope ? 'none' : '';
   });
+
+  // Hide backup / historical re-seed controls in Settings if not authorized
+  const backupCard = document.getElementById('settingsBackupCard');
+  if (backupCard) backupCard.style.display = canPrint || isOwner ? '' : 'none';
+  const backupBranchBtn = document.getElementById('btnBackupActiveBranch');
+  if (backupBranchBtn) backupBranchBtn.style.display = canPrint ? 'inline-flex' : 'none';
+  const backupAllBtn = document.getElementById('btnBackupAllBranches');
+  if (backupAllBtn) backupAllBtn.style.display = canPrint && !hideAllScope ? 'inline-flex' : 'none';
+  const reseedBox = document.getElementById('settingsReseedHistoricalBox');
+  if (reseedBox) reseedBox.style.display = isOwner ? '' : 'none';
+
+  // Hide read-only settings save buttons
+  const saveCompBtn = document.getElementById('btnSaveCompanySettings');
+  if (saveCompBtn) saveCompBtn.style.display = canEdit ? '' : 'none';
+  const saveCashCustodyBtn = document.getElementById('btnSaveCashCustodyOpening');
+  if (saveCashCustodyBtn) saveCashCustodyBtn.style.display = canEdit ? 'inline-flex' : 'none';
+  const saveCashMoveBtn = document.getElementById('btnSaveCashMovement');
+  if (saveCashMoveBtn) saveCashMoveBtn.style.display = canEdit ? 'inline-flex' : 'none';
 }
 
 export function setCurrentErpUser(user: ClientErpUser | null): void {

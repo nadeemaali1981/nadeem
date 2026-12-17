@@ -10,6 +10,7 @@ import {
   notifyBranchesUpdated,
   switchActiveBranch
 } from '@/lib/branchClient';
+import { AUTH_CHANGED_EVENT, canPerformAction, ClientErpUser, getCurrentErpUser } from '@/lib/authClient';
 
 interface BranchFormState {
   id: number | null;
@@ -42,6 +43,21 @@ export default function BranchesManagerPanel() {
   const [formOpen, setFormOpen] = useState(false);
   const [form, setForm] = useState<BranchFormState>(EMPTY_FORM);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [authUser, setAuthUser] = useState<ClientErpUser | null>(() => getCurrentErpUser());
+
+  const canManageBranches = Boolean(
+    !authUser ||
+      authUser.role === 'owner' ||
+      (canPerformAction('can_create_edit', authUser) && authUser.permissions?.all_branches !== false)
+  );
+  const canDeleteBranches = Boolean(
+    !authUser ||
+      authUser.role === 'owner' ||
+      (canPerformAction('can_delete', authUser) && authUser.permissions?.all_branches !== false)
+  );
+  const canSwitchBranch = Boolean(
+    !authUser || authUser.role === 'owner' || canPerformAction('can_switch_branches', authUser)
+  );
 
   const refreshBranches = useCallback(async () => {
     setLoading(true);
@@ -69,11 +85,17 @@ export default function BranchesManagerPanel() {
       setActiveId(getActiveBranchId());
     };
 
+    const onAuthChanged = () => {
+      setAuthUser(getCurrentErpUser());
+    };
+
     window.addEventListener(BRANCH_LIST_UPDATED_EVENT, onListUpdated);
     window.addEventListener(BRANCH_CHANGED_EVENT, onBranchChanged);
+    window.addEventListener(AUTH_CHANGED_EVENT, onAuthChanged);
     return () => {
       window.removeEventListener(BRANCH_LIST_UPDATED_EVENT, onListUpdated);
       window.removeEventListener(BRANCH_CHANGED_EVENT, onBranchChanged);
+      window.removeEventListener(AUTH_CHANGED_EVENT, onAuthChanged);
     };
   }, [refreshBranches]);
 
@@ -280,9 +302,11 @@ export default function BranchesManagerPanel() {
           <button type="button" className="btn btn-secondary btn-sm" onClick={refreshBranches} disabled={loading}>
             🔄 تحديث القائمة
           </button>
-          <button type="button" className="btn btn-primary btn-sm" onClick={openCreateForm}>
-            + إضافة فرع جديد
-          </button>
+          {canManageBranches && (
+            <button type="button" className="btn btn-primary btn-sm" onClick={openCreateForm}>
+              + إضافة فرع جديد
+            </button>
+          )}
         </div>
       </div>
 
@@ -575,7 +599,7 @@ export default function BranchesManagerPanel() {
                       </td>
                       <td style={{ textAlign: 'center' }}>
                         <div style={{ display: 'flex', gap: '0.3rem', justifyContent: 'center', flexWrap: 'wrap' }}>
-                          {b.is_active && !isCurrent && (
+                          {canSwitchBranch && b.is_active && !isCurrent && (
                             <button
                               type="button"
                               className="btn btn-primary btn-sm"
@@ -586,44 +610,48 @@ export default function BranchesManagerPanel() {
                               🔄 فتح
                             </button>
                           )}
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            style={{ padding: '0.25rem 0.55rem', fontSize: '0.75rem' }}
-                            disabled={isBusy}
-                            onClick={() => openEditForm(b)}
-                          >
-                            ✏️ تعديل
-                          </button>
-                          {!b.is_default && b.is_active && (
-                            <button
-                              type="button"
-                              className="btn btn-secondary btn-sm"
-                              style={{ padding: '0.25rem 0.5rem', fontSize: '0.75rem' }}
-                              title="تعيين كفرع افتراضي"
-                              disabled={isBusy}
-                              onClick={() => handleSetDefault(b)}
-                            >
-                              ⭐
-                            </button>
+                          {canManageBranches && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                style={{ padding: '0.25rem 0.55rem', fontSize: '0.75rem' }}
+                                disabled={isBusy}
+                                onClick={() => openEditForm(b)}
+                              >
+                                ✏️ تعديل
+                              </button>
+                              {!b.is_default && b.is_active && (
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  style={{ padding: '0.25rem 0.5rem', fontSize: '0.75rem' }}
+                                  title="تعيين كفرع افتراضي"
+                                  disabled={isBusy}
+                                  onClick={() => handleSetDefault(b)}
+                                >
+                                  ⭐
+                                </button>
+                              )}
+                              {!b.is_default && (
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  style={{
+                                    padding: '0.25rem 0.55rem',
+                                    fontSize: '0.75rem',
+                                    color: b.is_active ? '#b45309' : '#047857',
+                                    borderColor: b.is_active ? '#fcd34d' : '#6ee7b7'
+                                  }}
+                                  disabled={isBusy}
+                                  onClick={() => handleToggleStatus(b)}
+                                >
+                                  {b.is_active ? '⏸️ تعطيل' : '▶️ تفعيل'}
+                                </button>
+                              )}
+                            </>
                           )}
-                          {!b.is_default && (
-                            <button
-                              type="button"
-                              className="btn btn-secondary btn-sm"
-                              style={{
-                                padding: '0.25rem 0.55rem',
-                                fontSize: '0.75rem',
-                                color: b.is_active ? '#b45309' : '#047857',
-                                borderColor: b.is_active ? '#fcd34d' : '#6ee7b7'
-                              }}
-                              disabled={isBusy}
-                              onClick={() => handleToggleStatus(b)}
-                            >
-                              {b.is_active ? '⏸️ تعطيل' : '▶️ تفعيل'}
-                            </button>
-                          )}
-                          {!b.is_default && (
+                          {canDeleteBranches && !b.is_default && (
                             <button
                               type="button"
                               className="btn btn-danger btn-sm"

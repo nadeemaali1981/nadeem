@@ -176,7 +176,30 @@ function persistEmployeeDeviceId(deviceId: string) {
 function isInAppWebViewBrowser(): boolean {
   try {
     const ua = navigator.userAgent || '';
-    return /WhatsApp|FBAN|FBAV|Instagram|Line\/|Snapchat/i.test(ua);
+    return /WhatsApp|FBAN|FBAV|FB_IAB|Instagram|Line\/|Snapchat|Telegram|Messenger|\bwv\b/i.test(ua);
+  } catch {
+    return false;
+  }
+}
+
+async function copyTextWithFallback(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
   } catch {
     return false;
   }
@@ -193,6 +216,8 @@ export default function EmployeeAttendancePage() {
   const [activatingLink, setActivatingLink] = useState(false);
   const [deviceLockError, setDeviceLockError] = useState('');
   const [empPin, setEmpPin] = useState('');
+  const [showEmpPin, setShowEmpPin] = useState(false);
+  const [copiedInAppLink, setCopiedInAppLink] = useState(false);
   const [loginError, setLoginError] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
 
@@ -353,6 +378,22 @@ export default function EmployeeAttendancePage() {
     if (reason) setDeviceLockError(reason);
   }, []);
 
+  const clearPinSessionOnly = useCallback((reason?: string) => {
+    clearEmployeeCookie();
+    try {
+      localStorage.removeItem(EMP_TOKEN_KEY);
+    } catch {}
+    empTokenRef.current = '';
+    userRef.current = null;
+    activeLogRef.current = null;
+    statusLoadedForUserIdRef.current = null;
+    setEmpToken('');
+    setUser(null);
+    setActiveCheckinLog(null);
+    setCompletedLog(null);
+    if (reason) setLoginError(reason);
+  }, []);
+
   const activateLinkOnThisDevice = useCallback(async (linkToken: string) => {
     const devId = deviceIdRef.current || getOrCreateEmployeeDeviceId();
     deviceIdRef.current = devId;
@@ -377,8 +418,21 @@ export default function EmployeeAttendancePage() {
         setPendingInAppLinkToken('');
         setBoundEmployee(linkData.employee);
 
+        // Clean ?link= from URL ONLY after activation succeeds
+        try {
+          window.history.replaceState({}, '', '/employee/attendance');
+        } catch {}
+
         if (linkData.has_pin) {
-          // Device is bound to this single employee; require their PIN without showing any dropdown
+          // Device is bound to this single employee; clear any stale token & require PIN
+          clearEmployeeCookie();
+          try {
+            localStorage.removeItem(EMP_TOKEN_KEY);
+            localStorage.setItem(EMP_USER_KEY, JSON.stringify(linkData.employee));
+            localStorage.setItem('nadeem_emp_personal_link_bound', '1');
+          } catch {}
+          empTokenRef.current = '';
+          setEmpToken('');
           setUser(null);
           userRef.current = null;
           setPersonalLinkBound(true);
@@ -404,6 +458,9 @@ export default function EmployeeAttendancePage() {
         return true;
       } else {
         setPendingInAppLinkToken('');
+        try {
+          window.history.replaceState({}, '', '/employee/attendance');
+        } catch {}
         setDeviceLockError(
           linkData?.error ||
             '⛔ تعذر تفعيل الرابط — قد يكون مفعّلاً مسبقاً على جهاز آخر معتمد أو منتهي الصلاحية.'
@@ -439,14 +496,9 @@ export default function EmployeeAttendancePage() {
         linkToken = (params.get('link') || '').trim();
       } catch {}
 
-      // Clean URL params (?t=, ?qr=, ?link=) so refreshing never replays an old QR token
-      try {
-        if (window.location.pathname === '/q' || window.location.search) {
-          window.history.replaceState({}, '', '/employee/attendance');
-        }
-      } catch {}
-
       // 1. Personal Activation Link (?link=EMP1_...) -> Single-device activation!
+      // IMPORTANT: Do NOT strip ?link= from URL before checking in-app WebView,
+      // otherwise tapping "Open in Safari/Chrome" loses the activation token!
       if (linkToken) {
         const existingLocalToken = (() => {
           try {
@@ -455,7 +507,7 @@ export default function EmployeeAttendancePage() {
             return '';
           }
         })();
-        // Guard against WhatsApp/Instagram in-app webview burning the 1-device lock accidentally
+        // Guard against WhatsApp/Instagram/Messenger in-app webview burning the 1-device lock accidentally
         if (isInAppWebViewBrowser() && !existingLocalToken) {
           if (mounted) {
             setPendingInAppLinkToken(linkToken);
@@ -468,6 +520,13 @@ export default function EmployeeAttendancePage() {
         if (mounted) setCheckingIdentity(false);
         return;
       }
+
+      // Clean URL params (?t=, ?qr=) when no activation link is pending so refreshing never replays an old QR token
+      try {
+        if (window.location.pathname === '/q' || window.location.search) {
+          window.history.replaceState({}, '', '/employee/attendance');
+        }
+      } catch {}
 
       // 2. Fast-path restore from localStorage ONLY if we also verify against the server bound device
       const savedToken = (() => {
@@ -513,20 +572,29 @@ export default function EmployeeAttendancePage() {
               localStorage.setItem(EMP_USER_KEY, JSON.stringify(data.employee));
               localStorage.setItem('nadeem_emp_personal_link_bound', '1');
             } catch {}
-          } else if (savedToken && savedUser?.id === data.employee.id) {
-            // PIN-protected employee already has a valid session token on this same bound device
+          } else if (data.session_valid && savedToken) {
+            // PIN-protected employee has a server-verified session token on this same bound device
             empTokenRef.current = savedToken;
             userRef.current = data.employee;
             setEmpToken(savedToken);
             setUser(data.employee);
+            try {
+              localStorage.setItem(EMP_USER_KEY, JSON.stringify(data.employee));
+            } catch {}
           } else {
-            // PIN required: show ONLY this single bound employee's name + PIN input (no dropdown!)
+            // PIN required: clear any stale token and show ONLY this single bound employee's name + PIN input
+            clearEmployeeCookie();
+            try {
+              localStorage.removeItem(EMP_TOKEN_KEY);
+            } catch {}
+            empTokenRef.current = '';
+            setEmpToken('');
             setUser(null);
             userRef.current = null;
           }
         } else {
-          // Device is NOT bound to any employee (or binding was reset by admin)
-          clearInvalidSession();
+          // Device is NOT bound to any employee (or binding was reset by admin / employee inactive)
+          clearInvalidSession(data?.error || undefined);
         }
       } catch {
         // Offline fallback only if we already had a locally saved bound session
@@ -648,6 +716,10 @@ export default function EmployeeAttendancePage() {
           { headers, cache: 'no-store' }
         );
         const data = await res.json();
+        if (data?.requires_pin) {
+          clearPinSessionOnly(data?.error || 'يرجى إدخال رمز الدخول (PIN) الخاص بك');
+          return null;
+        }
         if (res.status === 401 || res.status === 403 || data?.device_revoked || data?.device_locked) {
           clearInvalidSession(data?.error || 'تم إلغاء اعتماد هذا الجهاز — يرجى التواصل مع الإدارة');
           return null;
@@ -663,7 +735,7 @@ export default function EmployeeAttendancePage() {
       }
       return null;
     },
-    [applyAttendancePayload, clearInvalidSession]
+    [applyAttendancePayload, clearInvalidSession, clearPinSessionOnly]
   );
 
   // Smart Polling: polls faster (4s) while waiting for early check-in approval,
@@ -822,6 +894,10 @@ export default function EmployeeAttendancePage() {
         setManualQrInput('');
         setManualMode(false);
 
+        if (data?.requires_pin) {
+          clearPinSessionOnly(data?.error || 'يرجى إدخال رمز الدخول (PIN) الخاص بك');
+          return;
+        }
         if (res.status === 401 || res.status === 403 || data?.device_revoked || data?.device_locked) {
           clearInvalidSession(data?.error || '⛔ هذا الجهاز غير معتمد — يرجى مراجعة الإدارة');
           return;
@@ -875,7 +951,7 @@ export default function EmployeeAttendancePage() {
         setActionBusy(false);
       }
     },
-    [applyAttendancePayload, clearInvalidSession, fetchStatus, stopScannerInstance]
+    [applyAttendancePayload, clearInvalidSession, clearPinSessionOnly, fetchStatus, stopScannerInstance]
   );
 
   // Initial status fetch when user or month changes + auto-process direct native phone camera QR scan!
@@ -1049,6 +1125,10 @@ export default function EmployeeAttendancePage() {
         })
       });
       const data = await res.json().catch(() => ({}));
+      if (data?.requires_pin) {
+        clearPinSessionOnly(data?.error || 'يرجى إدخال رمز الدخول (PIN) الخاص بك');
+        return;
+      }
       if (res.status === 401 || res.status === 403 || data?.device_revoked || data?.device_locked) {
         clearInvalidSession(data?.error || '⛔ هذا الجهاز غير معتمد — يرجى مراجعة الإدارة');
         return;
@@ -1106,6 +1186,10 @@ export default function EmployeeAttendancePage() {
         })
       });
       const data = await res.json().catch(() => ({}));
+      if (data?.requires_pin) {
+        clearPinSessionOnly(data?.error || 'يرجى إدخال رمز الدخول (PIN) الخاص بك');
+        return;
+      }
       if (res.status === 401 || res.status === 403 || data?.device_revoked || data?.device_locked) {
         clearInvalidSession(data?.error || '⛔ هذا الجهاز غير معتمد — يرجى مراجعة الإدارة');
         return;
@@ -1387,6 +1471,32 @@ export default function EmployeeAttendancePage() {
                 </p>
                 <button
                   type="button"
+                  onClick={async () => {
+                    const fullLink = `${window.location.origin}/employee/attendance?link=${encodeURIComponent(pendingInAppLinkToken)}`;
+                    const ok = await copyTextWithFallback(fullLink);
+                    if (ok) {
+                      setCopiedInAppLink(true);
+                      window.setTimeout(() => setCopiedInAppLink(false), 3000);
+                    }
+                  }}
+                  style={{
+                    width: '100%',
+                    padding: '0.78rem',
+                    borderRadius: 12,
+                    border: '1.5px solid #2563eb',
+                    background: copiedInAppLink ? '#ecfdf5' : '#eff6ff',
+                    color: copiedInAppLink ? '#047857' : '#1d4ed8',
+                    fontSize: '0.92rem',
+                    fontWeight: 800,
+                    cursor: 'pointer'
+                  }}
+                >
+                  {copiedInAppLink
+                    ? '✅ تم نسخ الرابط — الصقه الآن في Safari أو Chrome'
+                    : '📋 نسخ رابط التفعيل لفتحه في Safari / Chrome'}
+                </button>
+                <button
+                  type="button"
                   disabled={activatingLink}
                   onClick={() => activateLinkOnThisDevice(pendingInAppLinkToken)}
                   style={{
@@ -1401,7 +1511,7 @@ export default function EmployeeAttendancePage() {
                     cursor: activatingLink ? 'wait' : 'pointer'
                   }}
                 >
-                  {activatingLink ? 'جاري التفعيل...' : '✅ تفعيل واعتماد هذا الجهاز الآن'}
+                  {activatingLink ? 'جاري التفعيل...' : '✅ تفعيل واعتماد هذا المتصفح الآن'}
                 </button>
               </div>
             ) : boundEmployee ? (
@@ -1479,25 +1589,47 @@ export default function EmployeeAttendancePage() {
                       <label style={{ display: 'block', fontSize: '0.84rem', fontWeight: 700, color: '#334155', marginBottom: 6 }}>
                         رمز الدخول الخاص بك (PIN):
                       </label>
-                      <input
-                        type="password"
-                        inputMode="numeric"
-                        value={empPin}
-                        onChange={(e) => setEmpPin(e.target.value)}
-                        placeholder="أدخل رمز PIN الخاص بك"
-                        required
-                        autoFocus
-                        style={{
-                          width: '100%',
-                          padding: '0.75rem',
-                          borderRadius: 10,
-                          border: '1.5px solid #cbd5e1',
-                          fontSize: '1.1rem',
-                          textAlign: 'center',
-                          letterSpacing: '0.25rem',
-                          fontWeight: 700
-                        }}
-                      />
+                      <div style={{ position: 'relative' }}>
+                        <input
+                          type={showEmpPin ? 'text' : 'password'}
+                          inputMode="numeric"
+                          value={empPin}
+                          onChange={(e) => setEmpPin(e.target.value)}
+                          placeholder="أدخل رمز PIN الخاص بك"
+                          required
+                          autoFocus
+                          style={{
+                            width: '100%',
+                            padding: '0.75rem 0.75rem 0.75rem 3.5rem',
+                            borderRadius: 10,
+                            border: '1.5px solid #cbd5e1',
+                            fontSize: '1.1rem',
+                            textAlign: 'center',
+                            letterSpacing: showEmpPin ? '0.12rem' : '0.25rem',
+                            fontWeight: 700
+                          }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowEmpPin((v) => !v)}
+                          style={{
+                            position: 'absolute',
+                            left: 8,
+                            top: '50%',
+                            transform: 'translateY(-50%)',
+                            border: 'none',
+                            background: '#e2e8f0',
+                            color: '#334155',
+                            borderRadius: 7,
+                            padding: '4px 8px',
+                            fontSize: '0.74rem',
+                            fontWeight: 800,
+                            cursor: 'pointer'
+                          }}
+                        >
+                          {showEmpPin ? 'إخفاء' : 'إظهار'}
+                        </button>
+                      </div>
                     </div>
                   )}
 

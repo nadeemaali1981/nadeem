@@ -31,6 +31,7 @@ export default function BranchSwitcherBar() {
   const [currentPwd, setCurrentPwd] = useState('');
   const [newPwd, setNewPwd] = useState('');
   const [confirmPwd, setConfirmPwd] = useState('');
+  const [showOwnPwds, setShowOwnPwds] = useState(false);
   const [pwdSaving, setPwdSaving] = useState(false);
   const [pwdError, setPwdError] = useState('');
 
@@ -112,8 +113,12 @@ export default function BranchSwitcherBar() {
   const handleChangeOwnPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setPwdError('');
-    if (newPwd.length < 4) {
-      setPwdError('كلمة المرور الجديدة يجب أن تكون 4 أحرف أو أرقام على الأقل');
+    if (newPwd.trim().length < 4) {
+      setPwdError('كلمة المرور الجديدة يجب أن تكون 4 أحرف أو أرقام على الأقل (بدون مسافات فارغة)');
+      return;
+    }
+    if (newPwd === currentPwd) {
+      setPwdError('يرجى اختيار كلمة مرور جديدة مختلفة عن كلمة المرور الحالية');
       return;
     }
     if (newPwd !== confirmPwd) {
@@ -461,7 +466,7 @@ export default function BranchSwitcherBar() {
                 كلمة المرور الحالية:
               </label>
               <input
-                type="password"
+                type={showOwnPwds ? 'text' : 'password'}
                 className="form-input"
                 value={currentPwd}
                 onChange={(e) => setCurrentPwd(e.target.value)}
@@ -476,7 +481,7 @@ export default function BranchSwitcherBar() {
                 كلمة المرور الجديدة (4 أحرف أو أرقام فأكثر):
               </label>
               <input
-                type="password"
+                type={showOwnPwds ? 'text' : 'password'}
                 className="form-input"
                 value={newPwd}
                 onChange={(e) => setNewPwd(e.target.value)}
@@ -491,7 +496,7 @@ export default function BranchSwitcherBar() {
                 تأكيد كلمة المرور الجديدة:
               </label>
               <input
-                type="password"
+                type={showOwnPwds ? 'text' : 'password'}
                 className="form-input"
                 value={confirmPwd}
                 onChange={(e) => setConfirmPwd(e.target.value)}
@@ -500,6 +505,15 @@ export default function BranchSwitcherBar() {
                 style={{ direction: 'ltr', textAlign: 'left', fontWeight: 700 }}
               />
             </div>
+
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.78rem', fontWeight: 700, color: '#475569', cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={showOwnPwds}
+                onChange={(e) => setShowOwnPwds(e.target.checked)}
+              />
+              إظهار كلمات المرور
+            </label>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: 4 }}>
               <button

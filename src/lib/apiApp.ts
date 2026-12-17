@@ -68,9 +68,11 @@ function isPublicOrIndependentApiRoute(path: string, method: string, c: any): bo
     return true;
   }
   // Employee QR Phone App endpoints (protected by personal device-bound token & PIN)
+  // NOTE: /api/attendance/employees is NOT public (prevents leaking employee directory!)
   if (
     path.startsWith('/api/attendance/') &&
-    !path.startsWith('/api/attendance/admin/')
+    !path.startsWith('/api/attendance/admin/') &&
+    path !== '/api/attendance/employees'
   ) {
     return true;
   }
@@ -208,6 +210,27 @@ app.use('/api/*', async (c, next) => {
       }
     }
 
+    // 2.5 Historical Re-Seed (Owner-only destructive operation)
+    if (path === '/api/seed-historical' && !isOwner) {
+      return c.json(
+        { success: false, forbidden: true, error: '⛔ استرجاع بيانات الإكسل التاريخية مسموح للمالك فقط' },
+        403
+      );
+    }
+
+    // 2.6 Branches Create/Edit/Delete (requires all_branches access)
+    if (
+      path.startsWith('/api/branches') &&
+      method !== 'GET' &&
+      !isOwner &&
+      !perms.all_branches
+    ) {
+      return c.json(
+        { success: false, forbidden: true, error: '⛔ إدارة الفروع مسموحة فقط لمن لديه صلاحية جميع الفروع' },
+        403
+      );
+    }
+
     // 3. Page Permission Check
     if (!isOwner && !path.startsWith('/api/auth/')) {
       const requiredAnyPage = getAllowedPagesForApiRoute(path, method);
@@ -270,14 +293,21 @@ app.use('/api/*', async (c, next) => {
     }
 
     if (restrictedBranches) {
-      if (branchId && !perms.allowed_branch_ids.includes(branchId)) {
-        return c.json(
-          { success: false, forbidden: true, error: '⛔ ليس لديك صلاحية الوصول إلى هذا الفرع' },
-          403
-        );
-      }
-      if (!branchId) {
-        branchId = perms.allowed_branch_ids[0];
+      if (path === '/api/branches' && method === 'GET') {
+        // Coerce stale branch header safely on branch list fetch instead of 403
+        if (!branchId || !perms.allowed_branch_ids.includes(branchId)) {
+          branchId = perms.allowed_branch_ids[0];
+        }
+      } else {
+        if (branchId && !perms.allowed_branch_ids.includes(branchId)) {
+          return c.json(
+            { success: false, forbidden: true, error: '⛔ ليس لديك صلاحية الوصول إلى هذا الفرع' },
+            403
+          );
+        }
+        if (!branchId) {
+          branchId = perms.allowed_branch_ids[0];
+        }
       }
     }
   }
@@ -417,8 +447,9 @@ app.get('/api/auth/users', async (c) => {
 
 app.post('/api/auth/users', async (c) => {
   try {
+    const actor = c.get('erpUser');
     const body = await c.req.json();
-    const user = await authDb.createErpUser(body || {});
+    const user = await authDb.createErpUser(body || {}, actor?.role || 'custom');
     return c.json({ success: true, user }, 201);
   } catch (err: any) {
     return c.json({ success: false, error: err?.message || 'تعذر إنشاء المستخدم' }, 400);
@@ -430,7 +461,14 @@ app.put('/api/auth/users/:id', async (c) => {
     const actor = c.get('erpUser');
     const id = parseInt(c.req.param('id'), 10);
     const body = await c.req.json();
-    const user = await authDb.updateErpUser(id, body || {}, actor.id);
+    const user = await authDb.updateErpUser(id, body || {}, actor.id, actor?.role || 'custom');
+    // If the logged-in admin changed their own password, immediately issue a fresh session cookie
+    if (Number(actor?.id) === Number(id) && user.is_active && body?.password && String(body.password).length > 0) {
+      const freshToken = await authDb.issueFreshSessionTokenForUser(user.id, true);
+      if (freshToken) {
+        c.header('Set-Cookie', buildAuthCookieHeader(c, freshToken, true));
+      }
+    }
     return c.json({ success: true, user });
   } catch (err: any) {
     return c.json({ success: false, error: err?.message || 'تعذر تحديث بيانات المستخدم' }, 400);
@@ -441,7 +479,7 @@ app.delete('/api/auth/users/:id', async (c) => {
   try {
     const actor = c.get('erpUser');
     const id = parseInt(c.req.param('id'), 10);
-    await authDb.deleteErpUser(id, actor.id);
+    await authDb.deleteErpUser(id, actor.id, actor?.role || 'custom');
     return c.json({ success: true });
   } catch (err: any) {
     return c.json({ success: false, error: err?.message || 'تعذر حذف المستخدم' }, 400);
@@ -586,7 +624,7 @@ app.post('/api/daily-sheets/clear-all', async (c) => {
   return c.json(await db.clearAllDailySheets());
 });
 
-app.all('/api/seed-historical', async (c) => {
+app.post('/api/seed-historical', async (c) => {
   if (typeof db.seedHistoricalSales === 'function') {
     return c.json(await db.seedHistoricalSales(true));
   }
@@ -1290,7 +1328,7 @@ function extractCookieValue(c: any, cookieName: string): string {
   }
 }
 
-function appendEmployeeCookies(c: any, deviceId: string, token?: string) {
+function appendEmployeeCookies(c: any, deviceId: string, token?: string, clearToken = false) {
   const maxAge = 60 * 60 * 24 * 365;
   const proto = String(c.req.header('x-forwarded-proto') || '').toLowerCase();
   const isHttps = proto === 'https' || String(c.req.url || '').startsWith('https://');
@@ -1308,7 +1346,29 @@ function appendEmployeeCookies(c: any, deviceId: string, token?: string) {
       `nadeem_emp_token=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAge}; SameSite=Lax${secureFlag}`,
       { append: true }
     );
+  } else if (clearToken) {
+    c.header(
+      'Set-Cookie',
+      `nadeem_emp_token=; Path=/; Max-Age=0; SameSite=Lax${secureFlag}`,
+      { append: true }
+    );
   }
+}
+
+async function ensureUserAllowedForEntityBranch(
+  c: any,
+  entity: 'employee' | 'terminal_device' | 'early_request' | 'attendance_log',
+  entityId: number
+): Promise<boolean> {
+  const currentUser = c.get('erpUser');
+  if (!currentUser || currentUser.role === 'owner') return true;
+  const perms = currentUser.permissions;
+  if (perms.all_branches || !Array.isArray(perms.allowed_branch_ids) || perms.allowed_branch_ids.length === 0) {
+    return true;
+  }
+  const entBranchId = await attendanceDb.getEntityBranchId(entity, entityId);
+  if (!entBranchId) return true;
+  return perms.allowed_branch_ids.includes(Number(entBranchId));
 }
 
 function extractBearerToken(c: any, customHeader?: string): string {
@@ -1357,11 +1417,27 @@ async function authenticateEmployeeRequest(c: any, body?: any) {
     return { valid: true as const, employeeId: verified.employeeId, deviceId: access.boundDeviceId };
   }
 
-  // Fallback: resolve strictly by bound deviceId in DB (never trust raw employeeId without device proof)
+  // Fallback: resolve strictly by bound deviceId in DB ONLY if employee does NOT require a PIN!
   if (requestDeviceId) {
     const resolved = await attendanceDb.resolveEmployeeByBoundDevice(requestDeviceId);
     if (resolved.success && resolved.bound && resolved.employee?.id) {
+      if (resolved.requires_pin) {
+        return {
+          valid: false as const,
+          status: 401,
+          requires_pin: true,
+          error: 'يرجى إدخال رمز الدخول (PIN) الخاص بك للمتابعة'
+        };
+      }
       return { valid: true as const, employeeId: resolved.employee.id, deviceId: requestDeviceId };
+    }
+    if ((resolved as any).device_revoked) {
+      return {
+        valid: false as const,
+        status: 403,
+        device_revoked: true,
+        error: (resolved as any).error || '⛔ هذا الجهاز غير معتمد — يرجى مراجعة الإدارة'
+      };
     }
   }
 
@@ -1417,6 +1493,9 @@ app.get('/api/terminal/devices', async (c) => {
 app.patch('/api/terminal/devices/:id', async (c) => {
   try {
     const id = parseInt(c.req.param('id'), 10);
+    if (!(await ensureUserAllowedForEntityBranch(c, 'terminal_device', id))) {
+      return c.json({ success: false, forbidden: true, error: '⛔ ليس لديك صلاحية إدارة أجهزة هذا الفرع' }, 403);
+    }
     const body = await c.req.json();
     const device = await attendanceDb.updateTerminalDeviceStatus(id, body || {});
     return c.json({ success: true, device });
@@ -1428,6 +1507,9 @@ app.patch('/api/terminal/devices/:id', async (c) => {
 app.delete('/api/terminal/devices/:id', async (c) => {
   try {
     const id = parseInt(c.req.param('id'), 10);
+    if (!(await ensureUserAllowedForEntityBranch(c, 'terminal_device', id))) {
+      return c.json({ success: false, forbidden: true, error: '⛔ ليس لديك صلاحية حذف أجهزة هذا الفرع' }, 403);
+    }
     const res = await attendanceDb.deleteTerminalDevice(id);
     return c.json(res);
   } catch (err: any) {
@@ -1455,10 +1537,34 @@ app.get('/api/attendance/device-identity', async (c) => {
     const res = await attendanceDb.resolveEmployeeByBoundDevice(deviceId);
     c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
     if (!res.success || !res.bound) {
-      return c.json({ success: true, bound: false });
+      return c.json({
+        success: true,
+        bound: false,
+        device_revoked: Boolean((res as any).device_revoked),
+        error: (res as any).error || undefined
+      });
     }
-    appendEmployeeCookies(c, deviceId, res.token || undefined);
-    return c.json(res);
+
+    // When employee requires PIN, verify any existing session token server-side so stale tokens never flash-then-kick
+    let sessionValid = !res.requires_pin;
+    if (res.requires_pin && res.employee?.id) {
+      const existingToken = extractBearerToken(c, 'x-employee-token') || extractCookieValue(c, 'nadeem_emp_token');
+      if (existingToken) {
+        const verified = verifyEmployeeSessionToken(existingToken);
+        if (verified.valid && Number(verified.employeeId) === Number(res.employee.id)) {
+          const access = await attendanceDb.verifyEmployeeDeviceAccess({
+            employeeId: verified.employeeId!,
+            tokenVersion: verified.version,
+            tokenDeviceId: verified.deviceId,
+            requestDeviceId: deviceId
+          });
+          sessionValid = access.valid;
+        }
+      }
+    }
+
+    appendEmployeeCookies(c, deviceId, res.token || undefined, res.requires_pin && !sessionValid);
+    return c.json({ ...res, session_valid: sessionValid });
   } catch (err: any) {
     return c.json({ success: false, error: err?.message || 'تعذر التحقق من هوية الجهاز' }, 500);
   }
@@ -1496,19 +1602,18 @@ async function handlePersonalLinkActivation(c: any, linkToken: string, bodyDevic
     ipAddress: extractClientIp(c)
   });
   c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
-  if (res.success && res.token) {
-    appendEmployeeCookies(c, res.device_id || deviceId, res.token);
+  if (res.success) {
+    // Always bind device cookie; only set session token cookie when no PIN is required (otherwise clear any stale token)
+    appendEmployeeCookies(c, res.device_id || deviceId, res.token || undefined, Boolean(res.has_pin));
   }
   return c.json(res, res.status as any);
 }
 
 app.get('/api/attendance/me-from-link', async (c) => {
-  try {
-    const linkToken = String(c.req.query('link') || '').trim();
-    return await handlePersonalLinkActivation(c, linkToken);
-  } catch (err: any) {
-    return c.json({ success: false, error: err?.message || 'تعذر تفعيل رابط الموظف' }, 500);
-  }
+  return c.json(
+    { success: false, error: 'يرجى تفعيل الرابط عبر صفحة دوام الموظفين (POST /api/attendance/activate-link)' },
+    405
+  );
 });
 
 app.post('/api/attendance/activate-link', async (c) => {
@@ -1524,6 +1629,9 @@ app.post('/api/attendance/activate-link', async (c) => {
 app.get('/api/attendance/admin/employees/:id/personal-link', async (c) => {
   try {
     const id = parseInt(c.req.param('id'), 10);
+    if (!(await ensureUserAllowedForEntityBranch(c, 'employee', id))) {
+      return c.json({ success: false, forbidden: true, error: '⛔ ليس لديك صلاحية الوصول إلى موظفي هذا الفرع' }, 403);
+    }
     const info = await attendanceDb.getEmployeePersonalLinkInfo(id);
     if (!info) return c.json({ success: false, error: 'الموظف غير موجود' }, 404);
     return c.json({ success: true, ...info });
@@ -1535,6 +1643,9 @@ app.get('/api/attendance/admin/employees/:id/personal-link', async (c) => {
 app.post('/api/attendance/admin/employees/:id/reset-device', async (c) => {
   try {
     const id = parseInt(c.req.param('id'), 10);
+    if (!(await ensureUserAllowedForEntityBranch(c, 'employee', id))) {
+      return c.json({ success: false, forbidden: true, error: '⛔ ليس لديك صلاحية إدارة أجهزة موظفي هذا الفرع' }, 403);
+    }
     const res = await attendanceDb.resetEmployeeBoundDevice(id);
     return c.json(res, res.status as any);
   } catch (err: any) {
@@ -1629,6 +1740,9 @@ app.put('/api/attendance/admin/settings', async (c) => {
 app.put('/api/attendance/admin/employees/:id/schedule', async (c) => {
   try {
     const id = parseInt(c.req.param('id'), 10);
+    if (!(await ensureUserAllowedForEntityBranch(c, 'employee', id))) {
+      return c.json({ success: false, forbidden: true, error: '⛔ ليس لديك صلاحية تعديل جدول موظفي هذا الفرع' }, 403);
+    }
     const body = await c.req.json();
     const employee = await attendanceDb.updateEmployeeAttendanceSchedule(id, body || {});
     return c.json({ success: true, employee });
@@ -1640,6 +1754,9 @@ app.put('/api/attendance/admin/employees/:id/schedule', async (c) => {
 app.post('/api/attendance/admin/employees/:id/sync-erp', async (c) => {
   try {
     const id = parseInt(c.req.param('id'), 10);
+    if (!(await ensureUserAllowedForEntityBranch(c, 'employee', id))) {
+      return c.json({ success: false, forbidden: true, error: '⛔ ليس لديك صلاحية مزامنة موظفي هذا الفرع' }, 403);
+    }
     const result = await attendanceDb.syncEmployeeQrLogsToErp(id);
     return c.json(result);
   } catch (err: any) {
@@ -1650,6 +1767,9 @@ app.post('/api/attendance/admin/employees/:id/sync-erp', async (c) => {
 app.get('/api/attendance/admin/employees/:id/early-requests', async (c) => {
   try {
     const id = parseInt(c.req.param('id'), 10);
+    if (!(await ensureUserAllowedForEntityBranch(c, 'employee', id))) {
+      return c.json({ success: false, forbidden: true, error: '⛔ ليس لديك صلاحية عرض طلبات موظفي هذا الفرع' }, 403);
+    }
     const requests = await attendanceDb.getEmployeePendingEarlyRequests(id);
     return c.json({ success: true, requests });
   } catch (err: any) {
@@ -1660,6 +1780,9 @@ app.get('/api/attendance/admin/employees/:id/early-requests', async (c) => {
 app.post('/api/attendance/admin/early-requests/:id/decision', async (c) => {
   try {
     const id = parseInt(c.req.param('id'), 10);
+    if (!(await ensureUserAllowedForEntityBranch(c, 'early_request', id))) {
+      return c.json({ success: false, forbidden: true, error: '⛔ ليس لديك صلاحية معالجة طلبات هذا الفرع' }, 403);
+    }
     const body = await c.req.json();
     const decision = body?.decision === 'reject' ? 'reject' : 'approve';
     const res = await attendanceDb.decideEarlyCheckInRequest(id, decision);
@@ -1672,6 +1795,9 @@ app.post('/api/attendance/admin/early-requests/:id/decision', async (c) => {
 app.post('/api/attendance/admin/logs/:id/force-checkout', async (c) => {
   try {
     const id = parseInt(c.req.param('id'), 10);
+    if (!(await ensureUserAllowedForEntityBranch(c, 'attendance_log', id))) {
+      return c.json({ success: false, forbidden: true, error: '⛔ ليس لديك صلاحية إنهاء دوام موظفي هذا الفرع' }, 403);
+    }
     const res = await attendanceDb.adminForceCheckoutLog(id);
     return c.json(res, res.status as any);
   } catch (err: any) {

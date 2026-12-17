@@ -29,6 +29,7 @@ export interface AttendanceSettings {
   require_qr_for_lunch_depart: boolean;
   auto_sync_to_erp_attendance: boolean;
   shop_name: string;
+  public_base_url: string;
 }
 
 export const DEFAULT_ATTENDANCE_SETTINGS: AttendanceSettings = {
@@ -39,8 +40,25 @@ export const DEFAULT_ATTENDANCE_SETTINGS: AttendanceSettings = {
   early_checkin_grace_minutes: 0,
   require_qr_for_lunch_depart: true,
   auto_sync_to_erp_attendance: true,
-  shop_name: 'نديم للحسابات'
+  shop_name: 'نديم للحسابات',
+  public_base_url: ''
 };
+
+function normalizePublicBaseUrl(raw: any): string {
+  const s = String(raw || '').trim().replace(/\/+$/, '');
+  if (!s) return '';
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
+function isEmployeeTerminated(status: any): boolean {
+  return String(status || '').trim() === 'منقطع عن العمل';
+}
 
 let attendanceSchemaPromise: Promise<void> | null = null;
 
@@ -261,10 +279,12 @@ export async function getAttendanceSettings(explicitBranchId?: number | null): P
   }
   try {
     const parsed = JSON.parse(rawSettingVal);
+    const ttl = Math.min(25, Math.max(20, Number(parsed.qr_token_ttl_seconds) || 22));
+    const refresh = Math.min(ttl - 4, Math.max(4, Number(parsed.qr_refresh_seconds) || 8));
     return {
       terminal_pin: String(parsed.terminal_pin || DEFAULT_ATTENDANCE_SETTINGS.terminal_pin).trim() || '1234',
-      qr_refresh_seconds: Math.min(30, Math.max(4, Number(parsed.qr_refresh_seconds) || 8)),
-      qr_token_ttl_seconds: Math.min(25, Math.max(20, Number(parsed.qr_token_ttl_seconds) || 22)),
+      qr_refresh_seconds: refresh,
+      qr_token_ttl_seconds: ttl,
       lunch_free_minutes: Math.min(180, Math.max(0, Number(parsed.lunch_free_minutes ?? 30))),
       early_checkin_grace_minutes: Math.min(60, Math.max(0, Number(parsed.early_checkin_grace_minutes ?? 0))),
       require_qr_for_lunch_depart: parsed.require_qr_for_lunch_depart !== false,
@@ -272,7 +292,8 @@ export async function getAttendanceSettings(explicitBranchId?: number | null): P
       shop_name:
         companyNameFromSystem ||
         String(parsed.shop_name || DEFAULT_ATTENDANCE_SETTINGS.shop_name).trim() ||
-        'نديم للحسابات'
+        'نديم للحسابات',
+      public_base_url: normalizePublicBaseUrl(parsed.public_base_url)
     };
   } catch {
     return {
@@ -287,19 +308,21 @@ export async function saveAttendanceSettings(input: Partial<AttendanceSettings>,
   const branchId = await resolveBranchId(explicitBranchId ?? null);
   const defBranchId = await getDefaultBranchId();
   const current = await getAttendanceSettings(branchId);
+  const nextTtl =
+    input.qr_token_ttl_seconds !== undefined
+      ? Math.min(25, Math.max(20, Math.round(Number(input.qr_token_ttl_seconds) || 22)))
+      : current.qr_token_ttl_seconds;
+  const nextRefresh =
+    input.qr_refresh_seconds !== undefined
+      ? Math.min(nextTtl - 4, Math.max(4, Math.round(Number(input.qr_refresh_seconds) || 8)))
+      : Math.min(nextTtl - 4, current.qr_refresh_seconds);
   const next: AttendanceSettings = {
     terminal_pin:
       input.terminal_pin !== undefined && String(input.terminal_pin).trim().length >= 4
         ? String(input.terminal_pin).trim()
         : current.terminal_pin,
-    qr_refresh_seconds:
-      input.qr_refresh_seconds !== undefined
-        ? Math.min(30, Math.max(4, Math.round(Number(input.qr_refresh_seconds) || 8)))
-        : current.qr_refresh_seconds,
-    qr_token_ttl_seconds:
-      input.qr_token_ttl_seconds !== undefined
-        ? Math.min(25, Math.max(20, Math.round(Number(input.qr_token_ttl_seconds) || 22)))
-        : current.qr_token_ttl_seconds,
+    qr_refresh_seconds: nextRefresh,
+    qr_token_ttl_seconds: nextTtl,
     lunch_free_minutes:
       input.lunch_free_minutes !== undefined
         ? Math.min(180, Math.max(0, Math.round(Number(input.lunch_free_minutes))))
@@ -316,7 +339,11 @@ export async function saveAttendanceSettings(input: Partial<AttendanceSettings>,
       input.auto_sync_to_erp_attendance !== undefined
         ? Boolean(input.auto_sync_to_erp_attendance)
         : current.auto_sync_to_erp_attendance,
-    shop_name: current.shop_name
+    shop_name: current.shop_name,
+    public_base_url:
+      input.public_base_url !== undefined
+        ? normalizePublicBaseUrl(input.public_base_url)
+        : current.public_base_url
   };
 
   await pool.query(
@@ -944,7 +971,8 @@ export async function syncEmployeeQrLogsToErp(employeeId: number) {
 export async function getEmployeePersonalLinkInfo(employeeId: number) {
   await ensureAttendanceSchema();
   const res = await pool.query(
-    `SELECT id, employee_id, name, job_title, phone,
+    `SELECT id, branch_id, employee_id, name, job_title, phone,
+            COALESCE(employment_status, 'على رأس عمله') AS employment_status,
             COALESCE(qr_link_version, 1) AS qr_link_version,
             COALESCE(bound_device_id, '') AS bound_device_id,
             COALESCE(bound_device_name, '') AS bound_device_name,
@@ -954,19 +982,23 @@ export async function getEmployeePersonalLinkInfo(employeeId: number) {
   );
   const emp = res.rows[0];
   if (!emp) return null;
+  const settings = await getAttendanceSettings(emp.branch_id ?? null);
   const linkVersion = Math.max(1, Number(emp.qr_link_version || 1));
   const token = signEmployeeSessionToken(emp.id, linkVersion);
   return {
     id: emp.id,
+    branch_id: emp.branch_id ? Number(emp.branch_id) : null,
     employee_id: emp.employee_id,
     name: emp.name,
     job_title: emp.job_title,
     phone: emp.phone || '',
+    employment_status: emp.employment_status || 'على رأس عمله',
     qr_link_version: linkVersion,
     bound_device_id: emp.bound_device_id || '',
     bound_device_name: emp.bound_device_name || '',
     bound_device_at: emp.bound_device_at || null,
     is_device_bound: Boolean(String(emp.bound_device_id || '').trim()),
+    public_base_url: settings.public_base_url || '',
     token,
     path: `/employee/attendance?link=${encodeURIComponent(token)}`
   };
@@ -989,7 +1021,6 @@ export async function activateEmployeePersonalLink(params: {
     };
   }
 
-  const settings = await getAttendanceSettings();
   const parsedUa = parseUserAgentDetails(params.userAgent);
   const client = await pool.connect();
 
@@ -997,7 +1028,8 @@ export async function activateEmployeePersonalLink(params: {
     await client.query('BEGIN');
 
     const empRes = await client.query(
-      `SELECT id, employee_id, name, job_title, daily_working_hours,
+      `SELECT id, branch_id, employee_id, name, job_title, daily_working_hours,
+              COALESCE(employment_status, 'على رأس عمله') AS employment_status,
               COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
               COALESCE(scheduled_arrival_time_2, '') AS scheduled_arrival_time_2,
               COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
@@ -1017,6 +1049,15 @@ export async function activateEmployeePersonalLink(params: {
     if (!emp) {
       await client.query('ROLLBACK');
       return { success: false, status: 404, error: 'الموظف غير موجود في النظام' };
+    }
+    if (isEmployeeTerminated(emp.employment_status)) {
+      await client.query('ROLLBACK');
+      return {
+        success: false,
+        status: 403,
+        device_revoked: true,
+        error: '⛔ حساب هذا الموظف موقوف (منقطع عن العمل) — لا يمكن تفعيل الرابط على هذا الجهاز'
+      };
     }
 
     const currentVersion = Math.max(1, Number(emp.qr_link_version || 1));
@@ -1083,8 +1124,10 @@ export async function activateEmployeePersonalLink(params: {
 
     await client.query('COMMIT');
 
+    const settings = await getAttendanceSettings(emp.branch_id ?? null);
     const hasPin = Boolean(String(emp.attendance_pin || '').trim());
-    const boundToken = signEmployeeSessionToken(emp.id, currentVersion, cleanDeviceId);
+    // SECURITY: Do NOT issue an active session token before PIN verification when employee has a PIN!
+    const boundToken = hasPin ? '' : signEmployeeSessionToken(emp.id, currentVersion, cleanDeviceId);
     const lunchPolicy = resolveEmployeeLunchPolicy(emp, settings.lunch_free_minutes);
 
     return {
@@ -1096,6 +1139,7 @@ export async function activateEmployeePersonalLink(params: {
       token: boundToken,
       employee: {
         id: emp.id,
+        branch_id: emp.branch_id ? Number(emp.branch_id) : null,
         employee_id: emp.employee_id,
         name: emp.name,
         job_title: emp.job_title,
@@ -1125,9 +1169,9 @@ export async function resolveEmployeeByBoundDevice(deviceId: string) {
     return { success: false, bound: false };
   }
 
-  const settings = await getAttendanceSettings();
   const res = await pool.query(
-    `SELECT id, employee_id, name, job_title, daily_working_hours,
+    `SELECT id, branch_id, employee_id, name, job_title, daily_working_hours,
+            COALESCE(employment_status, 'على رأس عمله') AS employment_status,
             COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
             COALESCE(scheduled_arrival_time_2, '') AS scheduled_arrival_time_2,
             COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
@@ -1146,7 +1190,16 @@ export async function resolveEmployeeByBoundDevice(deviceId: string) {
   if (!emp) {
     return { success: false, bound: false };
   }
+  if (isEmployeeTerminated(emp.employment_status)) {
+    return {
+      success: false,
+      bound: false,
+      device_revoked: true,
+      error: '⛔ حساب هذا الموظف موقوف (منقطع عن العمل) — يرجى مراجعة الإدارة'
+    };
+  }
 
+  const settings = await getAttendanceSettings(emp.branch_id ?? null);
   const hasPin = Boolean(String(emp.attendance_pin || '').trim());
   const currentVersion = Math.max(1, Number(emp.qr_link_version || 1));
   const token = hasPin ? '' : signEmployeeSessionToken(emp.id, currentVersion, cleanDeviceId);
@@ -1159,6 +1212,7 @@ export async function resolveEmployeeByBoundDevice(deviceId: string) {
     token,
     employee: {
       id: emp.id,
+      branch_id: emp.branch_id ? Number(emp.branch_id) : null,
       employee_id: emp.employee_id,
       name: emp.name,
       job_title: emp.job_title,
@@ -1183,13 +1237,24 @@ export async function verifyEmployeeDeviceAccess(params: {
 }) {
   await ensureAttendanceSchema();
   const res = await pool.query(
-    `SELECT id, COALESCE(qr_link_version, 1) AS qr_link_version, COALESCE(bound_device_id, '') AS bound_device_id
+    `SELECT id,
+            COALESCE(employment_status, 'على رأس عمله') AS employment_status,
+            COALESCE(qr_link_version, 1) AS qr_link_version,
+            COALESCE(bound_device_id, '') AS bound_device_id
      FROM employees WHERE id = $1`,
     [params.employeeId]
   );
   const emp = res.rows[0];
   if (!emp) {
     return { valid: false as const, status: 404, device_revoked: true, error: 'الموظف غير موجود' };
+  }
+  if (isEmployeeTerminated(emp.employment_status)) {
+    return {
+      valid: false as const,
+      status: 403,
+      device_revoked: true,
+      error: '⛔ حساب هذا الموظف موقوف (منقطع عن العمل) — يرجى مراجعة الإدارة'
+    };
   }
 
   const boundId = String(emp.bound_device_id || '').trim();
@@ -1265,9 +1330,8 @@ export async function resetEmployeeBoundDevice(employeeId: number) {
 
 export async function resolveEmployeeFromPersonalLink(employeeId: number) {
   await ensureAttendanceSchema();
-  const settings = await getAttendanceSettings();
   const res = await pool.query(
-    `SELECT id, employee_id, name, job_title, daily_working_hours,
+    `SELECT id, branch_id, employee_id, name, job_title, daily_working_hours,
             COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
             COALESCE(scheduled_arrival_time_2, '') AS scheduled_arrival_time_2,
             COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
@@ -1278,6 +1342,7 @@ export async function resolveEmployeeFromPersonalLink(employeeId: number) {
   );
   const emp = res.rows[0];
   if (!emp) return null;
+  const settings = await getAttendanceSettings(emp.branch_id ?? null);
   const lunchPolicy = resolveEmployeeLunchPolicy(emp, settings.lunch_free_minutes);
   return {
     id: emp.id,
@@ -1338,7 +1403,8 @@ export async function loginAttendanceEmployee(employeeId: number, pin?: string, 
   await ensureAttendanceSchema();
   const cleanDeviceId = String(deviceId || '').trim();
   const res = await pool.query(
-    `SELECT id, employee_id, name, job_title, daily_working_hours,
+    `SELECT id, branch_id, employee_id, name, job_title, daily_working_hours,
+            COALESCE(employment_status, 'على رأس عمله') AS employment_status,
             COALESCE(NULLIF(scheduled_arrival_time, ''), '09:00') AS scheduled_arrival_time,
             COALESCE(scheduled_arrival_time_2, '') AS scheduled_arrival_time_2,
             COALESCE(NULLIF(weekly_off_day, ''), 'الجمعة') AS weekly_off_day,
@@ -1354,6 +1420,14 @@ export async function loginAttendanceEmployee(employeeId: number, pin?: string, 
   const emp = res.rows[0];
   if (!emp) {
     return { success: false, status: 404, error: 'الموظف غير موجود' };
+  }
+  if (isEmployeeTerminated(emp.employment_status)) {
+    return {
+      success: false,
+      status: 403,
+      device_locked: true,
+      error: '⛔ حساب هذا الموظف موقوف (منقطع عن العمل) — يرجى مراجعة الإدارة'
+    };
   }
 
   const boundId = String(emp.bound_device_id || '').trim();
@@ -1371,7 +1445,7 @@ export async function loginAttendanceEmployee(employeeId: number, pin?: string, 
     return { success: false, status: 401, error: 'رمز الدخول (PIN) الخاص بالموظف غير صحيح' };
   }
 
-  const settings = await getAttendanceSettings();
+  const settings = await getAttendanceSettings(emp.branch_id ?? null);
   const currentVersion = Math.max(1, Number(emp.qr_link_version || 1));
   const token = signEmployeeSessionToken(emp.id, currentVersion, cleanDeviceId);
   const lunchPolicy = resolveEmployeeLunchPolicy(emp, settings.lunch_free_minutes);
@@ -1381,6 +1455,7 @@ export async function loginAttendanceEmployee(employeeId: number, pin?: string, 
     token,
     employee: {
       id: emp.id,
+      branch_id: emp.branch_id ? Number(emp.branch_id) : null,
       employee_id: emp.employee_id,
       name: emp.name,
       job_title: emp.job_title,
@@ -1390,6 +1465,7 @@ export async function loginAttendanceEmployee(employeeId: number, pin?: string, 
       weekly_off_day: emp.weekly_off_day,
       lunch_break_allowed: lunchPolicy.lunch_break_allowed,
       lunch_free_minutes: lunchPolicy.lunch_free_minutes,
+      has_pin: Boolean(requiredPin),
       bound_device_name: emp.bound_device_name || '',
       bound_device_at: emp.bound_device_at || null
     }
@@ -2584,13 +2660,12 @@ export async function decideEarlyCheckInRequest(requestId: number, decision: 'ap
 
 export async function adminForceCheckoutLog(logId: number) {
   await ensureAttendanceSchema();
-  const settings = await getAttendanceSettings();
   const client = await pool.connect();
 
   try {
     await client.query('BEGIN');
     const logRes = await client.query(
-      `SELECT l.*, e.lunch_free_minutes, COALESCE(e.lunch_break_allowed, TRUE) AS lunch_break_allowed FROM attendance_logs l
+      `SELECT l.*, e.branch_id, e.lunch_free_minutes, COALESCE(e.lunch_break_allowed, TRUE) AS lunch_break_allowed FROM attendance_logs l
        JOIN employees e ON e.id = l.employee_id
        WHERE l.id = $1 FOR UPDATE`,
       [logId]
@@ -2605,6 +2680,7 @@ export async function adminForceCheckoutLog(logId: number) {
       return { success: false, status: 409, error: 'هذا الدوام مكتمل بالفعل' };
     }
 
+    const settings = await getAttendanceSettings(log.branch_id ?? null);
     const lunchMinutes = resolveEmployeeLunchPolicy(log, settings.lunch_free_minutes).lunch_free_minutes;
     const lunchAllowanceSec = Math.max(0, Math.round(lunchMinutes * 60));
 
@@ -2671,4 +2747,31 @@ export async function adminForceCheckoutLog(logId: number) {
   }
 
   return { success: true, status: 200, message: 'تم إنهاء الشفت إدارياً بنجاح' };
+}
+
+// Branch-scope lookup helpers for multi-branch authorization enforcement
+export async function getEntityBranchId(
+  entity: 'employee' | 'terminal_device' | 'early_request' | 'attendance_log',
+  id: number
+): Promise<number | null> {
+  await ensureAttendanceSchema();
+  if (!Number.isInteger(id) || id <= 0) return null;
+  let res;
+  if (entity === 'employee') {
+    res = await pool.query(`SELECT branch_id FROM employees WHERE id = $1 LIMIT 1`, [id]);
+  } else if (entity === 'terminal_device') {
+    res = await pool.query(`SELECT branch_id FROM terminal_devices WHERE id = $1 LIMIT 1`, [id]);
+  } else if (entity === 'early_request') {
+    res = await pool.query(
+      `SELECT e.branch_id FROM early_checkin_requests r JOIN employees e ON e.id = r.employee_id WHERE r.id = $1 LIMIT 1`,
+      [id]
+    );
+  } else {
+    res = await pool.query(
+      `SELECT e.branch_id FROM attendance_logs l JOIN employees e ON e.id = l.employee_id WHERE l.id = $1 LIMIT 1`,
+      [id]
+    );
+  }
+  const bId = res.rows[0]?.branch_id;
+  return bId ? Number(bId) : null;
 }

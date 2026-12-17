@@ -7,7 +7,8 @@ import {
   formatSecondsHoursMinutesAr,
   parseTimeToMinutes
 } from '@/lib/ammanTime';
-import { BRANCH_CHANGED_EVENT } from '@/lib/branchClient';
+import { BRANCH_CHANGED_EVENT, getActiveBranchId } from '@/lib/branchClient';
+import { AUTH_CHANGED_EVENT, canAccessPage, canPerformAction, getCurrentErpUser } from '@/lib/authClient';
 import {
   broadcastAttendanceUpdated,
   broadcastCompanySettingsUpdated,
@@ -25,6 +26,41 @@ interface AttendanceSettings {
   require_qr_for_lunch_depart: boolean;
   auto_sync_to_erp_attendance: boolean;
   shop_name: string;
+  public_base_url: string;
+}
+
+const DEFAULT_CLOUD_PUBLIC_URL = 'https://nadeem-h8rz.onrender.com';
+
+async function copyTextSafe(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function isLocalhostOrigin(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '::1';
+  } catch {
+    return false;
+  }
 }
 
 interface TerminalDevice {
@@ -145,8 +181,12 @@ export default function AttendanceSettingsPanel() {
     early_checkin_grace_minutes: 0,
     require_qr_for_lunch_depart: true,
     auto_sync_to_erp_attendance: true,
-    shop_name: 'نديم للحسابات'
+    shop_name: 'نديم للحسابات',
+    public_base_url: ''
   });
+  const [canEditSettings, setCanEditSettings] = useState<boolean>(() => canPerformAction('can_create_edit'));
+  const [canDeleteDevices, setCanDeleteDevices] = useState<boolean>(() => canPerformAction('can_delete'));
+  const [activeBranchId, setActiveBranchId] = useState<number | null>(() => getActiveBranchId());
 
   const [devices, setDevices] = useState<TerminalDevice[]>([]);
   const [earlyRequests, setEarlyRequests] = useState<EarlyRequest[]>([]);
@@ -181,6 +221,11 @@ export default function AttendanceSettingsPanel() {
   }, []);
 
   const loadOverview = useCallback(async (silent = false, forceReplaceForms = false) => {
+    const curUser = getCurrentErpUser();
+    if (curUser && !canAccessPage('settings', curUser)) {
+      if (!silent) setLoading(false);
+      return;
+    }
     if (!silent) setLoading(true);
     try {
       const res = await fetch('/api/attendance/admin/overview', { cache: 'no-store' });
@@ -227,15 +272,33 @@ export default function AttendanceSettingsPanel() {
   }, []);
 
   useEffect(() => {
-    loadOverview(false);
-    const onOpened = () => loadOverview(true);
+    const syncPerms = () => {
+      const u = getCurrentErpUser();
+      setCanEditSettings(canPerformAction('can_create_edit', u));
+      setCanDeleteDevices(canPerformAction('can_delete', u));
+    };
+    syncPerms();
+    if (canAccessPage('settings')) {
+      loadOverview(false);
+    } else {
+      setLoading(false);
+    }
+    const onOpened = () => {
+      setActiveBranchId(getActiveBranchId());
+      loadOverview(true);
+    };
+    const onAuthChanged = () => {
+      syncPerms();
+      if (canAccessPage('settings')) loadOverview(true);
+    };
     const onBranchChanged = () => {
+      setActiveBranchId(getActiveBranchId());
       dirtyEmpIdsRef.current.clear();
       setDevices([]);
       setEarlyRequests([]);
       setEmployees([]);
       setTodayLogs([]);
-      loadOverview(false, true);
+      if (canAccessPage('settings')) loadOverview(false, true);
     };
     const onCompanyUpdated = (ev: any) => {
       const nextName = ev?.detail?.company_name;
@@ -244,6 +307,7 @@ export default function AttendanceSettingsPanel() {
       }
     };
     window.addEventListener('attendance-settings-opened', onOpened);
+    window.addEventListener(AUTH_CHANGED_EVENT, onAuthChanged);
     window.addEventListener(BRANCH_CHANGED_EVENT, onBranchChanged);
     window.addEventListener('company-settings-updated', onCompanyUpdated as EventListener);
 
@@ -280,6 +344,7 @@ export default function AttendanceSettingsPanel() {
 
     return () => {
       window.removeEventListener('attendance-settings-opened', onOpened);
+      window.removeEventListener(AUTH_CHANGED_EVENT, onAuthChanged);
       window.removeEventListener(BRANCH_CHANGED_EVENT, onBranchChanged);
       window.removeEventListener('company-settings-updated', onCompanyUpdated as EventListener);
       window.removeEventListener('storage', onCompStorage);
@@ -429,6 +494,7 @@ export default function AttendanceSettingsPanel() {
           scheduled_arrival_time_2: String(emp.scheduled_arrival_time_2 || '').trim(),
           daily_working_hours: Number(emp.daily_working_hours || 8),
           weekly_off_day: emp.weekly_off_day || 'الجمعة',
+          attendance_pin: String(emp.attendance_pin || '').trim(),
           lunch_free_minutes: Number.isNaN(lunchPayload as any) ? null : lunchPayload,
           lunch_break_allowed: emp.lunch_break_allowed !== false
         })
@@ -523,34 +589,50 @@ export default function AttendanceSettingsPanel() {
     }
   };
 
-  const copyUrl = (path: string, label: string) => {
-    const full = `${originUrl || window.location.origin}${path}`;
-    navigator.clipboard?.writeText(full);
-    notifyToast(`تم نسخ رابط ${label}`);
+  const resolvePublicBaseUrl = () => {
+    const configured = String(settings.public_base_url || '').trim().replace(/\/+$/, '');
+    if (configured) return configured;
+    const currentOrigin = originUrl || (typeof window !== 'undefined' ? window.location.origin : '');
+    if (currentOrigin && !isLocalhostOrigin(currentOrigin)) {
+      return currentOrigin;
+    }
+    return DEFAULT_CLOUD_PUBLIC_URL;
+  };
+
+  const terminalPathWithBranch = activeBranchId ? `/terminal?branch=${encodeURIComponent(String(activeBranchId))}` : '/terminal';
+
+  const copyUrl = async (path: string, label: string, usePublicOrigin = false) => {
+    const base = usePublicOrigin ? resolvePublicBaseUrl() : (originUrl || window.location.origin);
+    const full = `${base}${path}`;
+    const ok = await copyTextSafe(full);
+    notifyToast(ok ? `تم نسخ رابط ${label}` : 'تعذر نسخ الرابط تلقائياً');
   };
 
   const buildPersonalEmployeeUrl = (emp: EmployeeScheduleRow) => {
-    const base = originUrl || (typeof window !== 'undefined' ? window.location.origin : '');
+    const base = resolvePublicBaseUrl();
     if (!emp.personal_token) return `${base}/employee/attendance`;
     return `${base}/employee/attendance?link=${encodeURIComponent(emp.personal_token)}`;
   };
 
-  const handleCopyEmployeePhoneLink = (emp: EmployeeScheduleRow) => {
+  const handleCopyEmployeePhoneLink = async (emp: EmployeeScheduleRow) => {
     const url = buildPersonalEmployeeUrl(emp);
-    navigator.clipboard?.writeText(url);
+    const ok = await copyTextSafe(url);
+    if (!ok) {
+      setBanner({ type: 'error', text: 'تعذر نسخ الرابط تلقائياً — يرجى استخدام زر واتساب أو النسخ اليدوي' });
+      return;
+    }
     notifyToast(`تم نسخ رابط هاتف الموظف (${emp.name}) بنجاح`);
     setBanner({
       type: 'success',
-      text: `تم نسخ الرابط الشخصي للموظف "${emp.name}" — يتفعّل هذا الرابط على جهاز واحد فقط معتمد (أول جهاز يفتحه الموظف).`
+      text: `تم نسخ الرابط الشخصي للموظف "${emp.name}" (${url.split('?')[0]}) — يتفعّل هذا الرابط على جهاز واحد فقط معتمد (أول جهاز يفتحه الموظف من Safari أو Chrome).`
     });
   };
 
   const handleResetEmployeeDevice = async (emp: EmployeeScheduleRow) => {
-    if (
-      !window.confirm(
-        `هل تريد إلغاء ربط الجهاز الحالي للموظف "${emp.name}" وتوليد رابط تفعيل جديد؟\nسيتم إيقاف الجهاز القديم فوراً ولن يعمل إلا أول جهاز جديد يفتح الرابط الجديد.`
-      )
-    ) {
+    const confirmText = emp.is_device_bound
+      ? `هل تريد إلغاء ربط الجهاز الحالي للموظف "${emp.name}" وتوليد رابط تفعيل جديد؟\nسيتم إيقاف الجهاز القديم فوراً ولن يعمل إلا أول جهاز جديد يفتح الرابط الجديد.`
+      : `هل تريد إلغاء الرابط السابق غير المفعّل للموظف "${emp.name}" وتوليد رابط تفعيل جديد؟\nسيصبح الرابط القديم غير صالح فوراً.`;
+    if (!window.confirm(confirmText)) {
       return;
     }
     setBusyKey(`reset-emp-dev-${emp.id}`);
@@ -564,10 +646,10 @@ export default function AttendanceSettingsPanel() {
         setBanner({ type: 'error', text: data?.error || 'تعذر إلغاء ربط الجهاز' });
         return;
       }
-      notifyToast(data.message || `تم إلغاء ربط جهاز الموظف ${emp.name}`);
+      notifyToast(data.message || `تم تحديث رابط تفعيل الموظف ${emp.name}`);
       setBanner({
         type: 'success',
-        text: data.message || `تم إلغاء ربط جهاز "${emp.name}" وتوليد رابط تفعيل جديد — يمكنك الآن نسخ أو إرسال الرابط الجديد.`
+        text: data.message || `تم توليد رابط تفعيل جديد للموظف "${emp.name}" — يمكنك الآن نسخ أو إرسال الرابط الجديد.`
       });
       await loadOverview(true, true);
     } catch {
@@ -619,7 +701,7 @@ export default function AttendanceSettingsPanel() {
 
         <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
           <a
-            href="/terminal"
+            href={terminalPathWithBranch}
             target="_blank"
             rel="noopener noreferrer"
             className="btn btn-primary btn-sm"
@@ -630,7 +712,7 @@ export default function AttendanceSettingsPanel() {
           <button
             type="button"
             className="btn btn-secondary btn-sm"
-            onClick={() => copyUrl('/terminal', 'شاشة المحل')}
+            onClick={() => copyUrl(terminalPathWithBranch, 'شاشة المحل', false)}
           >
             📋 نسخ رابط الشاشة
           </button>
@@ -653,7 +735,7 @@ export default function AttendanceSettingsPanel() {
           <button
             type="button"
             className="btn btn-secondary btn-sm"
-            onClick={() => copyUrl('/employee/attendance', 'دوام الموظفين')}
+            onClick={() => copyUrl('/employee/attendance', 'دوام الموظفين', true)}
           >
             📋 نسخ رابط الموظفين
           </button>
@@ -812,13 +894,15 @@ export default function AttendanceSettingsPanel() {
                     <input
                       type="number"
                       min={4}
-                      max={30}
+                      max={Math.max(4, Number(settings.qr_token_ttl_seconds || 22) - 4)}
                       className="form-input"
                       value={settings.qr_refresh_seconds}
                       onChange={(e) => setSettings({ ...settings, qr_refresh_seconds: Number(e.target.value) })}
                       style={{ textAlign: 'center', fontWeight: 700 }}
                     />
-                    <span style={{ fontSize: '0.72rem', color: '#64748b' }}>الموصى به: 8 ثوانٍ</span>
+                    <span style={{ fontSize: '0.72rem', color: '#64748b' }}>
+                      الموصى به: 8 ثوانٍ (يجب أن يكون أقل من صلاحية التحقق بـ 4 ثوانٍ على الأقل)
+                    </span>
                   </div>
 
                   <div>
@@ -891,6 +975,23 @@ export default function AttendanceSettingsPanel() {
                       🔗 يؤخذ تلقائياً من خانة &quot;اسم المنشأة / المحل&quot; في إعدادات النظام والمنشأة
                     </span>
                   </div>
+
+                  <div style={{ gridColumn: '1 / -1' }}>
+                    <label style={{ display: 'block', fontWeight: 700, fontSize: '0.82rem', color: '#1e40af', marginBottom: 4 }}>
+                      🌐 الرابط العام لروابط تفعيل هواتف الموظفين (اختياري):
+                    </label>
+                    <input
+                      type="url"
+                      className="form-input"
+                      value={settings.public_base_url || ''}
+                      onChange={(e) => setSettings({ ...settings, public_base_url: e.target.value })}
+                      placeholder={`تلقائي (${resolvePublicBaseUrl()})`}
+                      style={{ direction: 'ltr', textAlign: 'left', fontWeight: 700 }}
+                    />
+                    <span style={{ fontSize: '0.72rem', color: '#475569' }}>
+                      يُستخدم عند نسخ أو إرسال روابط تفعيل هواتف الموظفين عبر واتساب. اتركه فارغاً لاستخدام الدومين الحالي تلقائياً (وعند العمل على localhost يُستخدم الرابط السحابي تلقائياً حتى يعمل على هواتف الموظفين).
+                    </span>
+                  </div>
                 </div>
 
                 <label
@@ -945,11 +1046,13 @@ export default function AttendanceSettingsPanel() {
                   مزامنة حركات الدوام تلقائياً مع جدول دوام الموظفين ورواتبهم داخل النظام المحاسبي
                 </label>
 
-                <div>
-                  <button type="submit" disabled={savingSettings} className="btn btn-primary">
-                    {savingSettings ? 'جاري الحفظ...' : '💾 حفظ جميع إعدادات نظام الحضور (QR)'}
-                  </button>
-                </div>
+                {canEditSettings && (
+                  <div>
+                    <button type="submit" disabled={savingSettings} className="btn btn-primary">
+                      {savingSettings ? 'جاري الحفظ...' : '💾 حفظ جميع إعدادات نظام الحضور (QR)'}
+                    </button>
+                  </div>
+                )}
               </div>
             </form>
           )}
@@ -1021,34 +1124,38 @@ export default function AttendanceSettingsPanel() {
                           </td>
                           <td style={{ textAlign: 'center' }}>
                             <div style={{ display: 'flex', gap: '0.35rem', justifyContent: 'center' }}>
-                              <button
-                                type="button"
-                                disabled={busyKey === `dev-${dev.id}`}
-                                onClick={() => handleToggleDevice(dev)}
-                                className="btn btn-sm"
-                                style={{
-                                  background: dev.status === 'active' ? '#fef2f2' : '#ecfdf5',
-                                  color: dev.status === 'active' ? '#b91c1c' : '#047857',
-                                  border: `1px solid ${dev.status === 'active' ? '#fca5a5' : '#6ee7b7'}`,
-                                  fontWeight: 700
-                                }}
-                              >
-                                {dev.status === 'active' ? '🔒 إلغاء التفويض' : '✅ تفعيل'}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={busyKey === `del-${dev.id}`}
-                                onClick={() => handleDeleteDevice(dev)}
-                                className="btn btn-sm"
-                                style={{
-                                  background: '#f8fafc',
-                                  color: '#64748b',
-                                  border: '1px solid #cbd5e1',
-                                  fontWeight: 700
-                                }}
-                              >
-                                🗑️ حذف
-                              </button>
+                              {canEditSettings && (
+                                <button
+                                  type="button"
+                                  disabled={busyKey === `dev-${dev.id}`}
+                                  onClick={() => handleToggleDevice(dev)}
+                                  className="btn btn-sm"
+                                  style={{
+                                    background: dev.status === 'active' ? '#fef2f2' : '#ecfdf5',
+                                    color: dev.status === 'active' ? '#b91c1c' : '#047857',
+                                    border: `1px solid ${dev.status === 'active' ? '#fca5a5' : '#6ee7b7'}`,
+                                    fontWeight: 700
+                                  }}
+                                >
+                                  {dev.status === 'active' ? '🔒 إلغاء التفويض' : '✅ تفعيل'}
+                                </button>
+                              )}
+                              {canDeleteDevices && (
+                                <button
+                                  type="button"
+                                  disabled={busyKey === `del-${dev.id}`}
+                                  onClick={() => handleDeleteDevice(dev)}
+                                  className="btn btn-sm"
+                                  style={{
+                                    background: '#f8fafc',
+                                    color: '#64748b',
+                                    border: '1px solid #cbd5e1',
+                                    fontWeight: 700
+                                  }}
+                                >
+                                  🗑️ حذف
+                                </button>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -1213,14 +1320,15 @@ export default function AttendanceSettingsPanel() {
                       <th style={{ textAlign: 'center', width: 105 }}>الساعات اليومية</th>
                       <th style={{ textAlign: 'center', width: 130 }}>العطلة الأسبوعية</th>
                       <th style={{ textAlign: 'center', width: 170 }}>استراحة غداء (د)</th>
-                      <th style={{ textAlign: 'center', width: 195 }}>رابط هاتف الموظف (QR)</th>
+                      <th style={{ textAlign: 'center', width: 110 }}>رمز PIN (اختياري)</th>
+                      <th style={{ textAlign: 'center', width: 225 }}>رابط هاتف الموظف (QR)</th>
                       <th style={{ textAlign: 'center', width: 95 }}>الحالة</th>
                     </tr>
                   </thead>
                   <tbody>
                     {employees.length === 0 ? (
                       <tr>
-                        <td colSpan={7} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                        <td colSpan={8} style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
                           لا يوجد موظفون مضافون في النظام بعد.
                         </td>
                       </tr>
@@ -1407,6 +1515,22 @@ export default function AttendanceSettingsPanel() {
                             </div>
                           </td>
                           <td style={{ textAlign: 'center' }}>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              className="form-input"
+                              value={emp.attendance_pin || ''}
+                              disabled={!canEditSettings}
+                              onChange={(e) => {
+                                const val = e.target.value.slice(0, 12);
+                                handleEmpFieldChange(emp.id, 'attendance_pin', val, 500);
+                              }}
+                              placeholder="بدون PIN"
+                              title="رمز دخول اختياري للهاتف (اتركه فارغاً للدخول المباشر من الجهاز المعتمد)"
+                              style={{ height: 30, textAlign: 'center', fontWeight: 800, direction: 'ltr', fontSize: '0.8rem' }}
+                            />
+                          </td>
+                          <td style={{ textAlign: 'center' }}>
                             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem', alignItems: 'center' }}>
                               <div style={{ display: 'flex', gap: '0.3rem', justifyContent: 'center', flexWrap: 'wrap' }}>
                                 <button
@@ -1455,39 +1579,69 @@ export default function AttendanceSettingsPanel() {
                                   >
                                     🔒 مرتبط بجهاز معتمد
                                   </span>
-                                  <button
-                                    type="button"
-                                    disabled={busyKey === `reset-emp-dev-${emp.id}`}
-                                    onClick={() => handleResetEmployeeDevice(emp)}
-                                    style={{
-                                      background: '#fef2f2',
-                                      color: '#b91c1c',
-                                      border: '1px solid #fca5a5',
-                                      borderRadius: 6,
-                                      padding: '2px 7px',
-                                      fontSize: '0.68rem',
-                                      fontWeight: 700,
-                                      cursor: 'pointer'
-                                    }}
-                                  >
-                                    {busyKey === `reset-emp-dev-${emp.id}` ? '...' : '🔓 إلغاء ربط الجهاز'}
-                                  </button>
+                                  {emp.bound_device_name && (
+                                    <div style={{ fontSize: '0.66rem', color: '#475569', maxWidth: 210, lineHeight: 1.3 }}>
+                                      {emp.bound_device_name}
+                                      {emp.bound_device_at ? ` • ${formatAmmanDateTimeAr(emp.bound_device_at)}` : ''}
+                                    </div>
+                                  )}
+                                  {canEditSettings && (
+                                    <button
+                                      type="button"
+                                      disabled={busyKey === `reset-emp-dev-${emp.id}`}
+                                      onClick={() => handleResetEmployeeDevice(emp)}
+                                      style={{
+                                        background: '#fef2f2',
+                                        color: '#b91c1c',
+                                        border: '1px solid #fca5a5',
+                                        borderRadius: 6,
+                                        padding: '2px 7px',
+                                        fontSize: '0.68rem',
+                                        fontWeight: 700,
+                                        cursor: 'pointer'
+                                      }}
+                                    >
+                                      {busyKey === `reset-emp-dev-${emp.id}` ? '...' : '🔓 إلغاء ربط الجهاز'}
+                                    </button>
+                                  )}
                                 </div>
                               ) : (
-                                <span
-                                  style={{
-                                    display: 'inline-block',
-                                    padding: '2px 7px',
-                                    borderRadius: 999,
-                                    fontSize: '0.68rem',
-                                    fontWeight: 700,
-                                    background: '#f1f5f9',
-                                    color: '#475569',
-                                    border: '1px solid #cbd5e1'
-                                  }}
-                                >
-                                  ⏳ بانتظار التفعيل (جهاز واحد)
-                                </span>
+                                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}>
+                                  <span
+                                    style={{
+                                      display: 'inline-block',
+                                      padding: '2px 7px',
+                                      borderRadius: 999,
+                                      fontSize: '0.68rem',
+                                      fontWeight: 700,
+                                      background: '#f1f5f9',
+                                      color: '#475569',
+                                      border: '1px solid #cbd5e1'
+                                    }}
+                                  >
+                                    ⏳ بانتظار التفعيل (جهاز واحد)
+                                  </span>
+                                  {canEditSettings && (
+                                    <button
+                                      type="button"
+                                      disabled={busyKey === `reset-emp-dev-${emp.id}`}
+                                      onClick={() => handleResetEmployeeDevice(emp)}
+                                      title="إلغاء الرابط السابق وتوليد رابط جديد"
+                                      style={{
+                                        background: '#f8fafc',
+                                        color: '#475569',
+                                        border: '1px solid #cbd5e1',
+                                        borderRadius: 6,
+                                        padding: '1px 6px',
+                                        fontSize: '0.66rem',
+                                        fontWeight: 700,
+                                        cursor: 'pointer'
+                                      }}
+                                    >
+                                      {busyKey === `reset-emp-dev-${emp.id}` ? '...' : '🔄 تجديد الرابط'}
+                                    </button>
+                                  )}
+                                </div>
                               )}
                             </div>
                           </td>

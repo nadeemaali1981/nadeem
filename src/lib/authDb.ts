@@ -135,7 +135,11 @@ export function invalidateUserCache(userId?: number): void {
 }
 
 function normalizeUsername(raw: string): string {
-  return String(raw || '').trim().replace(/\s+/g, ' ').toLowerCase();
+  return String(raw || '')
+    .trim()
+    .replace(/^@+/, '')
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
 }
 
 function mapUserRow(row: any): SafeErpUser {
@@ -341,16 +345,19 @@ export async function listErpUsers(): Promise<SafeErpUser[]> {
   return res.rows.map(mapUserRow);
 }
 
-export async function createErpUser(data: {
-  username: string;
-  full_name: string;
-  password: string;
-  role?: ErpRoleKey;
-  employee_id?: number | null;
-  is_active?: boolean;
-  permissions?: any;
-  notes?: string;
-}): Promise<SafeErpUser> {
+export async function createErpUser(
+  data: {
+    username: string;
+    full_name: string;
+    password: string;
+    role?: ErpRoleKey;
+    employee_id?: number | null;
+    is_active?: boolean;
+    permissions?: any;
+    notes?: string;
+  },
+  actorRole: ErpRoleKey = 'owner'
+): Promise<SafeErpUser> {
   await ensureAuthSchema();
   const username = normalizeUsername(data.username);
   const fullName = String(data.full_name || '').trim();
@@ -362,8 +369,8 @@ export async function createErpUser(data: {
   if (!fullName) {
     throw new Error('يرجى إدخال الاسم الكامل للمستخدم');
   }
-  if (password.length < 4) {
-    throw new Error('كلمة المرور يجب أن تكون 4 أحرف أو أرقام على الأقل');
+  if (password.trim().length < 4) {
+    throw new Error('كلمة المرور يجب أن تكون 4 أحرف أو أرقام على الأقل (بدون مسافات فارغة)');
   }
 
   const dupRes = await pool.query(`SELECT id FROM erp_users WHERE LOWER(username) = $1 LIMIT 1`, [username]);
@@ -372,7 +379,16 @@ export async function createErpUser(data: {
   }
 
   const role: ErpRoleKey = VALID_ROLES.has(data.role as ErpRoleKey) ? (data.role as ErpRoleKey) : 'custom';
+  if (role === 'owner' && actorRole !== 'owner') {
+    throw new Error('⛔ لا يمكن إنشاء حساب بصلاحية المالك إلا من خلال حساب المالك نفسه');
+  }
   const permissions = normalizePermissions(data.permissions, role);
+  if (role !== 'owner' && permissions.pages.length === 0) {
+    throw new Error('يرجى اختيار صفحة واحدة على الأقل للسماح بها لهذا المستخدم');
+  }
+  if (role !== 'owner' && !permissions.all_branches && permissions.allowed_branch_ids.length === 0) {
+    throw new Error('يرجى اختيار فرع واحد على الأقل أو تفعيل خيار "جميع الفروع"');
+  }
   const employeeId = data.employee_id && Number(data.employee_id) > 0 ? Number(data.employee_id) : null;
   const isActive = data.is_active !== false;
   const notes = String(data.notes || '').trim();
@@ -408,12 +424,17 @@ export async function updateErpUser(
     permissions?: any;
     notes?: string;
   },
-  actorUserId: number
+  actorUserId: number,
+  actorRole: ErpRoleKey = 'owner'
 ): Promise<SafeErpUser> {
   await ensureAuthSchema();
   const existingRes = await pool.query(`SELECT * FROM erp_users WHERE id = $1`, [userId]);
   const existing = existingRes.rows[0];
   if (!existing) throw new Error('المستخدم غير موجود');
+
+  if (existing.role === 'owner' && actorRole !== 'owner') {
+    throw new Error('⛔ لا يمكن تعديل حساب المالك إلا من خلال حساب المالك نفسه');
+  }
 
   const nextUsername = data.username !== undefined ? normalizeUsername(data.username) : existing.username;
   if (nextUsername.length < 2) {
@@ -434,6 +455,9 @@ export async function updateErpUser(
 
   const nextRole: ErpRoleKey =
     data.role !== undefined && VALID_ROLES.has(data.role) ? data.role : (existing.role as ErpRoleKey);
+  if (nextRole === 'owner' && actorRole !== 'owner') {
+    throw new Error('⛔ لا يمكن ترقية أي حساب إلى دور المالك إلا من خلال حساب المالك نفسه');
+  }
   const nextIsActive = data.is_active !== undefined ? Boolean(data.is_active) : existing.is_active !== false;
 
   // Safeguard: never deactivate or demote the last active owner
@@ -453,6 +477,13 @@ export async function updateErpUser(
       ? normalizePermissions(data.permissions, nextRole)
       : normalizePermissions(existing.permissions_json, nextRole);
 
+  if (nextRole !== 'owner' && nextPermissions.pages.length === 0) {
+    throw new Error('يرجى اختيار صفحة واحدة على الأقل للسماح بها لهذا المستخدم');
+  }
+  if (nextRole !== 'owner' && !nextPermissions.all_branches && nextPermissions.allowed_branch_ids.length === 0) {
+    throw new Error('يرجى اختيار فرع واحد على الأقل أو تفعيل خيار "جميع الفروع"');
+  }
+
   if (Number(actorUserId) === Number(userId) && nextRole !== 'owner' && !nextPermissions.actions.can_manage_users) {
     throw new Error('لا يمكنك إزالة صلاحية إدارة المستخدمين عن حسابك الحالي');
   }
@@ -469,9 +500,9 @@ export async function updateErpUser(
   let nextIsDefaultPassword = Boolean(existing.is_default_password);
   let nextSessionVersion = Math.max(1, Number(existing.session_version || 1));
 
-  if (data.password && String(data.password).trim().length > 0) {
-    if (String(data.password).length < 4) {
-      throw new Error('كلمة المرور يجب أن تكون 4 أحرف أو أرقام على الأقل');
+  if (data.password !== undefined && String(data.password).length > 0) {
+    if (String(data.password).trim().length < 4) {
+      throw new Error('كلمة المرور يجب أن تكون 4 أحرف أو أرقام على الأقل (بدون مسافات فارغة)');
     }
     nextPasswordHash = hashPassword(String(data.password));
     nextIsDefaultPassword = false;
@@ -541,8 +572,11 @@ export async function changeOwnPassword(params: {
     throw new Error('كلمة المرور الحالية غير صحيحة');
   }
   const cleanNew = String(params.newPassword || '');
-  if (cleanNew.length < 4) {
-    throw new Error('كلمة المرور الجديدة يجب أن تكون 4 أحرف أو أرقام على الأقل');
+  if (cleanNew.trim().length < 4) {
+    throw new Error('كلمة المرور الجديدة يجب أن تكون 4 أحرف أو أرقام على الأقل (بدون مسافات فارغة)');
+  }
+  if (cleanNew === String(params.currentPassword || '')) {
+    throw new Error('يرجى اختيار كلمة مرور جديدة مختلفة عن كلمة المرور الحالية');
   }
 
   const nextVersion = Math.max(1, Number(row.session_version || 1)) + 1;
@@ -586,8 +620,8 @@ export async function changePasswordOnLogin(params: {
   if (!uname || !currentPwd) {
     return { success: false, status: 400, error: 'يرجى إدخال اسم المستخدم وكلمة المرور الحالية' };
   }
-  if (cleanNew.length < 4) {
-    return { success: false, status: 400, error: 'كلمة المرور الجديدة يجب أن تكون 4 أحرف أو أرقام على الأقل' };
+  if (cleanNew.trim().length < 4) {
+    return { success: false, status: 400, error: 'كلمة المرور الجديدة يجب أن تكون 4 أحرف أو أرقام على الأقل (بدون مسافات فارغة)' };
   }
   if (cleanNew === currentPwd) {
     return { success: false, status: 400, error: 'يرجى اختيار كلمة مرور جديدة مختلفة عن كلمة المرور الحالية' };
@@ -666,7 +700,19 @@ export async function changePasswordOnLogin(params: {
   };
 }
 
-export async function deleteErpUser(userId: number, actorUserId: number): Promise<{ success: boolean }> {
+export async function issueFreshSessionTokenForUser(userId: number, rememberMe: boolean = true): Promise<string | null> {
+  await ensureAuthSchema();
+  const res = await pool.query(`SELECT id, session_version, is_active FROM erp_users WHERE id = $1 LIMIT 1`, [userId]);
+  const row = res.rows[0];
+  if (!row || row.is_active === false) return null;
+  return signUserSessionToken(Number(row.id), Math.max(1, Number(row.session_version || 1)), rememberMe);
+}
+
+export async function deleteErpUser(
+  userId: number,
+  actorUserId: number,
+  actorRole: ErpRoleKey = 'owner'
+): Promise<{ success: boolean }> {
   await ensureAuthSchema();
   if (Number(userId) === Number(actorUserId)) {
     throw new Error('لا يمكنك حذف حسابك الذي تستخدمه حالياً');
@@ -675,6 +721,10 @@ export async function deleteErpUser(userId: number, actorUserId: number): Promis
   const res = await pool.query(`SELECT id, role FROM erp_users WHERE id = $1`, [userId]);
   const existing = res.rows[0];
   if (!existing) throw new Error('المستخدم غير موجود');
+
+  if (existing.role === 'owner' && actorRole !== 'owner') {
+    throw new Error('⛔ لا يمكن حذف حساب المالك إلا من خلال حساب المالك نفسه');
+  }
 
   if (existing.role === 'owner') {
     const ownersRes = await pool.query(

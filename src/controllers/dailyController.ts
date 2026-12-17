@@ -156,11 +156,8 @@ window.initDailyJournal = initDailyJournal;
   await loadSheet(state.date);
 };
 
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', initDailyJournal);
-} else {
-  initDailyJournal();
-}
+// Defer initialization to ErpWorkspaceShell (after loadBranchesFromServer resolves active branch)
+// to prevent firing requests with a stale branch ID on first login.
 
 function setupEventListeners() {
   const dateInput = document.getElementById('sheetDateInput');
@@ -280,9 +277,25 @@ function changeDay(delta) {
   loadSheet(state.date);
 }
 
+function getDailyEditRestrictionReason(): string | null {
+  const canPerform = (window as any).__erpCanPerformAction;
+  if (typeof canPerform !== 'function') return null;
+  if (!canPerform('can_create_edit')) {
+    return '👁️ حسابك في وضع العرض فقط — لا يمكنك تعديل أو حفظ بيانات دفتر اليومية.';
+  }
+  const todayStr = formatLocalDate(new Date());
+  if (state.date && /^\d{4}-\d{2}-\d{2}$/.test(state.date) && state.date < todayStr && !canPerform('can_edit_past_days')) {
+    return '📅 صلاحيتك مقتصرة على اليوم الحالي فقط — هذا الدفتر ليوم سابق ومقفل للعرض فقط.';
+  }
+  return null;
+}
+
 // قفل / فتح حقول الدفتر والتأكيد على التعديل
 function setSheetLockedState(locked) {
-  state.isLocked = locked;
+  const restrictionReason = getDailyEditRestrictionReason();
+  const effectiveLocked = restrictionReason ? true : Boolean(locked);
+  state.isLocked = effectiveLocked;
+  locked = effectiveLocked;
 
   // الحقول التي يتم تفعيلها أو إيقافها
   const inputsToToggle = document.querySelectorAll(
@@ -350,17 +363,19 @@ function setSheetLockedState(locked) {
   }
 
   if (locked) {
-    if (btnEditSheet) btnEditSheet.style.display = 'inline-flex';
-    if (btnBannerEdit) btnBannerEdit.style.display = 'inline-flex';
+    if (btnEditSheet) btnEditSheet.style.display = restrictionReason ? 'none' : 'inline-flex';
+    if (btnBannerEdit) btnBannerEdit.style.display = restrictionReason ? 'none' : 'inline-flex';
     if (btnSaveManual) btnSaveManual.style.display = 'none';
 
     if (banner) {
       banner.style.display = 'flex';
-      banner.style.background = '#fef3c7';
-      banner.style.color = '#92400e';
-      banner.style.border = '1px solid #fde68a';
+      banner.style.background = restrictionReason ? '#f1f5f9' : '#fef3c7';
+      banner.style.color = restrictionReason ? '#334155' : '#92400e';
+      banner.style.border = restrictionReason ? '1px solid #cbd5e1' : '1px solid #fde68a';
       if (bannerText) {
-        bannerText.innerHTML = '🔒 <b>الدفتر مقفل للعرض والحماية</b>. لتعديل أي أرقام انقر على الخانة أو زر <b>[✏️ تعديل الأرقام الآن]</b>:';
+        bannerText.innerHTML = restrictionReason
+          ? `🔒 <b>${restrictionReason}</b>`
+          : '🔒 <b>الدفتر مقفل للعرض والحماية</b>. لتعديل أي أرقام انقر على الخانة أو زر <b>[✏️ تعديل الأرقام الآن]</b>:';
       }
       if (bannerDate) {
         const dtStr = state.updatedAt ? formatDisplayDateTime(state.updatedAt) : '';
@@ -396,6 +411,12 @@ function setSheetLockedState(locked) {
 let editPromptActive = false;
 function requestEditSheet(clickedInput) {
   if (!state.isLocked || editPromptActive) return;
+  const restrictionReason = getDailyEditRestrictionReason();
+  if (restrictionReason) {
+    if (clickedInput && typeof clickedInput.blur === 'function') clickedInput.blur();
+    showToast(restrictionReason);
+    return;
+  }
   editPromptActive = true;
   try {
     const confirmed = window.confirm(
@@ -2542,6 +2563,11 @@ function markUnsaved() {
 }
 
 async function saveSheet(isManual = true) {
+  const restrictionReason = getDailyEditRestrictionReason();
+  if (restrictionReason) {
+    showToast(restrictionReason);
+    return false;
+  }
   // 1. التحقق الصارم من عدم تكرار اسم الموظف أو الرقم الوظيفي في أكثر من سطر
   const empSalesList = state.items.employee_sales || [];
   const seenEmpNamesForSave = new Set<string>();
@@ -2891,7 +2917,7 @@ async function reSeedHistoricalData() {
 
   showToast('جاري استرجاع بيانات الإكسل إلى قاعدة البيانات...');
   try {
-    const res = await fetch('/api/seed-historical');
+    const res = await fetch('/api/seed-historical', { method: 'POST' });
     const data = await res.json();
     if (data.success) {
       alert(`✅ تم استرجاع وتحميل بيانات الإكسل بنجاح!\nعدد السجلات: ${data.count || 321} يوماً\nتم تحديث المبيعات وعدد القطع المباعة.`);

@@ -107,8 +107,8 @@ export default function AuthLoginScreen({ onSuccess, expiredReason }: AuthLoginS
       setError('يرجى إدخال اسم المستخدم وكلمة المرور الحالية');
       return;
     }
-    if (newPassword.length < 4) {
-      setError('كلمة المرور الجديدة يجب أن تكون 4 أحرف أو أرقام على الأقل');
+    if (newPassword.trim().length < 4) {
+      setError('كلمة المرور الجديدة يجب أن تكون 4 أحرف أو أرقام على الأقل (بدون مسافات فارغة)');
       return;
     }
     if (newPassword !== confirmPassword) {
@@ -121,6 +121,7 @@ export default function AuthLoginScreen({ onSuccess, expiredReason }: AuthLoginS
     }
 
     setSubmitting(true);
+    let keepSubmitting = false;
     try {
       const res = await fetch('/api/auth/change-password-on-login', {
         method: 'POST',
@@ -144,6 +145,7 @@ export default function AuthLoginScreen({ onSuccess, expiredReason }: AuthLoginS
       setConfirmPassword('');
 
       if (data.loggedIn && data.user) {
+        keepSubmitting = true;
         setSuccessMessage('تم تغيير كلمة المرور بنجاح — جاري الدخول إلى البرنامج...');
         setCurrentErpUser(data.user);
         redirectTimerRef.current = window.setTimeout(() => {
@@ -159,7 +161,7 @@ export default function AuthLoginScreen({ onSuccess, expiredReason }: AuthLoginS
     } catch {
       setError('تعذر الاتصال بالخادم — يرجى المحاولة مرة أخرى');
     } finally {
-      setSubmitting(false);
+      if (!keepSubmitting) setSubmitting(false);
     }
   };
 
