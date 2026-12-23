@@ -146,6 +146,7 @@ window.initDailyJournal = initDailyJournal;
   (window as any).erpSuppliersPageNames = null;
   (window as any).erpEmployeesPageNames = null;
   (window as any).erpEmployeesPageRecords = null;
+  (window as any).erpActiveEmployeeRecords = null;
   (window as any).__fetchingSuppliers = false;
   (window as any).__fetchingEmployees = false;
 };
@@ -1729,9 +1730,58 @@ function getConfiguredEmployeeRecords() {
     if (Array.isArray(source)) {
       return source.map(r => ({
         name: String(r?.name || '').trim(),
-        employee_id: String(r?.employee_id || '').trim()
+        employee_id: String(r?.employee_id || '').trim(),
+        employment_status: String(r?.employment_status || '').trim() === 'منقطع عن العمل' ? 'منقطع عن العمل' : 'على رأس عمله'
       })).filter(r => r.name || r.employee_id);
     }
+  } catch (e) {}
+  return [];
+}
+
+// إرجاع الموظفين الذين على رأس عملهم فقط لجدول مبيعات الموظفين في دفتر اليومية
+function getActiveEmployeeRecords() {
+  try {
+    if (Array.isArray((window as any).erpActiveEmployeeRecords)) {
+      return (window as any).erpActiveEmployeeRecords
+        .map((r: any) => ({
+          name: String(r?.name || '').trim(),
+          employee_id: String(r?.employee_id || '').trim(),
+          employment_status: 'على رأس عمله'
+        }))
+        .filter((r: any) => r.name || r.employee_id);
+    }
+
+    // تحديث تلقائي من الخادم إذا لم تكن قائمة الموظفين النشطين محمّلة بالذاكرة بعد
+    if (!(window as any).__fetchingEmployees) {
+      (window as any).__fetchingEmployees = true;
+      fetch('/api/modules/employees', { cache: 'no-store' })
+        .then(r => r.ok ? r.json() : null)
+        .then(emps => {
+          (window as any).__fetchingEmployees = false;
+          if (Array.isArray(emps) && typeof (window as any).syncEmployeesPageToDailyDropdown === 'function') {
+            (window as any).syncEmployeesPageToDailyDropdown(emps);
+          }
+        })
+        .catch(() => {
+          (window as any).__fetchingEmployees = false;
+        });
+    }
+
+    const rawActive = localStorage.getItem(branchStorageKey('erp_active_employee_records_v1'));
+    if (rawActive) {
+      const parsed = JSON.parse(rawActive);
+      if (Array.isArray(parsed)) {
+        return parsed
+          .map((r: any) => ({
+            name: String(r?.name || '').trim(),
+            employee_id: String(r?.employee_id || '').trim(),
+            employment_status: 'على رأس عمله'
+          }))
+          .filter((r: any) => r.name || r.employee_id);
+      }
+    }
+
+    return getConfiguredEmployeeRecords().filter(r => r.employment_status !== 'منقطع عن العمل');
   } catch (e) {}
   return [];
 }
@@ -1751,8 +1801,8 @@ function onEmployeeSalesNameChange(idx, newName) {
       return;
     }
 
-    const records = getConfiguredEmployeeRecords();
-    const match = records.find(r => r.name === trimmedName && r.employee_id);
+    const records = getActiveEmployeeRecords();
+    const match = records.find(r => r.name === trimmedName && r.employee_id) || getConfiguredEmployeeRecords().find(r => r.name === trimmedName && r.employee_id);
     if (match) {
       const matchedId = String(match.employee_id || '').trim();
       const isIdDuplicate = matchedId && state.items.employee_sales.some((r, i) => i !== idx && String(r.col2 || '').trim() === matchedId);
@@ -1789,8 +1839,8 @@ function onEmployeeSalesIdChange(idx, newId) {
       return;
     }
 
-    const records = getConfiguredEmployeeRecords();
-    const match = records.find(r => r.employee_id === trimmedId && r.name);
+    const records = getActiveEmployeeRecords();
+    const match = records.find(r => r.employee_id === trimmedId && r.name) || getConfiguredEmployeeRecords().find(r => r.employee_id === trimmedId && r.name);
     if (match) {
       const matchedName = String(match.name || '').trim();
       const isNameDuplicate = matchedName && state.items.employee_sales.some((r, i) => i !== idx && String(r.col1 || '').trim() === matchedName);
@@ -1826,19 +1876,14 @@ function renderEmployeeSalesTable() {
     return;
   }
 
-  const records = getConfiguredEmployeeRecords();
+  // إظهار الموظفين الذين على رأس عملهم فقط في قوائم جدول مبيعات الموظفين
+  const records = getActiveEmployeeRecords();
   const namesList: string[] = [];
   const seenNames = new Set<string>();
   records.forEach(r => {
     if (r.name && !seenNames.has(r.name)) {
       seenNames.add(r.name);
       namesList.push(r.name);
-    }
-  });
-  getConfiguredEmployeeNames().forEach(n => {
-    if (n && !seenNames.has(n)) {
-      seenNames.add(n);
-      namesList.push(n);
     }
   });
 
@@ -2124,12 +2169,12 @@ window.addRow = function(categoryKey) {
       showToast('يرجى اختيار الموظف في السطر الفارغ الحالي أولاً');
       return;
     }
-    // 2. التحقق مما إذا تمت إضافة جميع الموظفين المسجلين في النظام
-    const records = getConfiguredEmployeeRecords();
+    // 2. التحقق مما إذا تمت إضافة جميع الموظفين الذين على رأس عملهم
+    const records = getActiveEmployeeRecords();
     const currentFilledCount = state.items.employee_sales.filter(r => String(r.col1 || '').trim() || String(r.col2 || '').trim()).length;
     if (records.length > 0 && currentFilledCount >= records.length) {
-      alert('⚠️ تنبيه: تمت إضافة جميع الموظفين المسجلين في النظام بالفعل، ولا يُسمح بتكرار نفس الموظف في أكثر من سطر.');
-      showToast('جميع الموظفين مضافون بالفعل');
+      alert('⚠️ تنبيه: تمت إضافة جميع الموظفين الذين على رأس عملهم بالفعل، ولا يُسمح بتكرار نفس الموظف في أكثر من سطر.');
+      showToast('جميع الموظفين على رأس عملهم مضافون بالفعل');
       return;
     }
   }

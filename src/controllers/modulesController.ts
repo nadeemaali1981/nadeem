@@ -2773,14 +2773,18 @@ function syncEmployeesPageToDailyDropdown(employeesList: any[]) {
     const records = sorted
       .map(e => ({
         name: String(e?.name || '').trim(),
-        employee_id: String(e?.employee_id || '').trim()
+        employee_id: String(e?.employee_id || '').trim(),
+        employment_status: String(e?.employment_status || '').trim() === 'منقطع عن العمل' ? 'منقطع عن العمل' : 'على رأس عمله'
       }))
       .filter(r => r.name || r.employee_id);
+    const activeRecords = records.filter(r => r.employment_status !== 'منقطع عن العمل');
     const names = records.map(r => r.name).filter(Boolean);
     (window as any).erpEmployeesPageNames = names;
     (window as any).erpEmployeesPageRecords = records;
+    (window as any).erpActiveEmployeeRecords = activeRecords;
     localStorage.setItem(branchStorageKey('erp_employees_page_names_v1'), JSON.stringify(names));
     localStorage.setItem(branchStorageKey('erp_employees_page_records_v1'), JSON.stringify(records));
+    localStorage.setItem(branchStorageKey('erp_active_employee_records_v1'), JSON.stringify(activeRecords));
     if (typeof (window as any).renderEmployeeAdvancesTable === 'function') {
       (window as any).renderEmployeeAdvancesTable();
     }
@@ -3446,6 +3450,7 @@ async function updateActiveEmployeeStatus(newStatus: string) {
     }
     renderEmployeesNavTabs(currentEmployeesList);
     applyEmployeesFilters();
+    syncEmployeesPageToDailyDropdown(currentEmployeesList);
     renderEmployeeAttendanceTable();
     recalcEmployeeLeavesSummaryUI();
     refreshMonthlyEntitlementSocialStatusUI();
@@ -3489,6 +3494,7 @@ async function updateActiveEmployeeTerminationDate(dateVal: string) {
     }
     renderEmployeesNavTabs(currentEmployeesList);
     applyEmployeesFilters();
+    syncEmployeesPageToDailyDropdown(currentEmployeesList);
     renderEmployeeAttendanceTable();
     recalcEmployeeLeavesSummaryUI();
     refreshMonthlyEntitlementSocialStatusUI();
