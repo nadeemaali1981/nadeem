@@ -610,6 +610,35 @@ app.post('/api/daily-sheet', async (c) => {
       );
     }
   }
+  const rawItemsCount = body?.sales_items_count;
+  const itemsCountStr = rawItemsCount === undefined || rawItemsCount === null ? '' : String(rawItemsCount).trim();
+  const parsedItemsCount = itemsCountStr === '' ? NaN : Number(itemsCountStr);
+  if (itemsCountStr === '' || Number.isNaN(parsedItemsCount) || !Number.isInteger(parsedItemsCount) || parsedItemsCount < 0) {
+    return c.json(
+      {
+        success: false,
+        error: '⚠️ حقل «عدد القطع المباعة» إجباري — يرجى إدخال عدد صحيح قبل حفظ اليومية'
+      },
+      400
+    );
+  }
+  const totalSalesAmount =
+    (Number(body?.sales_cash || 0) || 0) +
+    (Number(body?.sales_delivery || 0) || 0) +
+    (Number(body?.sales_visa || 0) || 0) +
+    (Number(body?.sales_ittihad || 0) || 0) +
+    (Number(body?.sales_ittihad_qr || 0) || 0) +
+    (Number(body?.sales_cliq || 0) || 0) +
+    (Number(body?.sales_other || 0) || 0);
+  if (totalSalesAmount > 0 && parsedItemsCount <= 0) {
+    return c.json(
+      {
+        success: false,
+        error: '⚠️ لا يمكن حفظ اليومية بعدد قطع (0) مع وجود مبيعات مسجلة — يرجى إدخال عدد القطع المباعة الفعلي'
+      },
+      400
+    );
+  }
   return c.json(await db.saveDailySheet(body));
 });
 

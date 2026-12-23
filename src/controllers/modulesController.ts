@@ -7588,7 +7588,7 @@ window.applyCustomFieldNames = function() {
   if (lblOther) lblOther.textContent = `🌐 ${otherName}`;
   const lblItems = document.getElementById('label_sales_items_count');
   if (lblItems) {
-    lblItems.innerHTML = `📦 ${itemsCountName}`;
+    lblItems.innerHTML = `📦 ${itemsCountName} <span style="color: #dc2626; font-weight: 900;" title="حقل إجباري">*</span>`;
   }
 
   // 2. Sales table headers

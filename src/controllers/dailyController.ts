@@ -68,7 +68,7 @@ let state = {
     ittihad_qr: 0,
     cliq: 0,
     other: 0,
-    items_count: 0
+    items_count: ''
   },
   deposits: {
     personal: 0,
@@ -463,7 +463,12 @@ async function loadSheet(dateStr) {
       ittihad_qr: data.sales_ittihad_qr || 0,
       cliq: data.sales_cliq || 0,
       other: data.sales_other || 0,
-      items_count: (data.sales_items_count !== undefined && data.sales_items_count !== null && data.sales_items_count !== '') ? data.sales_items_count : 0
+      items_count:
+        data.id && data.sales_items_count !== undefined && data.sales_items_count !== null && data.sales_items_count !== ''
+          ? data.sales_items_count
+          : Number(data.sales_items_count || 0) > 0
+            ? Number(data.sales_items_count)
+            : ''
     };
 
     state.deposits = {
@@ -2666,11 +2671,43 @@ async function saveSheet(isManual = true) {
     }
   }
 
-  // عدد القطع المباعة اختياري: إذا تُرك فارغاً يُحفظ كـ 0
-  const itemsCountInput = document.getElementById('input_sales_items_count');
+  // التحقق الإجباري من إدخال حقل «عدد القطع المباعة» قبل حفظ اليومية
+  const itemsCountInput = document.getElementById('input_sales_items_count') as HTMLInputElement | null;
   const itemsCountVal = itemsCountInput ? itemsCountInput.value.trim() : '';
-  let parsedCount = parseInt(itemsCountVal, 10);
-  if (isNaN(parsedCount) || parsedCount < 0) parsedCount = 0;
+  const parsedCount = itemsCountVal === '' ? NaN : parseInt(itemsCountVal, 10);
+
+  const highlightItemsCountError = (msg: string, toastMsg: string) => {
+    if (itemsCountInput) {
+      itemsCountInput.style.borderColor = '#ef4444';
+      itemsCountInput.style.boxShadow = '0 0 0 3px rgba(239, 68, 68, 0.28)';
+      itemsCountInput.classList.add('input-error');
+      itemsCountInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      itemsCountInput.focus();
+    }
+    const badgeEl = document.getElementById('autoSaveBadge');
+    if (badgeEl) {
+      badgeEl.textContent = toastMsg;
+      badgeEl.style.color = '#ef4444';
+    }
+    alert(msg);
+    showToast(toastMsg);
+  };
+
+  if (itemsCountVal === '' || isNaN(parsedCount) || parsedCount < 0) {
+    highlightItemsCountError(
+      '⚠️ حقل «عدد القطع المباعة» إجباري!\nيرجى إدخال عدد القطع المباعة قبل حفظ دفتر اليومية.',
+      'حقل عدد القطع المباعة إجباري'
+    );
+    return false;
+  }
+
+  if (totalSalesForCheck > 0 && parsedCount <= 0) {
+    highlightItemsCountError(
+      '⚠️ لا يمكن حفظ اليومية بعدد قطع (0) مع وجود مبيعات مسجلة!\nيرجى إدخال عدد القطع المباعة الفعلي (أكبر من صفر) قبل الحفظ.',
+      'يرجى إدخال عدد القطع المباعة الفعلي'
+    );
+    return false;
+  }
 
   // إزالة أي تمييز خطأ قديم
   if (itemsCountInput) {
@@ -2748,7 +2785,10 @@ async function saveSheet(isManual = true) {
       body: JSON.stringify(payload)
     });
 
-    if (!res.ok) throw new Error('فشل حفظ البيانات في الخادم');
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData?.error || 'فشل حفظ البيانات في الخادم');
+    }
     const savedData = await res.json();
     if (savedData && savedData.prior_undeposited_cash !== undefined) {
       state.priorUndepositedCash = Number(savedData.prior_undeposited_cash || 0);
