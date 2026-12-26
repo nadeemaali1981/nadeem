@@ -1,5 +1,34 @@
 import crypto from 'node:crypto';
 
+let persistentDbHmacSecret = '';
+
+export function setPersistentAttendanceHmacSecret(secret: string): void {
+  const clean = String(secret || '').trim();
+  if (clean.length >= 16) {
+    persistentDbHmacSecret = clean;
+  }
+}
+
+function getLegacyEnvHmacSecrets(): string[] {
+  const list: string[] = [];
+  const rawDbUrl = String(process.env.DATABASE_URL || '').trim();
+  if (rawDbUrl) {
+    list.push(crypto.createHash('sha256').update(`nadeem-qr-hmac-v2::${rawDbUrl}`).digest('hex'));
+    const sanitized = rawDbUrl.replace(/:\[([^\]]+)\]@/, ':$1@');
+    if (sanitized !== rawDbUrl) {
+      list.push(crypto.createHash('sha256').update(`nadeem-qr-hmac-v2::${sanitized}`).digest('hex'));
+    }
+  }
+  const supaUrl = String(process.env.SUPABASE_URL || '').trim();
+  if (supaUrl) {
+    list.push(crypto.createHash('sha256').update(`nadeem-qr-hmac-v2::${supaUrl}`).digest('hex'));
+  }
+  list.push(
+    crypto.createHash('sha256').update('nadeem-qr-hmac-v2::nadeem-erp-default-attendance-secret').digest('hex')
+  );
+  return list;
+}
+
 function getHmacSecret(): string {
   if (process.env.ATTENDANCE_HMAC_SECRET && process.env.ATTENDANCE_HMAC_SECRET.trim().length >= 16) {
     return process.env.ATTENDANCE_HMAC_SECRET.trim();
@@ -7,8 +36,30 @@ function getHmacSecret(): string {
   if (process.env.QR_HMAC_SECRET && process.env.QR_HMAC_SECRET.trim().length >= 16) {
     return process.env.QR_HMAC_SECRET.trim();
   }
+  if (persistentDbHmacSecret && persistentDbHmacSecret.length >= 16) {
+    return persistentDbHmacSecret;
+  }
   const seed = process.env.DATABASE_URL || process.env.SUPABASE_URL || 'nadeem-erp-default-attendance-secret';
   return crypto.createHash('sha256').update(`nadeem-qr-hmac-v2::${seed}`).digest('hex');
+}
+
+function getCandidateHmacSecrets(): string[] {
+  const set = new Set<string>();
+  const primary = getHmacSecret();
+  if (primary) set.add(primary);
+  if (persistentDbHmacSecret && persistentDbHmacSecret.length >= 16) {
+    set.add(persistentDbHmacSecret);
+  }
+  if (process.env.ATTENDANCE_HMAC_SECRET && process.env.ATTENDANCE_HMAC_SECRET.trim().length >= 16) {
+    set.add(process.env.ATTENDANCE_HMAC_SECRET.trim());
+  }
+  if (process.env.QR_HMAC_SECRET && process.env.QR_HMAC_SECRET.trim().length >= 16) {
+    set.add(process.env.QR_HMAC_SECRET.trim());
+  }
+  for (const legacy of getLegacyEnvHmacSecrets()) {
+    if (legacy) set.add(legacy);
+  }
+  return Array.from(set);
 }
 
 function toBase64Url(input: string | Buffer): string {
@@ -22,8 +73,21 @@ function fromBase64Url(input: string): string {
   return Buffer.from(str, 'base64').toString('utf8');
 }
 
+function hmacSignWith(data: string, secret: string): string {
+  return toBase64Url(crypto.createHmac('sha256', secret).update(data).digest());
+}
+
 function hmacSign(data: string): string {
-  return toBase64Url(crypto.createHmac('sha256', getHmacSecret()).update(data).digest());
+  return hmacSignWith(data, getHmacSecret());
+}
+
+function hmacVerifyAny(data: string, signature: string): boolean {
+  const candidates = getCandidateHmacSecrets();
+  for (const secret of candidates) {
+    const expected = hmacSignWith(data, secret);
+    if (safeEqual(signature, expected)) return true;
+  }
+  return false;
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -98,9 +162,8 @@ export function verifyQrToken(rawToken: string, ttlSeconds: number = 22): Verify
 
   const payloadB64 = body.slice(0, dotIdx);
   const signature = body.slice(dotIdx + 1);
-  const expectedSig = hmacSign(`SHOP2:${payloadB64}`);
 
-  if (!safeEqual(signature, expectedSig)) {
+  if (!hmacVerifyAny(`SHOP2:${payloadB64}`, signature)) {
     return { valid: false, error: 'فشل التحقق التشفيري من رمز QR (توقيع غير صالح)' };
   }
 
@@ -165,8 +228,7 @@ export function verifyDeviceSessionToken(rawToken: string): { valid: boolean; de
   }
   const payloadB64 = body.slice(0, dotIdx);
   const sig = body.slice(dotIdx + 1);
-  const expected = hmacSign(`DEV1:${payloadB64}`);
-  if (!safeEqual(sig, expected)) {
+  if (!hmacVerifyAny(`DEV1:${payloadB64}`, sig)) {
     return { valid: false, error: 'توقيع جلسة الجهاز غير صالح' };
   }
   try {
@@ -199,6 +261,27 @@ export function signEmployeeSessionToken(
   return `EMP1_${payloadB64}.${sig}`;
 }
 
+export function extractEmployeeLinkTokenString(rawInput: string): string {
+  let cleaned = String(rawInput || '')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g, '')
+    .trim();
+  if (!cleaned) return '';
+  try {
+    if (/%[0-9A-Fa-f]{2}/.test(cleaned)) {
+      cleaned = decodeURIComponent(cleaned).trim();
+    }
+  } catch {}
+  try {
+    if (/^https?:\/\//i.test(cleaned) || cleaned.startsWith('/')) {
+      const parsed = new URL(cleaned, 'http://localhost');
+      const fromParam = parsed.searchParams.get('link') || parsed.searchParams.get('token') || '';
+      if (fromParam.trim()) cleaned = fromParam.trim();
+    }
+  } catch {}
+  const match = cleaned.match(/EMP1_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
+  return match ? match[0] : cleaned;
+}
+
 export function verifyEmployeeSessionToken(rawToken: string): {
   valid: boolean;
   employeeId?: number;
@@ -206,15 +289,14 @@ export function verifyEmployeeSessionToken(rawToken: string): {
   deviceId?: string;
   error?: string;
 } {
-  const token = String(rawToken || '').trim();
+  const token = extractEmployeeLinkTokenString(rawToken);
   if (!token.startsWith('EMP1_')) return { valid: false, error: 'جلسة الموظف غير صالحة' };
   const body = token.slice('EMP1_'.length);
   const dotIdx = body.indexOf('.');
   if (dotIdx <= 0 || dotIdx === body.length - 1) return { valid: false, error: 'رمز جلسة الموظف تالف' };
   const payloadB64 = body.slice(0, dotIdx);
   const sig = body.slice(dotIdx + 1);
-  const expected = hmacSign(`EMP1:${payloadB64}`);
-  if (!safeEqual(sig, expected)) return { valid: false, error: 'توقيع جلسة الموظف غير صالح' };
+  if (!hmacVerifyAny(`EMP1:${payloadB64}`, sig)) return { valid: false, error: 'توقيع جلسة الموظف غير صالح' };
   try {
     const parsed = JSON.parse(fromBase64Url(payloadB64));
     const empId = Number(parsed?.employeeId);

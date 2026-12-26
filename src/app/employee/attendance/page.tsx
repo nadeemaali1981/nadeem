@@ -20,8 +20,20 @@ import {
 
 type ScannerAction = 'auto' | 'check_in' | 'depart_lunch' | 'return' | 'check_out';
 
+interface BoundProfile {
+  id: number;
+  branch_id: number | null;
+  branch_name: string;
+  employee_id: string;
+  name: string;
+  job_title: string;
+  has_pin?: boolean;
+}
+
 interface EmployeeUser {
   id: number;
+  branch_id?: number | null;
+  branch_name?: string;
   employee_id: string;
   name: string;
   job_title: string;
@@ -134,43 +146,178 @@ function clearEmployeeCookie() {
   writeCookie(EMP_COOKIE_NAME, '', 0);
 }
 
+const IDB_DB_NAME = 'nadeem_attendance_device_db';
+const IDB_STORE_NAME = 'kv';
+
+function isValidDeviceIdFormat(val: string): boolean {
+  return /^[A-Za-z0-9_-]{8,128}$/.test(val);
+}
+
+function readIdbDeviceId(): Promise<string> {
+  return new Promise((resolve) => {
+    try {
+      if (typeof indexedDB === 'undefined') return resolve('');
+      const req = indexedDB.open(IDB_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        try {
+          if (!req.result.objectStoreNames.contains(IDB_STORE_NAME)) {
+            req.result.createObjectStore(IDB_STORE_NAME);
+          }
+        } catch {}
+      };
+      req.onsuccess = () => {
+        try {
+          const db = req.result;
+          const tx = db.transaction(IDB_STORE_NAME, 'readonly');
+          const getReq = tx.objectStore(IDB_STORE_NAME).get(EMP_DEVICE_ID_KEY);
+          getReq.onsuccess = () => {
+            const val = String(getReq.result || '').trim();
+            db.close();
+            resolve(isValidDeviceIdFormat(val) ? val : '');
+          };
+          getReq.onerror = () => {
+            db.close();
+            resolve('');
+          };
+        } catch {
+          resolve('');
+        }
+      };
+      req.onerror = () => resolve('');
+    } catch {
+      resolve('');
+    }
+  });
+}
+
+function writeIdbDeviceId(deviceId: string): void {
+  if (!isValidDeviceIdFormat(deviceId)) return;
+  try {
+    if (typeof indexedDB === 'undefined') return;
+    const req = indexedDB.open(IDB_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      try {
+        if (!req.result.objectStoreNames.contains(IDB_STORE_NAME)) {
+          req.result.createObjectStore(IDB_STORE_NAME);
+        }
+      } catch {}
+    };
+    req.onsuccess = () => {
+      try {
+        const db = req.result;
+        const tx = db.transaction(IDB_STORE_NAME, 'readwrite');
+        tx.objectStore(IDB_STORE_NAME).put(deviceId, EMP_DEVICE_ID_KEY);
+        tx.oncomplete = () => db.close();
+        tx.onerror = () => db.close();
+      } catch {}
+    };
+  } catch {}
+}
+
+async function readExistingEmployeeDeviceId(): Promise<string> {
+  let id = '';
+  try {
+    id = (localStorage.getItem(EMP_DEVICE_ID_KEY) || '').trim();
+  } catch {}
+  if (isValidDeviceIdFormat(id)) return id;
+
+  id = readCookie(EMP_DEVICE_COOKIE_NAME).trim();
+  if (isValidDeviceIdFormat(id)) {
+    try {
+      localStorage.setItem(EMP_DEVICE_ID_KEY, id);
+    } catch {}
+    writeIdbDeviceId(id);
+    return id;
+  }
+
+  id = await readIdbDeviceId();
+  if (isValidDeviceIdFormat(id)) {
+    try {
+      localStorage.setItem(EMP_DEVICE_ID_KEY, id);
+    } catch {}
+    return id;
+  }
+  return '';
+}
+
+function generateFreshClientDeviceId(): string {
+  let randPart = '';
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      randPart = crypto.randomUUID().replace(/-/g, '').slice(0, 16).toUpperCase();
+    } else if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(8);
+      crypto.getRandomValues(bytes);
+      randPart = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+    }
+  } catch {}
+  if (!randPart) {
+    randPart = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`.toUpperCase();
+  }
+  return `EMPDEV-${randPart}`;
+}
+
 function getOrCreateEmployeeDeviceId(): string {
   let id = '';
   try {
     id = (localStorage.getItem(EMP_DEVICE_ID_KEY) || '').trim();
   } catch {}
-  if (!id) {
+  if (!isValidDeviceIdFormat(id)) {
     id = readCookie(EMP_DEVICE_COOKIE_NAME).trim();
   }
-  if (!id || !/^[A-Za-z0-9_-]{8,128}$/.test(id)) {
-    let randPart = '';
-    try {
-      if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-        randPart = crypto.randomUUID().replace(/-/g, '').slice(0, 16).toUpperCase();
-      } else if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
-        const bytes = new Uint8Array(8);
-        crypto.getRandomValues(bytes);
-        randPart = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
-      }
-    } catch {}
-    if (!randPart) {
-      randPart = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`.toUpperCase();
-    }
-    id = `EMPDEV-${randPart}`;
+  if (!isValidDeviceIdFormat(id)) {
+    id = generateFreshClientDeviceId();
   }
   try {
     localStorage.setItem(EMP_DEVICE_ID_KEY, id);
   } catch {}
-  writeCookie(EMP_DEVICE_COOKIE_NAME, id, 60 * 60 * 24 * 365);
+  writeIdbDeviceId(id);
   return id;
 }
 
 function persistEmployeeDeviceId(deviceId: string) {
-  if (!deviceId) return;
+  const clean = String(deviceId || '').trim();
+  if (!isValidDeviceIdFormat(clean)) return;
   try {
-    localStorage.setItem(EMP_DEVICE_ID_KEY, deviceId);
+    localStorage.setItem(EMP_DEVICE_ID_KEY, clean);
   } catch {}
-  writeCookie(EMP_DEVICE_COOKIE_NAME, deviceId, 60 * 60 * 24 * 365);
+  writeIdbDeviceId(clean);
+}
+
+function sanitizeIncomingLinkToken(raw: string): string {
+  let cleaned = String(raw || '')
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g, '')
+    .trim();
+  if (!cleaned) return '';
+  try {
+    if (/%[0-9A-Fa-f]{2}/.test(cleaned)) {
+      cleaned = decodeURIComponent(cleaned).trim();
+    }
+  } catch {}
+  const match = cleaned.match(/EMP1_[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/);
+  return match ? match[0] : cleaned;
+}
+
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  maxRetries = 2
+): Promise<Response> {
+  let lastErr: any = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const res = await fetch(url, { credentials: 'same-origin', ...init });
+      if (res.status !== 502 && res.status !== 503 && res.status !== 504) {
+        return res;
+      }
+      if (attempt === maxRetries) return res;
+    } catch (err) {
+      lastErr = err;
+      if (attempt === maxRetries) throw err;
+    }
+    await new Promise((r) => window.setTimeout(r, 850 * (attempt + 1)));
+  }
+  throw lastErr || new Error('Network error');
 }
 
 function isInAppWebViewBrowser(): boolean {
@@ -212,7 +359,10 @@ export default function EmployeeAttendancePage() {
   // Device-bound identity & login state (NO employee dropdown list!)
   const [checkingIdentity, setCheckingIdentity] = useState(true);
   const [boundEmployee, setBoundEmployee] = useState<EmployeeUser | null>(null);
+  const [boundProfiles, setBoundProfiles] = useState<BoundProfile[]>([]);
+  const [switchingProfileId, setSwitchingProfileId] = useState<number | null>(null);
   const [pendingInAppLinkToken, setPendingInAppLinkToken] = useState<string>('');
+  const [retryableLinkToken, setRetryableLinkToken] = useState<string>('');
   const [activatingLink, setActivatingLink] = useState(false);
   const [deviceLockError, setDeviceLockError] = useState('');
   const [empPin, setEmpPin] = useState('');
@@ -394,29 +544,47 @@ export default function EmployeeAttendancePage() {
     if (reason) setLoginError(reason);
   }, []);
 
-  const activateLinkOnThisDevice = useCallback(async (linkToken: string) => {
-    const devId = deviceIdRef.current || getOrCreateEmployeeDeviceId();
+  const activateLinkOnThisDevice = useCallback(async (rawLinkToken: string) => {
+    const linkToken = sanitizeIncomingLinkToken(rawLinkToken);
+    if (!linkToken) {
+      setDeviceLockError('رابط التفعيل غير مكتمل أو تالف — يرجى إعادة نسخ الرابط كاملاً من الإدارة.');
+      return false;
+    }
+    // Prefer an existing stored ID if present; otherwise mint one as fallback (server still prioritizes its HttpOnly cookie!)
+    const existingId = deviceIdRef.current || (await readExistingEmployeeDeviceId());
+    const devId = existingId || generateFreshClientDeviceId();
     deviceIdRef.current = devId;
     setActivatingLink(true);
     setDeviceLockError('');
     setLoginError('');
     try {
-      const linkRes = await fetch('/api/attendance/activate-link', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Employee-Device-Id': devId
+      const linkRes = await fetchWithRetry(
+        '/api/attendance/activate-link',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Employee-Device-Id': devId
+          },
+          body: JSON.stringify({ link: linkToken, deviceId: devId }),
+          cache: 'no-store'
         },
-        body: JSON.stringify({ link: linkToken, deviceId: devId }),
-        cache: 'no-store'
-      });
+        2
+      );
       const linkData = await linkRes.json().catch(() => ({}));
       if (linkRes.ok && linkData?.success && linkData?.employee) {
         const finalDevId = String(linkData.device_id || devId);
         deviceIdRef.current = finalDevId;
         persistEmployeeDeviceId(finalDevId);
         setPendingInAppLinkToken('');
+        setRetryableLinkToken('');
         setBoundEmployee(linkData.employee);
+        if (Array.isArray(linkData.bound_profiles)) {
+          setBoundProfiles(linkData.bound_profiles);
+        }
+        if (linkData.employee.branch_name) {
+          setCompanyName(String(linkData.employee.branch_name));
+        }
 
         // Clean ?link= from URL ONLY after activation succeeds
         try {
@@ -424,7 +592,6 @@ export default function EmployeeAttendancePage() {
         } catch {}
 
         if (linkData.has_pin) {
-          // Device is bound to this single employee; clear any stale token & require PIN
           clearEmployeeCookie();
           try {
             localStorage.removeItem(EMP_TOKEN_KEY);
@@ -449,18 +616,32 @@ export default function EmployeeAttendancePage() {
             localStorage.setItem('nadeem_emp_personal_link_bound', '1');
           } catch {}
           if (linkData.newly_bound) {
+            const brSuffix = linkData.employee.branch_name ? ` — فرع ${linkData.employee.branch_name}` : '';
             setFeedback({
               type: 'success',
-              text: `🔒 تم تفعيل واعتماد هذا الجهاز باسمك (${linkData.employee.name}) حصرياً — لن يعمل الرابط على أي جهاز آخر.`
+              text: `🔒 تم تفعيل واعتماد هذا الجهاز باسمك (${linkData.employee.name}${brSuffix}) حصرياً — لن يعمل الرابط على أي جهاز آخر.`
             });
           }
         }
         return true;
       } else {
         setPendingInAppLinkToken('');
-        try {
-          window.history.replaceState({}, '', '/employee/attendance');
-        } catch {}
+        const isPermanentFailure =
+          linkRes.status === 401 ||
+          linkRes.status === 403 ||
+          linkRes.status === 404 ||
+          Boolean(linkData?.device_locked) ||
+          Boolean(linkData?.link_revoked) ||
+          Boolean(linkData?.device_revoked);
+        if (isPermanentFailure) {
+          setRetryableLinkToken('');
+          try {
+            window.history.replaceState({}, '', '/employee/attendance');
+          } catch {}
+        } else {
+          // Transient server error: keep ?link= in URL and allow instant 1-tap retry!
+          setRetryableLinkToken(linkToken);
+        }
         setDeviceLockError(
           linkData?.error ||
             '⛔ تعذر تفعيل الرابط — قد يكون مفعّلاً مسبقاً على جهاز آخر معتمد أو منتهي الصلاحية.'
@@ -468,32 +649,89 @@ export default function EmployeeAttendancePage() {
         return false;
       }
     } catch {
-      setDeviceLockError('حدث خطأ في الاتصال بالخادم أثناء تفعيل الجهاز — حاول مرة أخرى');
+      // Network / cold-start error: NEVER strip ?link= from URL — let user retry immediately!
+      setRetryableLinkToken(linkToken);
+      setDeviceLockError('حدث خطأ مؤقت في الاتصال بالخادم أثناء تفعيل الجهاز — اضغط إعادة المحاولة بالأسفل');
       return false;
     } finally {
       setActivatingLink(false);
     }
   }, []);
 
+  // Switch between bound branch profiles on the SAME device (for employees working in both branches)
+  const handleSwitchBoundProfile = useCallback(async (targetEmpId: number) => {
+    if (!targetEmpId || switchingProfileId) return;
+    setSwitchingProfileId(targetEmpId);
+    setFeedback(null);
+    try {
+      const devId = deviceIdRef.current || (await readExistingEmployeeDeviceId());
+      const query = new URLSearchParams();
+      if (devId) query.set('deviceId', devId);
+      query.set('employeeId', String(targetEmpId));
+      const res = await fetchWithRetry(
+        `/api/attendance/device-identity?${query.toString()}`,
+        {
+          headers: devId ? { 'X-Employee-Device-Id': devId } : {},
+          cache: 'no-store'
+        },
+        1
+      );
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.success && data?.bound && data?.employee) {
+        if (data.device_id) {
+          deviceIdRef.current = String(data.device_id);
+          persistEmployeeDeviceId(String(data.device_id));
+        }
+        setBoundEmployee(data.employee);
+        if (Array.isArray(data.bound_profiles)) setBoundProfiles(data.bound_profiles);
+        if (data.employee.branch_name) setCompanyName(String(data.employee.branch_name));
+        justCompletedWorkDateRef.current = null;
+        if (!data.requires_pin && data.token) {
+          empTokenRef.current = data.token;
+          userRef.current = data.employee;
+          setEmpToken(data.token);
+          setUser(data.employee);
+          saveEmployeeCookie(data.token);
+          try {
+            localStorage.setItem(EMP_TOKEN_KEY, data.token);
+            localStorage.setItem(EMP_USER_KEY, JSON.stringify(data.employee));
+          } catch {}
+        } else {
+          clearEmployeeCookie();
+          empTokenRef.current = '';
+          setEmpToken('');
+          setUser(null);
+          userRef.current = null;
+        }
+      }
+    } finally {
+      setSwitchingProfileId(null);
+    }
+  }, [switchingProfileId]);
+
   // Capture direct phone-camera QR (?t= / ?qr=), activate personal link (?link=) on FIRST device only,
-  // or resolve ONLY the single employee bound to this device (NEVER list other employees!).
+  // or resolve ONLY the employee profile(s) bound to this device (NEVER list other employees!).
   useEffect(() => {
     let mounted = true;
     (async () => {
-      const devId = getOrCreateEmployeeDeviceId();
-      deviceIdRef.current = devId;
+      // Read existing stored ID WITHOUT prematurely minting a random ID (lets server HttpOnly cookie recover Safari!)
+      const existingDevId = await readExistingEmployeeDeviceId();
+      if (existingDevId) {
+        deviceIdRef.current = existingDevId;
+      }
 
       // 0. Check if employee arrived directly from native phone camera scan (/q?t=SHOP2_... or ?qr=SHOP2_...)
       let params: URLSearchParams | null = null;
       let linkToken = '';
+      let directCameraQr = '';
       try {
         params = new URLSearchParams(window.location.search);
-        const directCameraQr = (params.get('t') || params.get('qr') || '').trim();
+        directCameraQr = (params.get('t') || params.get('qr') || '').trim();
         if (directCameraQr && directCameraQr.startsWith('SHOP2_')) {
           pendingCameraQrRef.current = directCameraQr;
           if (mounted) setHasPendingCameraQr(true);
         }
-        linkToken = (params.get('link') || '').trim();
+        linkToken = sanitizeIncomingLinkToken(params.get('link') || '');
       } catch {}
 
       // 1. Personal Activation Link (?link=EMP1_...) -> Single-device activation!
@@ -508,7 +746,7 @@ export default function EmployeeAttendancePage() {
           }
         })();
         // Guard against WhatsApp/Instagram/Messenger in-app webview burning the 1-device lock accidentally
-        if (isInAppWebViewBrowser() && !existingLocalToken) {
+        if (isInAppWebViewBrowser() && !existingLocalToken && !existingDevId) {
           if (mounted) {
             setPendingInAppLinkToken(linkToken);
             setCheckingIdentity(false);
@@ -546,19 +784,41 @@ export default function EmployeeAttendancePage() {
       })();
 
       // Always verify device identity with server (/api/attendance/device-identity)
+      // Notice: Even when existingDevId is empty (e.g., iOS Safari cleared localStorage), the browser still sends
+      // the server-managed HttpOnly cookie (nadeem_emp_did_srv) and automatically heals this phone's identity!
       try {
-        const res = await fetch(`/api/attendance/device-identity?deviceId=${encodeURIComponent(devId)}`, {
-          headers: {
-            'X-Employee-Device-Id': devId,
-            ...(savedToken ? { 'X-Employee-Token': savedToken, Authorization: `Bearer ${savedToken}` } : {})
-          },
-          cache: 'no-store'
-        });
+        const identityParams = new URLSearchParams();
+        if (existingDevId) identityParams.set('deviceId', existingDevId);
+        if (directCameraQr) identityParams.set('qr', directCameraQr);
+        else if (savedUser?.id) identityParams.set('employeeId', String(savedUser.id));
+
+        const headers: Record<string, string> = {};
+        if (existingDevId) headers['X-Employee-Device-Id'] = existingDevId;
+        if (savedToken) {
+          headers['X-Employee-Token'] = savedToken;
+          headers['Authorization'] = `Bearer ${savedToken}`;
+        }
+
+        const res = await fetchWithRetry(
+          `/api/attendance/device-identity${identityParams.toString() ? `?${identityParams.toString()}` : ''}`,
+          { headers, cache: 'no-store' },
+          2
+        );
         const data = await res.json().catch(() => ({}));
 
         if (!mounted) return;
 
         if (res.ok && data?.success && data?.bound && data?.employee) {
+          if (data.device_id) {
+            deviceIdRef.current = String(data.device_id);
+            persistEmployeeDeviceId(String(data.device_id));
+          }
+          if (Array.isArray(data.bound_profiles)) {
+            setBoundProfiles(data.bound_profiles);
+          }
+          if (data.employee.branch_name) {
+            setCompanyName(String(data.employee.branch_name));
+          }
           setBoundEmployee(data.employee);
           setPersonalLinkBound(true);
           if (!data.requires_pin && data.token) {
@@ -1249,6 +1509,16 @@ export default function EmployeeAttendancePage() {
         setLoginError(data?.error || 'فشل الدخول — تأكد من رمز PIN الخاص بك');
         return;
       }
+      if (data.device_id) {
+        deviceIdRef.current = String(data.device_id);
+        persistEmployeeDeviceId(String(data.device_id));
+      }
+      if (Array.isArray(data.bound_profiles)) {
+        setBoundProfiles(data.bound_profiles);
+      }
+      if (data.employee?.branch_name) {
+        setCompanyName(String(data.employee.branch_name));
+      }
       empTokenRef.current = data.token;
       userRef.current = data.employee;
       setEmpToken(data.token);
@@ -1399,7 +1669,41 @@ export default function EmployeeAttendancePage() {
                 }}
               >
                 👤 {user.name} ({user.employee_id})
+                {user.branch_name ? ` • 🏢 ${user.branch_name}` : ''}
               </div>
+              {boundProfiles.length > 1 && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem', flexWrap: 'wrap' }}>
+                  {boundProfiles.map((prof) => {
+                    const isCurrent = Number(prof.id) === Number(user.id);
+                    return (
+                      <button
+                        key={prof.id}
+                        type="button"
+                        disabled={isCurrent || switchingProfileId === prof.id}
+                        onClick={() => handleSwitchBoundProfile(prof.id)}
+                        style={{
+                          padding: '0.26rem 0.65rem',
+                          borderRadius: 999,
+                          fontSize: '0.74rem',
+                          fontWeight: 800,
+                          cursor: isCurrent ? 'default' : 'pointer',
+                          border: isCurrent
+                            ? '1.5px solid #38bdf8'
+                            : '1px solid rgba(255,255,255,0.35)',
+                          background: isCurrent
+                            ? 'rgba(56, 189, 248, 0.25)'
+                            : 'rgba(255,255,255,0.1)',
+                          color: '#ffffff'
+                        }}
+                      >
+                        {switchingProfileId === prof.id
+                          ? '...'
+                          : `🏢 ${prof.branch_name || `فرع ${prof.branch_id}`}`}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
               <div
                 style={{
                   background: 'rgba(16, 185, 129, 0.2)',
@@ -1695,19 +1999,41 @@ export default function EmployeeAttendancePage() {
                 </h1>
 
                 {deviceLockError ? (
-                  <div
-                    style={{
-                      background: '#fef2f2',
-                      border: '1.5px solid #fca5a5',
-                      color: '#991b1b',
-                      padding: '0.9rem 1rem',
-                      borderRadius: 12,
-                      fontSize: '0.86rem',
-                      fontWeight: 700,
-                      lineHeight: 1.65
-                    }}
-                  >
-                    {deviceLockError}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                    <div
+                      style={{
+                        background: '#fef2f2',
+                        border: '1.5px solid #fca5a5',
+                        color: '#991b1b',
+                        padding: '0.9rem 1rem',
+                        borderRadius: 12,
+                        fontSize: '0.86rem',
+                        fontWeight: 700,
+                        lineHeight: 1.65
+                      }}
+                    >
+                      {deviceLockError}
+                    </div>
+                    {retryableLinkToken && (
+                      <button
+                        type="button"
+                        disabled={activatingLink}
+                        onClick={() => activateLinkOnThisDevice(retryableLinkToken)}
+                        style={{
+                          width: '100%',
+                          padding: '0.85rem',
+                          borderRadius: 12,
+                          border: 'none',
+                          background: 'linear-gradient(135deg, #2563eb, #1d4ed8)',
+                          color: '#ffffff',
+                          fontSize: '0.95rem',
+                          fontWeight: 800,
+                          cursor: activatingLink ? 'wait' : 'pointer'
+                        }}
+                      >
+                        {activatingLink ? 'جاري إعادة المحاولة...' : '🔄 إعادة محاولة تفعيل الرابط'}
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <div

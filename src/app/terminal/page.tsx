@@ -73,16 +73,17 @@ export default function TerminalQrPage() {
     [clearCanvas]
   );
 
-  const drawQrOnCanvas = useCallback(async (qrToken: string) => {
+  const drawQrOnCanvas = useCallback(async (qrToken: string, publicBaseUrl?: string) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     try {
-      // Encode as direct HTTPS URL so native iPhone/Android Camera opens & registers automatically,
-      // while still carrying the exact HMAC-SHA256 SHOP2_... token for in-app scanner too!
-      const directScanUrl =
-        typeof window !== 'undefined' && window.location?.origin
-          ? `${window.location.origin}/q?t=${encodeURIComponent(qrToken)}`
-          : qrToken;
+      // Encode as direct HTTPS URL using configured publicBaseUrl (so terminal QR & employee activation link ALWAYS share the exact same origin!)
+      const configuredOrigin = String(publicBaseUrl || '').trim().replace(/\/+$/, '');
+      const fallbackOrigin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
+      const qrOrigin = configuredOrigin || fallbackOrigin;
+      const directScanUrl = qrOrigin
+        ? `${qrOrigin}/q?t=${encodeURIComponent(qrToken)}`
+        : qrToken;
 
       await QRCode.toCanvas(canvas, directScanUrl, {
         width: 320,
@@ -145,7 +146,7 @@ export default function TerminalQrPage() {
       setQrSequence((prev) => prev + 1);
 
       // Draw directly onto HTML <canvas> (no img/dataURL copyable)
-      await drawQrOnCanvas(data.token);
+      await drawQrOnCanvas(data.token, data.publicBaseUrl);
     } catch {
       setTokenError('انقطع الاتصال بالخادم — جاري إعادة المحاولة تلقائياً...');
     } finally {

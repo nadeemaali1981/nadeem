@@ -608,14 +608,44 @@ export default function AttendanceSettingsPanel() {
     notifyToast(ok ? `تم نسخ رابط ${label}` : 'تعذر نسخ الرابط تلقائياً');
   };
 
-  const buildPersonalEmployeeUrl = (emp: EmployeeScheduleRow) => {
-    const base = resolvePublicBaseUrl();
-    if (!emp.personal_token) return `${base}/employee/attendance`;
-    return `${base}/employee/attendance?link=${encodeURIComponent(emp.personal_token)}`;
+  const buildPersonalEmployeeUrl = (emp: EmployeeScheduleRow, overrideToken?: string, overrideBase?: string) => {
+    const cleanOverrideBase = String(overrideBase || '').trim().replace(/\/+$/, '');
+    const base = cleanOverrideBase || resolvePublicBaseUrl();
+    const token = String(overrideToken || emp.personal_token || '').trim();
+    if (!token) return `${base}/employee/attendance`;
+    return `${base}/employee/attendance?link=${encodeURIComponent(token)}`;
+  };
+
+  const fetchFreshPersonalLinkForEmployee = async (emp: EmployeeScheduleRow): Promise<string> => {
+    try {
+      const res = await fetch(`/api/attendance/admin/employees/${emp.id}/personal-link`, {
+        cache: 'no-store'
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.success && data?.token) {
+        setEmployees((prev) =>
+          prev.map((row) =>
+            row.id === emp.id
+              ? {
+                  ...row,
+                  qr_link_version: Number(data.qr_link_version || row.qr_link_version || 1),
+                  is_device_bound: Boolean(data.is_device_bound),
+                  bound_device_id: data.bound_device_id || '',
+                  bound_device_name: data.bound_device_name || '',
+                  bound_device_at: data.bound_device_at || null,
+                  personal_token: String(data.token)
+                }
+              : row
+          )
+        );
+        return buildPersonalEmployeeUrl(emp, String(data.token), String(data.public_base_url || ''));
+      }
+    } catch {}
+    return buildPersonalEmployeeUrl(emp);
   };
 
   const handleCopyEmployeePhoneLink = async (emp: EmployeeScheduleRow) => {
-    const url = buildPersonalEmployeeUrl(emp);
+    const url = await fetchFreshPersonalLinkForEmployee(emp);
     const ok = await copyTextSafe(url);
     if (!ok) {
       setBanner({ type: 'error', text: 'تعذر نسخ الرابط تلقائياً — يرجى استخدام زر واتساب أو النسخ اليدوي' });
@@ -624,7 +654,7 @@ export default function AttendanceSettingsPanel() {
     notifyToast(`تم نسخ رابط هاتف الموظف (${emp.name}) بنجاح`);
     setBanner({
       type: 'success',
-      text: `تم نسخ الرابط الشخصي للموظف "${emp.name}" (${url.split('?')[0]}) — يتفعّل هذا الرابط على جهاز واحد فقط معتمد (أول جهاز يفتحه الموظف من Safari أو Chrome).`
+      text: `تم نسخ الرابط الشخصي المحدّث للموظف "${emp.name}" (${url.split('?')[0]}) — يتفعّل هذا الرابط على جهاز واحد فقط معتمد في هذا الفرع (أول جهاز يفتحه الموظف من Safari أو Chrome).`
     });
   };
 
@@ -659,8 +689,8 @@ export default function AttendanceSettingsPanel() {
     }
   };
 
-  const handleWhatsAppEmployeeLink = (emp: EmployeeScheduleRow) => {
-    const url = buildPersonalEmployeeUrl(emp);
+  const handleWhatsAppEmployeeLink = async (emp: EmployeeScheduleRow) => {
+    const url = await fetchFreshPersonalLinkForEmployee(emp);
     const digits = String(emp.phone || '').replace(/[^\d]/g, '');
     const intlPhone = digits.startsWith('07') && digits.length === 10 ? `962${digits.slice(1)}` : digits;
     const msg = `مرحباً ${emp.name}،\nهذا رابطك الشخصي لتسجيل الحضور والمغادرات والانصراف عبر مسح رمز QR من هاتفك في ${settings.shop_name}:\n${url}\n\n⚠️ مهم: افتح الرابط من متصفح الهاتف الأساسي (Safari أو Chrome) لأن الرابط يتفعّل على جهاز واحد فقط معتمد (أول جهاز يتم فتح الرابط من خلاله) وسيُظهر اسمك فقط تلقائياً عند مسح QR.`;
@@ -748,6 +778,36 @@ export default function AttendanceSettingsPanel() {
           </button>
         </div>
       </div>
+
+      {/* Alert if this branch has NO authorized QR Terminal screen yet */}
+      {!loading && activeDevicesCount === 0 && (
+        <div
+          style={{
+            background: '#fef2f2',
+            border: '1.5px solid #fca5a5',
+            borderRadius: 10,
+            padding: '0.75rem 1rem',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '0.5rem'
+          }}
+        >
+          <div style={{ fontWeight: 800, color: '#991b1b', fontSize: '0.86rem' }}>
+            ⚠️ لا توجد أي شاشة QR مفوضة لفرع ({settings.shop_name}) حالياً — لن يتمكن موظفو هذا الفرع من تسجيل الدخول عبر QR حتى يتم تفويض شاشة لهذا الفرع!
+          </div>
+          <a
+            href={terminalPathWithBranch}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="btn btn-primary btn-sm"
+            style={{ background: '#dc2626', borderColor: '#b91c1c', textDecoration: 'none' }}
+          >
+            🖥️ فتح وتفويض شاشة فرع {settings.shop_name} الآن
+          </a>
+        </div>
+      )}
 
       {/* Urgent Pending Early Check-In Alert Strip (always visible if pending > 0) */}
       {pendingEarlyCount > 0 && subTab !== 'early' && (
