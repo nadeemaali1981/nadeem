@@ -5894,9 +5894,10 @@ async function fetchActiveEmployeePersonalLink() {
   try {
     const info = await fetchActiveEmployeePersonalLink();
     if (!info) return;
+    const brLabel = info.branch_name ? ` — فرع (${info.branch_name})` : '';
     await copyTextToClipboard(
       info.fullUrl,
-      `تم نسخ رابط هاتف الموظف (${info.name}) بنجاح — أرسله له لمسح QR المحل من هاتفه`
+      `تم نسخ رابط التفعيل المستقل للموظف (${info.name}${brLabel}) بنجاح`
     );
   } catch {
     notifyToastSafe('تعذر نسخ الرابط تلقائياً');
@@ -5909,7 +5910,8 @@ async function fetchActiveEmployeePersonalLink() {
     if (!info) return;
     const digits = String(info.phone || '').replace(/[^\d]/g, '');
     const intlPhone = digits.startsWith('07') && digits.length === 10 ? ('962' + digits.slice(1)) : digits;
-    const msg = `مرحباً ${info.name}،\nهذا رابطك الشخصي لتسجيل الحضور والمغادرات والانصراف عبر مسح رمز QR من هاتفك في ${getCompanyDisplayName()}:\n${info.fullUrl}\n\n⚠️ مهم: افتح الرابط في متصفح الهاتف الأساسي (Safari أو Chrome) لأن الرابط يتفعّل على جهاز واحد فقط معتمد (أول جهاز يتم فتح الرابط منه) ويربط هاتفك باسمك تلقائياً.`;
+    const brDisplay = info.branch_name || getCompanyDisplayName();
+    const msg = `مرحباً ${info.name}،\nهذا رابط التفعيل الشخصي المستقل الخاص بك في فرع (${brDisplay}) لتسجيل الحضور والمغادرات والانصراف عبر مسح رمز QR الخاص بفرع (${brDisplay}):\n${info.fullUrl}\n\n⚠️ مهم: افتح الرابط في متصفح الهاتف الأساسي (Safari أو Chrome) لأن هذا الرابط خاص بفرع (${brDisplay}) فقط ويتفعّل على جهاز واحد معتمد.`;
     const waUrl = intlPhone
       ? `https://wa.me/${intlPhone}?text=${encodeURIComponent(msg)}`
       : `https://wa.me/?text=${encodeURIComponent(msg)}`;

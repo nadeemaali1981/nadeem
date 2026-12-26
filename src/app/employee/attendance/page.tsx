@@ -720,13 +720,15 @@ export default function EmployeeAttendancePage() {
         deviceIdRef.current = existingDevId;
       }
 
-      // 0. Check if employee arrived directly from native phone camera scan (/q?t=SHOP2_... or ?qr=SHOP2_...)
+      // 0. Check if employee arrived directly from native phone camera scan (/q?b=1&t=SHOP2_... or ?qr=SHOP2_...)
       let params: URLSearchParams | null = null;
       let linkToken = '';
       let directCameraQr = '';
+      let urlBranchId = '';
       try {
         params = new URLSearchParams(window.location.search);
         directCameraQr = (params.get('t') || params.get('qr') || '').trim();
+        urlBranchId = (params.get('b') || params.get('branch') || params.get('branchId') || '').trim();
         if (directCameraQr && directCameraQr.startsWith('SHOP2_')) {
           pendingCameraQrRef.current = directCameraQr;
           if (mounted) setHasPendingCameraQr(true);
@@ -790,7 +792,10 @@ export default function EmployeeAttendancePage() {
         const identityParams = new URLSearchParams();
         if (existingDevId) identityParams.set('deviceId', existingDevId);
         if (directCameraQr) identityParams.set('qr', directCameraQr);
-        else if (savedUser?.id) identityParams.set('employeeId', String(savedUser.id));
+        if (urlBranchId) identityParams.set('branchId', urlBranchId);
+        if (!directCameraQr && !urlBranchId && savedUser?.id) {
+          identityParams.set('employeeId', String(savedUser.id));
+        }
 
         const headers: Record<string, string> = {};
         if (existingDevId) headers['X-Employee-Device-Id'] = existingDevId;
@@ -852,6 +857,25 @@ export default function EmployeeAttendancePage() {
             setUser(null);
             userRef.current = null;
           }
+        } else if (res.ok && data?.branch_not_activated) {
+          // Device IS bound to another branch, but NOT yet activated for the scanned/requested branch!
+          // Keep device identity intact and show the clear branch-specific activation notice + switch buttons
+          if (data.device_id) {
+            deviceIdRef.current = String(data.device_id);
+            persistEmployeeDeviceId(String(data.device_id));
+          }
+          if (Array.isArray(data.bound_profiles)) {
+            setBoundProfiles(data.bound_profiles);
+          }
+          pendingCameraQrRef.current = null;
+          setHasPendingCameraQr(false);
+          setUser(null);
+          userRef.current = null;
+          setBoundEmployee(null);
+          setDeviceLockError(
+            data.error ||
+              '🔒 هذا الجهاز غير مفعّل لهذا الفرع بعد — يرجى فتح رابط تفعيل هذا الفرع المرسل من الإدارة لمرة واحدة.'
+          );
         } else {
           // Device is NOT bound to any employee (or binding was reset by admin / employee inactive)
           clearInvalidSession(data?.error || undefined);
@@ -1156,6 +1180,16 @@ export default function EmployeeAttendancePage() {
 
         if (data?.requires_pin) {
           clearPinSessionOnly(data?.error || 'يرجى إدخال رمز الدخول (PIN) الخاص بك');
+          return;
+        }
+        if (data?.branch_not_activated) {
+          // Keep current branch session intact; inform employee this QR belongs to another unactivated branch
+          setFeedback({
+            type: 'error',
+            text:
+              data?.error ||
+              '⛔ رمز QR هذا خاص بفرع آخر غير مفعّل على هذا الهاتف — يرجى مسح رمز فرعك أو تفعيل رابط الفرع الآخر من الإدارة'
+          });
           return;
         }
         if (res.status === 401 || res.status === 403 || data?.device_revoked || data?.device_locked) {
@@ -2033,6 +2067,37 @@ export default function EmployeeAttendancePage() {
                       >
                         {activatingLink ? 'جاري إعادة المحاولة...' : '🔄 إعادة محاولة تفعيل الرابط'}
                       </button>
+                    )}
+                    {boundProfiles.length > 0 && !retryableLinkToken && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
+                        <div style={{ fontSize: '0.78rem', color: '#475569', fontWeight: 700 }}>
+                          أو افتح صفحة دوامك في الفرع المفعّل على هاتفك حالياً:
+                        </div>
+                        {boundProfiles.map((prof) => (
+                          <button
+                            key={prof.id}
+                            type="button"
+                            disabled={switchingProfileId === prof.id}
+                            onClick={() => {
+                              setDeviceLockError('');
+                              handleSwitchBoundProfile(prof.id);
+                            }}
+                            style={{
+                              width: '100%',
+                              padding: '0.75rem',
+                              borderRadius: 12,
+                              border: '1.5px solid #0284c7',
+                              background: '#f0f9ff',
+                              color: '#0369a1',
+                              fontSize: '0.9rem',
+                              fontWeight: 800,
+                              cursor: 'pointer'
+                            }}
+                          >
+                            🏢 متابعة إلى فرع {prof.branch_name || `#${prof.branch_id}`} ({prof.name})
+                          </button>
+                        ))}
+                      </div>
                     )}
                   </div>
                 ) : (

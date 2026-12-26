@@ -527,6 +527,13 @@ app.post('/api/branches', async (c) => {
   try {
     const body = await c.req.json();
     const branch = await db.createBranch(body || {});
+    if (branch?.id) {
+      try {
+        await attendanceDb.provisionBranchAttendanceConfig(Number(branch.id), String(branch.name || ''));
+      } catch (e) {
+        console.warn('Branch attendance auto-provision note:', (e as any)?.message || e);
+      }
+    }
     return c.json({ success: true, branch }, 201);
   } catch (err: any) {
     return c.json({ success: false, error: err?.message || 'تعذر إنشاء الفرع' }, 400);
@@ -1469,22 +1476,52 @@ async function authenticateEmployeeRequest(c: any, body?: any) {
   const qrToken = String(body?.qrToken || body?.token || '').trim();
   const qrBranchId = qrToken ? await attendanceDb.resolveTerminalBranchFromQr(qrToken) : null;
 
-  // If scanning a QR code from a specific branch on a multi-branch phone, route directly to the bound profile of THAT branch
+  // If scanning a QR code from a specific branch on a multi-branch phone, enforce strict per-branch routing!
   if (qrBranchId && candidateDeviceIds.length > 0) {
     const branchMatch = await attendanceDb.resolveEmployeeByBoundDevice(candidateDeviceIds, {
-      preferredBranchId: qrBranchId
+      strictBranchId: qrBranchId
     });
     if (
       branchMatch.success &&
       branchMatch.bound &&
       branchMatch.employee?.id &&
-      Number(branchMatch.employee.branch_id || 0) === Number(qrBranchId) &&
-      !branchMatch.requires_pin
+      Number(branchMatch.employee.branch_id || 0) === Number(qrBranchId)
     ) {
+      if (branchMatch.requires_pin) {
+        // Verify existing token belongs specifically to THIS branch's employee before allowing
+        const verified = empToken ? verifyEmployeeSessionToken(empToken) : { valid: false as const };
+        if (verified.valid && Number(verified.employeeId) === Number(branchMatch.employee.id)) {
+          const access = await attendanceDb.verifyEmployeeDeviceAccess({
+            employeeId: verified.employeeId!,
+            tokenVersion: verified.version,
+            tokenDeviceId: verified.deviceId,
+            candidateDeviceIds
+          });
+          if (access.valid) {
+            return { valid: true as const, employeeId: verified.employeeId!, deviceId: access.boundDeviceId };
+          }
+        }
+        return {
+          valid: false as const,
+          status: 401,
+          requires_pin: true,
+          error: 'يرجى إدخال رمز الدخول (PIN) الخاص بك للمتابعة'
+        };
+      }
       return {
         valid: true as const,
         employeeId: branchMatch.employee.id,
         deviceId: branchMatch.device_id || candidateDeviceIds[0]
+      };
+    }
+    if ((branchMatch as any).branch_not_activated) {
+      return {
+        valid: false as const,
+        status: 403,
+        branch_not_activated: true,
+        target_branch_id: (branchMatch as any).target_branch_id,
+        target_branch_name: (branchMatch as any).target_branch_name,
+        error: (branchMatch as any).error
       };
     }
   }
@@ -1642,18 +1679,28 @@ app.get('/api/attendance/device-identity', async (c) => {
     }
     const qrParam = String(c.req.query('qr') || c.req.query('t') || '').trim();
     const qrBranchId = qrParam ? await attendanceDb.resolveTerminalBranchFromQr(qrParam) : null;
-    const queryBranchId = Number(c.req.query('branchId') || 0) || null;
+    const queryBranchId = Number(c.req.query('branchId') || c.req.query('branch') || c.req.query('b') || 0) || null;
     const queryEmployeeId = Number(c.req.query('employeeId') || 0) || null;
+    const strictBranchId = qrBranchId || queryBranchId || null;
 
     const res = await attendanceDb.resolveEmployeeByBoundDevice(candidateDeviceIds, {
-      preferredBranchId: qrBranchId || queryBranchId,
+      strictBranchId,
+      preferredBranchId: strictBranchId,
       preferredEmployeeId: queryEmployeeId
     });
     c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
     if (!res.success || !res.bound) {
+      if ((res as any).device_id) {
+        appendEmployeeCookies(c, String((res as any).device_id));
+      }
       return c.json({
         success: true,
         bound: false,
+        branch_not_activated: Boolean((res as any).branch_not_activated),
+        target_branch_id: (res as any).target_branch_id || undefined,
+        target_branch_name: (res as any).target_branch_name || undefined,
+        device_id: (res as any).device_id || undefined,
+        bound_profiles: (res as any).bound_profiles || undefined,
         device_revoked: Boolean((res as any).device_revoked),
         error: (res as any).error || undefined
       });
@@ -1717,6 +1764,7 @@ async function handlePersonalLinkActivation(c: any, linkToken: string, bodyDevic
   const res = await attendanceDb.activateEmployeePersonalLink({
     employeeId: verified.employeeId,
     tokenVersion: verified.version || 1,
+    tokenBranchId: verified.branchId,
     deviceId: primaryDeviceId,
     candidateDeviceIds: candidateDeviceIds.length > 0 ? candidateDeviceIds : [primaryDeviceId],
     userAgent: c.req.header('user-agent') || '',

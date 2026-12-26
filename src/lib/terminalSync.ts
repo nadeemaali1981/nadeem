@@ -8,6 +8,22 @@ export const TERMINAL_SESSION_TOKEN_KEY = 'nadeem_terminal_session_token';
 export const TERMINAL_DEVICE_ID_KEY = 'nadeem_terminal_device_id';
 export const TERMINAL_DEVICE_NAME_KEY = 'nadeem_terminal_device_name';
 
+export function getBranchTerminalStorageKeys(branchId: number | string) {
+  const cleanId = String(branchId || '').trim();
+  if (!cleanId) {
+    return {
+      sessionTokenKey: TERMINAL_SESSION_TOKEN_KEY,
+      deviceIdKey: TERMINAL_DEVICE_ID_KEY,
+      deviceNameKey: TERMINAL_DEVICE_NAME_KEY
+    };
+  }
+  return {
+    sessionTokenKey: `${TERMINAL_SESSION_TOKEN_KEY}:branch:${cleanId}`,
+    deviceIdKey: `${TERMINAL_DEVICE_ID_KEY}:branch:${cleanId}`,
+    deviceNameKey: `${TERMINAL_DEVICE_NAME_KEY}:branch:${cleanId}`
+  };
+}
+
 export interface TerminalRevocationPayload {
   type: 'REVOKED' | 'DELETED' | 'REVOKE_ALL';
   deviceId?: string;

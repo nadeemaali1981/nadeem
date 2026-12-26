@@ -11,6 +11,7 @@ import {
   isSuggestedOrDefaultArrival
 } from './ammanTime';
 import {
+  extractQrBranchHint,
   generateDeviceId,
   parseUserAgentDetails,
   safeVerifyPin,
@@ -63,6 +64,65 @@ function isEmployeeTerminated(status: any): boolean {
 }
 
 let attendanceSchemaPromise: Promise<void> | null = null;
+const branchQrSaltCache = new Map<number, string>();
+
+export async function getOrCreateBranchQrSalt(branchId: number): Promise<string> {
+  const bid = Number(branchId || 0);
+  if (bid <= 0) return '';
+  const cached = branchQrSaltCache.get(bid);
+  if (cached) return cached;
+  const key = `attendance_branch_qr_salt:branch:${bid}`;
+  const generated = crypto.randomBytes(16).toString('hex');
+  await pool.query(
+    `INSERT INTO app_settings (setting_key, setting_value, updated_at)
+     VALUES ($1, $2, CURRENT_TIMESTAMP)
+     ON CONFLICT (setting_key) DO NOTHING`,
+    [key, generated]
+  );
+  const res = await pool.query(`SELECT setting_value FROM app_settings WHERE setting_key = $1`, [key]);
+  const salt = String(res.rows[0]?.setting_value || generated).trim();
+  if (salt) branchQrSaltCache.set(bid, salt);
+  return salt;
+}
+
+export async function provisionBranchAttendanceConfig(branchId: number, branchName?: string): Promise<void> {
+  await ensureAttendanceSchema();
+  const bid = Number(branchId || 0);
+  if (bid <= 0) return;
+
+  // 1. Guarantee this branch has its own unique cryptographic QR salt
+  await getOrCreateBranchQrSalt(bid);
+
+  // 2. Ensure this branch has its own independent attendance_qr_settings:branch:<id> row
+  const brKey = `attendance_qr_settings:branch:${bid}`;
+  const existing = await pool.query(`SELECT setting_value FROM app_settings WHERE setting_key = $1`, [brKey]);
+  if (!existing.rows[0]) {
+    const defBranchId = await getDefaultBranchId();
+    const defSettings = bid !== defBranchId ? await getAttendanceSettings(defBranchId) : DEFAULT_ATTENDANCE_SETTINGS;
+    let resolvedName = String(branchName || '').trim();
+    if (!resolvedName) {
+      const brRes = await pool.query(`SELECT name FROM branches WHERE id = $1`, [bid]);
+      resolvedName = String(brRes.rows[0]?.name || DEFAULT_ATTENDANCE_SETTINGS.shop_name).trim();
+    }
+    const seeded: AttendanceSettings = {
+      terminal_pin: defSettings.terminal_pin || '1234',
+      qr_refresh_seconds: 8,
+      qr_token_ttl_seconds: 22,
+      lunch_free_minutes: Number(defSettings.lunch_free_minutes ?? 30),
+      early_checkin_grace_minutes: Number(defSettings.early_checkin_grace_minutes ?? 0),
+      require_qr_for_lunch_depart: defSettings.require_qr_for_lunch_depart !== false,
+      auto_sync_to_erp_attendance: defSettings.auto_sync_to_erp_attendance !== false,
+      shop_name: resolvedName || DEFAULT_ATTENDANCE_SETTINGS.shop_name,
+      public_base_url: normalizePublicBaseUrl(defSettings.public_base_url)
+    };
+    await pool.query(
+      `INSERT INTO app_settings (setting_key, setting_value, updated_at)
+       VALUES ($1, $2, CURRENT_TIMESTAMP)
+       ON CONFLICT (setting_key) DO NOTHING`,
+      [brKey, JSON.stringify(seeded)]
+    );
+  }
+}
 
 function normalizeLunchBreakAllowed(val: any): boolean {
   if (val === false || val === 0 || val === '0' || val === 'false') return false;
@@ -210,6 +270,12 @@ export async function ensureAttendanceSchema(): Promise<void> {
     );
     if (masterSecretRes.rows[0]?.setting_value) {
       setPersistentAttendanceHmacSecret(String(masterSecretRes.rows[0].setting_value));
+    }
+
+    // Ensure every active branch has its own unique cryptographic QR salt (current & future branches)
+    const allBranchesForSalts = await pool.query(`SELECT id FROM branches ORDER BY id ASC`);
+    for (const br of allBranchesForSalts.rows || []) {
+      await getOrCreateBranchQrSalt(Number(br.id));
     }
 
     // One-time repair: fix invalid qr_refresh_seconds (> ttl - 4, e.g. 30s vs 22s) and seed missing branch QR settings
@@ -503,34 +569,50 @@ export async function authorizeTerminalDevice(params: {
   }
 
   const parsedUa = parseUserAgentDetails(params.userAgent);
-  const deviceId =
-    params.deviceId && /^TRM-[A-Z0-9-]+$/i.test(params.deviceId.trim())
-      ? params.deviceId.trim()
-      : generateDeviceId();
+  let deviceId = '';
+  const requestedDeviceId = String(params.deviceId || '').trim();
+  if (requestedDeviceId && /^TRM-[A-Z0-9-]+$/i.test(requestedDeviceId)) {
+    // NEVER hijack a terminal device belonging to a DIFFERENT branch!
+    const existingDevRes = await pool.query(
+      `SELECT branch_id FROM terminal_devices WHERE device_id = $1 LIMIT 1`,
+      [requestedDeviceId]
+    );
+    const existingBranchId = Number(existingDevRes.rows[0]?.branch_id || 0);
+    if (!existingDevRes.rows[0] || existingBranchId === branchId) {
+      deviceId = requestedDeviceId;
+    }
+  }
+  if (!deviceId) {
+    deviceId = generateDeviceId(branchId);
+  }
   const deviceName = String(params.deviceName || '').trim() || parsedUa.summary;
 
-  const res = await pool.query(
-    `INSERT INTO terminal_devices (
-      branch_id, device_id, device_name, browser_info, os_info, user_agent, ip_address,
-      status, authorized_at, last_activity_at, revoked_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', NOW(), NOW(), NULL)
-    ON CONFLICT (device_id) DO UPDATE SET
-      branch_id = EXCLUDED.branch_id,
-      device_name = EXCLUDED.device_name,
-      browser_info = EXCLUDED.browser_info,
-      os_info = EXCLUDED.os_info,
-      user_agent = EXCLUDED.user_agent,
-      ip_address = EXCLUDED.ip_address,
-      status = 'active',
-      authorized_at = NOW(),
-      last_activity_at = NOW(),
-      revoked_at = NULL
-    RETURNING *`,
-    [branchId, deviceId, deviceName, parsedUa.browser, parsedUa.os, params.userAgent.slice(0, 400), params.ipAddress]
-  );
+  const [res, brInfoRes] = await Promise.all([
+    pool.query(
+      `INSERT INTO terminal_devices (
+        branch_id, device_id, device_name, browser_info, os_info, user_agent, ip_address,
+        status, authorized_at, last_activity_at, revoked_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', NOW(), NOW(), NULL)
+      ON CONFLICT (device_id) DO UPDATE SET
+        branch_id = EXCLUDED.branch_id,
+        device_name = EXCLUDED.device_name,
+        browser_info = EXCLUDED.browser_info,
+        os_info = EXCLUDED.os_info,
+        user_agent = EXCLUDED.user_agent,
+        ip_address = EXCLUDED.ip_address,
+        status = 'active',
+        authorized_at = NOW(),
+        last_activity_at = NOW(),
+        revoked_at = NULL
+      RETURNING *`,
+      [branchId, deviceId, deviceName, parsedUa.browser, parsedUa.os, params.userAgent.slice(0, 400), params.ipAddress]
+    ),
+    pool.query(`SELECT id, code, name FROM branches WHERE id = $1 LIMIT 1`, [branchId])
+  ]);
 
   const device = res.rows[0];
-  const deviceSessionToken = signDeviceSessionToken(device.device_id);
+  const brInfo = brInfoRes.rows[0] || { id: branchId, code: '', name: settings.shop_name };
+  const deviceSessionToken = signDeviceSessionToken(device.device_id, branchId);
 
   return {
     success: true,
@@ -538,10 +620,12 @@ export async function authorizeTerminalDevice(params: {
     deviceSessionToken,
     device,
     branch_id: branchId,
+    branch_code: String(brInfo.code || ''),
+    branch_name: String(brInfo.name || settings.shop_name),
     settings: {
       qr_refresh_seconds: settings.qr_refresh_seconds,
       qr_token_ttl_seconds: settings.qr_token_ttl_seconds,
-      shop_name: settings.shop_name
+      shop_name: String(brInfo.name || settings.shop_name)
     }
   };
 }
@@ -562,7 +646,10 @@ export async function issueTerminalQrToken(params: {
   }
 
   const devRes = await pool.query(
-    `SELECT * FROM terminal_devices WHERE device_id = $1`,
+    `SELECT td.*, COALESCE(b.name, '') AS branch_name, COALESCE(b.code, '') AS branch_code
+     FROM terminal_devices td
+     LEFT JOIN branches b ON b.id = td.branch_id
+     WHERE td.device_id = $1`,
     [verified.deviceId]
   );
   const device = devRes.rows[0];
@@ -575,14 +662,27 @@ export async function issueTerminalQrToken(params: {
     };
   }
 
+  const devBranchId = await resolveBranchId(device.branch_id ?? null);
+  if (verified.branchId && Number(verified.branchId) !== devBranchId) {
+    return {
+      success: false,
+      status: 401,
+      revoked: true,
+      error: 'جلسة الشاشة لا تطابق هذا الفرع — يرجى إعادة تفويض الشاشة'
+    };
+  }
+
   await pool.query(
     `UPDATE terminal_devices SET last_activity_at = NOW(), ip_address = COALESCE(NULLIF($2, ''), ip_address) WHERE id = $1`,
     [device.id, params.ipAddress]
   );
 
-  const devBranchId = await resolveBranchId(device.branch_id ?? null);
-  const settings = await getAttendanceSettings(devBranchId);
-  const signed = signQrToken(device.device_id);
+  const [settings, branchSalt] = await Promise.all([
+    getAttendanceSettings(devBranchId),
+    getOrCreateBranchQrSalt(devBranchId)
+  ]);
+  const signed = signQrToken(device.device_id, Date.now(), devBranchId, branchSalt);
+  const branchName = String(device.branch_name || settings.shop_name || '').trim();
 
   return {
     success: true,
@@ -593,6 +693,8 @@ export async function issueTerminalQrToken(params: {
     expiresInSeconds: settings.qr_token_ttl_seconds,
     serverTime: Date.now(),
     branchId: devBranchId,
+    branchName,
+    branchCode: String(device.branch_code || ''),
     device: {
       id: device.id,
       branch_id: devBranchId,
@@ -600,7 +702,7 @@ export async function issueTerminalQrToken(params: {
       device_name: device.device_name,
       status: device.status
     },
-    shopName: settings.shop_name,
+    shopName: branchName || settings.shop_name,
     publicBaseUrl: settings.public_base_url || ''
   };
 }
@@ -652,20 +754,24 @@ export async function resolveTerminalBranchFromQr(qrToken: string): Promise<numb
   await ensureAttendanceSchema();
   const raw = String(qrToken || '').trim();
   if (!raw) return null;
-  // Verify signature first (generous TTL=120s just for branch routing; actual check-in still enforces strict 20-25s TTL!)
-  const check = verifyQrToken(raw, 25);
-  let deviceId = check.deviceId || '';
-  if (!deviceId) {
-    // Even if expired, inspect SHOP2_ payload to route to the terminal's branch cleanly
-    const match = raw.match(/SHOP2_([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+/);
-    if (match?.[1]) {
-      try {
-        let b64 = match[1].replace(/-/g, '+').replace(/_/g, '/');
-        while (b64.length % 4 !== 0) b64 += '=';
-        const parsed = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
-        if (parsed?.did) deviceId = String(parsed.did).trim();
-      } catch {}
-    }
+
+  // 1. Check embedded cryptographic branchId (bid) or URL ?b= hint first
+  const hintedBranch = extractQrBranchHint(raw);
+  if (hintedBranch && hintedBranch > 0) {
+    return hintedBranch;
+  }
+
+  // 2. Fallback: inspect terminal_devices by payload did
+  let deviceId = '';
+  const match = raw.match(/SHOP2_([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+/);
+  if (match?.[1]) {
+    try {
+      let b64 = match[1].replace(/-/g, '+').replace(/_/g, '/');
+      while (b64.length % 4 !== 0) b64 += '=';
+      const parsed = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
+      if (parsed?.bid && Number(parsed.bid) > 0) return Number(parsed.bid);
+      if (parsed?.did) deviceId = String(parsed.did).trim();
+    } catch {}
   }
   if (!deviceId) return null;
   const devRes = await pool.query(
@@ -677,19 +783,40 @@ export async function resolveTerminalBranchFromQr(qrToken: string): Promise<numb
 }
 
 // ------------------------------------------------------------------
-// QR Verification against Cryptographic Signature + Active Device
+// QR Verification against Per-Branch Cryptographic Signature + Active Device
 // ------------------------------------------------------------------
 async function verifyAndValidateQr(qrToken: string, expectedBranchId?: number | null) {
-  const probeSettings = await getAttendanceSettings(expectedBranchId ?? null);
-  const check = verifyQrToken(qrToken, probeSettings.qr_token_ttl_seconds);
+  const expBranchId = expectedBranchId ? Number(expectedBranchId) : null;
+  const [probeSettings, expectedBranchSalt] = await Promise.all([
+    getAttendanceSettings(expBranchId),
+    expBranchId ? getOrCreateBranchQrSalt(expBranchId) : Promise.resolve('')
+  ]);
+  const check = verifyQrToken(qrToken, probeSettings.qr_token_ttl_seconds, expBranchId, expectedBranchSalt);
   if (!check.valid) {
+    if (check.branchMismatch && check.qrBranchId && expBranchId) {
+      const namesRes = await pool.query(
+        `SELECT id, name FROM branches WHERE id = ANY($1::int[])`,
+        [[check.qrBranchId, expBranchId]]
+      );
+      const nameMap = new Map(namesRes.rows.map((r: any) => [Number(r.id), String(r.name)]));
+      const qrBrName = nameMap.get(check.qrBranchId) || `فرع #${check.qrBranchId}`;
+      const empBrName = nameMap.get(expBranchId) || `فرع #${expBranchId}`;
+      return {
+        valid: false as const,
+        error: `⛔ رمز QR هذا خاص بشاشة فرع (${qrBrName}) ولا يعمل لموظفي فرع (${empBrName})! يرجى مسح رمز QR الخاص بشاشة فرعك.`,
+        expired: false
+      };
+    }
     return { valid: false as const, error: check.error || 'رمز QR غير صالح', expired: Boolean(check.expired) };
   }
 
-  let terminalBranchId: number | null = expectedBranchId ?? null;
+  let terminalBranchId: number | null = expBranchId ?? (check.qrBranchId || null);
   if (check.deviceId) {
     const devRes = await pool.query(
-      `SELECT status, branch_id FROM terminal_devices WHERE device_id = $1`,
+      `SELECT td.status, td.branch_id, COALESCE(b.name, '') AS branch_name
+       FROM terminal_devices td
+       LEFT JOIN branches b ON b.id = td.branch_id
+       WHERE td.device_id = $1`,
       [check.deviceId]
     );
     const dev = devRes.rows[0];
@@ -698,10 +825,13 @@ async function verifyAndValidateQr(qrToken: string, expectedBranchId?: number | 
     }
     if (dev.branch_id) {
       terminalBranchId = Number(dev.branch_id);
-      if (expectedBranchId && Number(dev.branch_id) !== Number(expectedBranchId)) {
+      if (expBranchId && Number(dev.branch_id) !== expBranchId) {
+        const empBrRes = await pool.query(`SELECT name FROM branches WHERE id = $1 LIMIT 1`, [expBranchId]);
+        const qrBrName = String(dev.branch_name || `فرع #${dev.branch_id}`);
+        const empBrName = String(empBrRes.rows[0]?.name || `فرع #${expBranchId}`);
         return {
           valid: false as const,
-          error: '⛔ رمز QR هذا خاص بشاشة فرع آخر غير الفرع التابع له الموظف!',
+          error: `⛔ رمز QR هذا خاص بشاشة فرع (${qrBrName}) ولا يعمل لموظفي فرع (${empBrName})! يرجى مسح رمز QR الخاص بشاشة فرعك.`,
           expired: false
         };
       }
@@ -1114,23 +1244,27 @@ export async function syncEmployeeQrLogsToErp(employeeId: number) {
 export async function getEmployeePersonalLinkInfo(employeeId: number) {
   await ensureAttendanceSchema();
   const res = await pool.query(
-    `SELECT id, branch_id, employee_id, name, job_title, phone,
-            COALESCE(employment_status, 'على رأس عمله') AS employment_status,
-            COALESCE(qr_link_version, 1) AS qr_link_version,
-            COALESCE(bound_device_id, '') AS bound_device_id,
-            COALESCE(bound_device_name, '') AS bound_device_name,
-            bound_device_at
-     FROM employees WHERE id = $1`,
+    `SELECT e.id, e.branch_id, COALESCE(b.name, '') AS branch_name, e.employee_id, e.name, e.job_title, e.phone,
+            COALESCE(e.employment_status, 'على رأس عمله') AS employment_status,
+            COALESCE(e.qr_link_version, 1) AS qr_link_version,
+            COALESCE(e.bound_device_id, '') AS bound_device_id,
+            COALESCE(e.bound_device_name, '') AS bound_device_name,
+            e.bound_device_at
+     FROM employees e
+     LEFT JOIN branches b ON b.id = e.branch_id
+     WHERE e.id = $1`,
     [employeeId]
   );
   const emp = res.rows[0];
   if (!emp) return null;
-  const settings = await getAttendanceSettings(emp.branch_id ?? null);
+  const empBranchId = await resolveBranchId(emp.branch_id ?? null);
+  const settings = await getAttendanceSettings(empBranchId);
   const linkVersion = Math.max(1, Number(emp.qr_link_version || 1));
-  const token = signEmployeeSessionToken(emp.id, linkVersion);
+  const token = signEmployeeSessionToken(emp.id, linkVersion, '', empBranchId);
   return {
     id: emp.id,
-    branch_id: emp.branch_id ? Number(emp.branch_id) : null,
+    branch_id: empBranchId,
+    branch_name: String(emp.branch_name || settings.shop_name || ''),
     employee_id: emp.employee_id,
     name: emp.name,
     job_title: emp.job_title,
@@ -1143,7 +1277,7 @@ export async function getEmployeePersonalLinkInfo(employeeId: number) {
     is_device_bound: Boolean(String(emp.bound_device_id || '').trim()),
     public_base_url: settings.public_base_url || '',
     token,
-    path: `/employee/attendance?link=${encodeURIComponent(token)}`
+    path: `/employee/attendance?branch=${empBranchId}&link=${encodeURIComponent(token)}`
   };
 }
 
@@ -1195,6 +1329,7 @@ async function listBoundProfilesForDeviceIds(deviceIds: string[], dbClient: any 
 export async function activateEmployeePersonalLink(params: {
   employeeId: number;
   tokenVersion: number;
+  tokenBranchId?: number;
   deviceId: string;
   candidateDeviceIds?: string[];
   userAgent: string;
@@ -1264,6 +1399,15 @@ export async function activateEmployeePersonalLink(params: {
     }
 
     const empBranchId = await resolveBranchId(emp.branch_id ?? null);
+    if (params.tokenBranchId && Number(params.tokenBranchId) !== empBranchId) {
+      await client.query('ROLLBACK');
+      return {
+        success: false,
+        status: 401,
+        link_revoked: true,
+        error: '⛔ رابط التفعيل هذا خاص بفرع آخر ولا يطابق فرع الموظف الحالي — يرجى طلب الرابط الصحيح من الإدارة'
+      };
+    }
     const existingBoundId = String(emp.bound_device_id || '').trim();
     let finalDeviceId = candidates[0];
     let newlyBound = false;
@@ -1340,7 +1484,7 @@ export async function activateEmployeePersonalLink(params: {
     const settings = await getAttendanceSettings(empBranchId);
     const hasPin = Boolean(String(emp.attendance_pin || '').trim());
     // SECURITY: Do NOT issue an active session token before PIN verification when employee has a PIN!
-    const boundToken = hasPin ? '' : signEmployeeSessionToken(emp.id, currentVersion, finalDeviceId);
+    const boundToken = hasPin ? '' : signEmployeeSessionToken(emp.id, currentVersion, finalDeviceId, empBranchId);
     const lunchPolicy = resolveEmployeeLunchPolicy(emp, settings.lunch_free_minutes);
     const boundProfiles = allBoundRows
       .filter((r: any) => !isEmployeeTerminated(r.employment_status))
@@ -1390,7 +1534,7 @@ export async function activateEmployeePersonalLink(params: {
 
 export async function resolveEmployeeByBoundDevice(
   deviceIdOrIds: string | string[],
-  options?: { preferredBranchId?: number | null; preferredEmployeeId?: number | null }
+  options?: { preferredBranchId?: number | null; preferredEmployeeId?: number | null; strictBranchId?: number | null }
 ) {
   await ensureAttendanceSchema();
   const candidates = normalizeCandidateDeviceIds(deviceIdOrIds);
@@ -1413,13 +1557,46 @@ export async function resolveEmployeeByBoundDevice(
     };
   }
 
+  const boundProfiles = activeRows.map((r: any) => ({
+    id: r.id,
+    branch_id: r.branch_id ? Number(r.branch_id) : null,
+    branch_name: String(r.branch_name || ''),
+    employee_id: r.employee_id,
+    name: r.name,
+    job_title: r.job_title,
+    has_pin: Boolean(String(r.attendance_pin || '').trim())
+  }));
+
+  const strictBranchId = Number(options?.strictBranchId || 0);
   const prefEmpId = Number(options?.preferredEmployeeId || 0);
   const prefBranchId = Number(options?.preferredBranchId || 0);
 
-  let emp =
-    (prefEmpId > 0 ? activeRows.find((r: any) => Number(r.id) === prefEmpId) : null) ||
-    (prefBranchId > 0 ? activeRows.find((r: any) => Number(r.branch_id || 0) === prefBranchId) : null) ||
-    null;
+  let emp: any = null;
+  if (strictBranchId > 0) {
+    emp = activeRows.find((r: any) => Number(r.branch_id || 0) === strictBranchId) || null;
+    if (!emp) {
+      const targetBrRes = await pool.query(`SELECT name FROM branches WHERE id = $1 LIMIT 1`, [strictBranchId]);
+      const targetBranchName = String(targetBrRes.rows[0]?.name || `فرع #${strictBranchId}`);
+      const boundBranchNames = Array.from(
+        new Set(boundProfiles.map((p: any) => p.branch_name || `فرع #${p.branch_id}`))
+      ).join('، ');
+      return {
+        success: true,
+        bound: false,
+        branch_not_activated: true,
+        target_branch_id: strictBranchId,
+        target_branch_name: targetBranchName,
+        device_id: String(activeRows[0].bound_device_id || candidates[0]).trim(),
+        bound_profiles: boundProfiles,
+        error: `🔒 جهازك مفعّل لفرع (${boundBranchNames}) فقط، وغير مفعّل لفرع (${targetBranchName}) بعد — كل فرع له رابط تفعيل مستقل. يرجى فتح رابط تفعيل فرع (${targetBranchName}) المرسل من الإدارة لمرة واحدة.`
+      };
+    }
+  } else {
+    emp =
+      (prefEmpId > 0 ? activeRows.find((r: any) => Number(r.id) === prefEmpId) : null) ||
+      (prefBranchId > 0 ? activeRows.find((r: any) => Number(r.branch_id || 0) === prefBranchId) : null) ||
+      null;
+  }
 
   // If bound to multiple branches and no explicit preference was provided, prefer the profile with an open shift!
   if (!emp && activeRows.length > 1) {
@@ -1444,17 +1621,8 @@ export async function resolveEmployeeByBoundDevice(
   const settings = await getAttendanceSettings(empBranchId);
   const hasPin = Boolean(String(emp.attendance_pin || '').trim());
   const currentVersion = Math.max(1, Number(emp.qr_link_version || 1));
-  const token = hasPin ? '' : signEmployeeSessionToken(emp.id, currentVersion, canonicalDeviceId);
+  const token = hasPin ? '' : signEmployeeSessionToken(emp.id, currentVersion, canonicalDeviceId, empBranchId);
   const lunchPolicy = resolveEmployeeLunchPolicy(emp, settings.lunch_free_minutes);
-  const boundProfiles = activeRows.map((r: any) => ({
-    id: r.id,
-    branch_id: r.branch_id ? Number(r.branch_id) : null,
-    branch_name: String(r.branch_name || ''),
-    employee_id: r.employee_id,
-    name: r.name,
-    job_title: r.job_title,
-    has_pin: Boolean(String(r.attendance_pin || '').trim())
-  }));
 
   return {
     success: true,
@@ -1561,26 +1729,28 @@ export async function resetEmployeeBoundDevice(employeeId: number) {
          bound_device_ip = '',
          qr_link_version = COALESCE(qr_link_version, 1) + 1
      WHERE id = $1
-     RETURNING id, employee_id, name, job_title, phone, qr_link_version`,
+     RETURNING id, branch_id, employee_id, name, job_title, phone, qr_link_version`,
     [employeeId]
   );
   const emp = res.rows[0];
   if (!emp) {
     return { success: false, status: 404, error: 'الموظف غير موجود' };
   }
+  const empBranchId = await resolveBranchId(emp.branch_id ?? null);
   const newVersion = Math.max(1, Number(emp.qr_link_version || 1));
-  const token = signEmployeeSessionToken(emp.id, newVersion);
+  const token = signEmployeeSessionToken(emp.id, newVersion, '', empBranchId);
   return {
     success: true,
     status: 200,
-    message: `تم إلغاء ربط الجهاز القديم للموظف "${emp.name}" وتوليد رابط تفعيل جديد لجهاز واحد معتمد`,
+    message: `تم إلغاء ربط الجهاز القديم للموظف "${emp.name}" في هذا الفرع فقط وتوليد رابط تفعيل جديد لجهاز واحد معتمد`,
     employee: {
       id: emp.id,
+      branch_id: empBranchId,
       employee_id: emp.employee_id,
       name: emp.name,
       qr_link_version: newVersion,
       personal_token: token,
-      path: `/employee/attendance?link=${encodeURIComponent(token)}`
+      path: `/employee/attendance?branch=${empBranchId}&link=${encodeURIComponent(token)}`
     }
   };
 }
@@ -1712,7 +1882,7 @@ export async function loginAttendanceEmployee(
   const empBranchId = await resolveBranchId(emp.branch_id ?? null);
   const settings = await getAttendanceSettings(empBranchId);
   const currentVersion = Math.max(1, Number(emp.qr_link_version || 1));
-  const token = signEmployeeSessionToken(emp.id, currentVersion, boundId);
+  const token = signEmployeeSessionToken(emp.id, currentVersion, boundId, empBranchId);
   const lunchPolicy = resolveEmployeeLunchPolicy(emp, settings.lunch_free_minutes);
   const allBoundRows = await listBoundProfilesForDeviceIds([boundId]);
   const boundProfiles = allBoundRows
@@ -2787,7 +2957,7 @@ export async function getAttendanceAdminOverview(explicitBranchId?: number | nul
         bound_device_name: e.bound_device_name || '',
         bound_device_at: e.bound_device_at || null,
         is_device_bound: Boolean(String(e.bound_device_id || '').trim()),
-        personal_token: signEmployeeSessionToken(e.id, Math.max(1, Number(e.qr_link_version || 1)))
+        personal_token: signEmployeeSessionToken(e.id, Math.max(1, Number(e.qr_link_version || 1)), '', branchId)
       }))
       .sort((a, b) => {
         const aId = String(a?.employee_id || '').trim();

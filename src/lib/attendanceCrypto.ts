@@ -98,23 +98,40 @@ function safeEqual(a: string, b: string): boolean {
 }
 
 // ------------------------------------------------------------------
-// 1. Dynamic QR Token: SHOP2_<base64url(payload)>.<signature>
+// 1. Dynamic Branch-Isolated QR Token: SHOP2_<base64url(payload)>.<signature>
 // ------------------------------------------------------------------
 export interface QrPayload {
   ts: number;     // timestamp in milliseconds
   nonce: string;  // cryptographically random nonce
   did: string;    // authorized terminal deviceId
+  bid?: number;   // branchId (cryptographically bound to prevent cross-branch reuse)
 }
 
-export function signQrToken(deviceId: string, nowMs: number = Date.now()): { token: string; ts: number; nonce: string } {
+function buildQrSigningMaterial(payloadB64: string, branchId?: number | null, branchSalt?: string): string {
+  const bid = Number(branchId || 0);
+  if (bid > 0) {
+    const salt = String(branchSalt || '').trim();
+    return salt ? `SHOP2:B${bid}:${salt}:${payloadB64}` : `SHOP2:B${bid}:${payloadB64}`;
+  }
+  return `SHOP2:${payloadB64}`;
+}
+
+export function signQrToken(
+  deviceId: string,
+  nowMs: number = Date.now(),
+  branchId?: number | null,
+  branchSalt?: string
+): { token: string; ts: number; nonce: string } {
   const nonce = crypto.randomBytes(10).toString('hex');
+  const bid = Number(branchId || 0);
   const payload: QrPayload = {
     ts: nowMs,
     nonce,
-    did: deviceId
+    did: deviceId,
+    ...(bid > 0 ? { bid } : {})
   };
   const payloadB64 = toBase64Url(JSON.stringify(payload));
-  const signature = hmacSign(`SHOP2:${payloadB64}`);
+  const signature = hmacSign(buildQrSigningMaterial(payloadB64, bid > 0 ? bid : null, branchSalt));
   return {
     token: `SHOP2_${payloadB64}.${signature}`,
     ts: nowMs,
@@ -125,6 +142,8 @@ export function signQrToken(deviceId: string, nowMs: number = Date.now()): { tok
 export interface VerifyQrResult {
   valid: boolean;
   expired?: boolean;
+  branchMismatch?: boolean;
+  qrBranchId?: number;
   ts?: number;
   nonce?: string;
   deviceId?: string;
@@ -136,7 +155,7 @@ export function extractQrTokenString(rawInput: string): string {
   const trimmed = String(rawInput || '').trim();
   if (!trimmed) return '';
   if (trimmed.startsWith('SHOP2_')) return trimmed;
-  // Support direct phone-camera URLs like https://domain/q?t=SHOP2_... or /employee/attendance?qr=SHOP2_...
+  // Support direct phone-camera URLs like https://domain/q?b=1&t=SHOP2_... or /employee/attendance?qr=SHOP2_...
   try {
     if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith('/')) {
       const parsed = new URL(trimmed, 'http://localhost');
@@ -148,7 +167,37 @@ export function extractQrTokenString(rawInput: string): string {
   return match ? match[0] : trimmed;
 }
 
-export function verifyQrToken(rawToken: string, ttlSeconds: number = 22): VerifyQrResult {
+export function extractQrBranchHint(rawInput: string): number | null {
+  const trimmed = String(rawInput || '').trim();
+  if (!trimmed) return null;
+  try {
+    if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith('/')) {
+      const parsed = new URL(trimmed, 'http://localhost');
+      const bParam = Number(parsed.searchParams.get('b') || parsed.searchParams.get('branch') || 0);
+      if (bParam > 0) return bParam;
+    }
+  } catch {}
+  const token = extractQrTokenString(trimmed);
+  if (token.startsWith('SHOP2_')) {
+    const body = token.slice('SHOP2_'.length);
+    const dotIdx = body.indexOf('.');
+    if (dotIdx > 0) {
+      try {
+        const parsed = JSON.parse(fromBase64Url(body.slice(0, dotIdx)));
+        const bid = Number(parsed?.bid || 0);
+        if (bid > 0) return bid;
+      } catch {}
+    }
+  }
+  return null;
+}
+
+export function verifyQrToken(
+  rawToken: string,
+  ttlSeconds: number = 22,
+  expectedBranchId?: number | null,
+  expectedBranchSalt?: string
+): VerifyQrResult {
   const token = extractQrTokenString(rawToken);
   if (!token.startsWith('SHOP2_')) {
     return { valid: false, error: 'صيغة رمز QR غير صالحة — يجب مسح الرمز المباشر من شاشة المحل' };
@@ -163,10 +212,6 @@ export function verifyQrToken(rawToken: string, ttlSeconds: number = 22): Verify
   const payloadB64 = body.slice(0, dotIdx);
   const signature = body.slice(dotIdx + 1);
 
-  if (!hmacVerifyAny(`SHOP2:${payloadB64}`, signature)) {
-    return { valid: false, error: 'فشل التحقق التشفيري من رمز QR (توقيع غير صالح)' };
-  }
-
   let payload: QrPayload;
   try {
     payload = JSON.parse(fromBase64Url(payloadB64));
@@ -176,6 +221,40 @@ export function verifyQrToken(rawToken: string, ttlSeconds: number = 22): Verify
 
   if (typeof payload.ts !== 'number' || !payload.nonce || typeof payload.nonce !== 'string') {
     return { valid: false, error: 'بيانات رمز QR ناقصة أو غير صالحة' };
+  }
+
+  const payloadBranchId = Number(payload.bid || 0);
+  const expBid = Number(expectedBranchId || 0);
+
+  if (expBid > 0 && payloadBranchId > 0 && payloadBranchId !== expBid) {
+    return {
+      valid: false,
+      branchMismatch: true,
+      qrBranchId: payloadBranchId,
+      deviceId: payload.did || '',
+      error: '⛔ رمز QR هذا خاص بشاشة فرع آخر غير الفرع التابع له الموظف!'
+    };
+  }
+
+  // Verify signature strictly with branch-scoped material when bid is present (fallback to legacy only for pre-upgrade tokens without bid)
+  let sigOk = false;
+  if (payloadBranchId > 0) {
+    const salt = String(expectedBranchSalt || '').trim();
+    if (salt && hmacVerifyAny(buildQrSigningMaterial(payloadB64, payloadBranchId, salt), signature)) {
+      sigOk = true;
+    } else if (!salt && hmacVerifyAny(buildQrSigningMaterial(payloadB64, payloadBranchId), signature)) {
+      sigOk = true;
+    }
+  } else {
+    sigOk = hmacVerifyAny(`SHOP2:${payloadB64}`, signature);
+  }
+
+  if (!sigOk) {
+    return {
+      valid: false,
+      qrBranchId: payloadBranchId > 0 ? payloadBranchId : undefined,
+      error: 'فشل التحقق التشفيري من رمز QR (توقيع غير صالح أو يخص فرعاً آخر)'
+    };
   }
 
   const clampedTtl = Math.min(25, Math.max(15, Number(ttlSeconds) || 22));
@@ -189,6 +268,7 @@ export function verifyQrToken(rawToken: string, ttlSeconds: number = 22): Verify
     return {
       valid: false,
       expired: true,
+      qrBranchId: payloadBranchId > 0 ? payloadBranchId : undefined,
       ageMs,
       error: `انتهت صلاحية رمز QR (${Math.round(ageMs / 1000)} ثانية) — يرجى مسح الرمز المتجدد مباشرة من شاشة المحل`
     };
@@ -196,6 +276,7 @@ export function verifyQrToken(rawToken: string, ttlSeconds: number = 22): Verify
 
   return {
     valid: true,
+    qrBranchId: payloadBranchId > 0 ? payloadBranchId : undefined,
     ts: payload.ts,
     nonce: payload.nonce,
     deviceId: payload.did || '',
@@ -204,19 +285,27 @@ export function verifyQrToken(rawToken: string, ttlSeconds: number = 22): Verify
 }
 
 // ------------------------------------------------------------------
-// 2. Device Session Token (HMAC-SHA256)
+// 2. Device Session Token (HMAC-SHA256, Branch-Scoped)
 // ------------------------------------------------------------------
-export function signDeviceSessionToken(deviceId: string): string {
-  const payload = {
+export function signDeviceSessionToken(deviceId: string, branchId?: number | null): string {
+  const bid = Number(branchId || 0);
+  const payload: Record<string, any> = {
     deviceId,
     iat: Date.now()
   };
+  if (bid > 0) payload.bid = bid;
   const payloadB64 = toBase64Url(JSON.stringify(payload));
-  const sig = hmacSign(`DEV1:${payloadB64}`);
+  const sig = hmacSign(bid > 0 ? `DEV1:B${bid}:${payloadB64}` : `DEV1:${payloadB64}`);
   return `DEV1_${payloadB64}.${sig}`;
 }
 
-export function verifyDeviceSessionToken(rawToken: string): { valid: boolean; deviceId?: string; iat?: number; error?: string } {
+export function verifyDeviceSessionToken(rawToken: string): {
+  valid: boolean;
+  deviceId?: string;
+  branchId?: number;
+  iat?: number;
+  error?: string;
+} {
   const token = String(rawToken || '').trim();
   if (!token.startsWith('DEV1_')) {
     return { valid: false, error: 'جلسة الجهاز غير صالحة' };
@@ -228,36 +317,51 @@ export function verifyDeviceSessionToken(rawToken: string): { valid: boolean; de
   }
   const payloadB64 = body.slice(0, dotIdx);
   const sig = body.slice(dotIdx + 1);
-  if (!hmacVerifyAny(`DEV1:${payloadB64}`, sig)) {
-    return { valid: false, error: 'توقيع جلسة الجهاز غير صالح' };
-  }
+  let parsed: any;
   try {
-    const parsed = JSON.parse(fromBase64Url(payloadB64));
-    if (!parsed?.deviceId) return { valid: false, error: 'معرّف الجهاز مفقود' };
-    return { valid: true, deviceId: String(parsed.deviceId), iat: Number(parsed.iat || 0) };
+    parsed = JSON.parse(fromBase64Url(payloadB64));
   } catch {
     return { valid: false, error: 'بيانات جلسة الجهاز غير صالحة' };
   }
+  const bid = Number(parsed?.bid || 0);
+  const validSig =
+    (bid > 0 && hmacVerifyAny(`DEV1:B${bid}:${payloadB64}`, sig)) ||
+    (bid === 0 && hmacVerifyAny(`DEV1:${payloadB64}`, sig));
+  if (!validSig) {
+    return { valid: false, error: 'توقيع جلسة الجهاز غير صالح' };
+  }
+  if (!parsed?.deviceId) return { valid: false, error: 'معرّف الجهاز مفقود' };
+  return {
+    valid: true,
+    deviceId: String(parsed.deviceId),
+    branchId: bid > 0 ? bid : undefined,
+    iat: Number(parsed.iat || 0)
+  };
 }
 
 // ------------------------------------------------------------------
-// 3. Employee Session / Personal Link Token (HMAC-SHA256)
+// 3. Employee Session / Personal Link Token (HMAC-SHA256, Branch-Scoped)
 // ------------------------------------------------------------------
 export function signEmployeeSessionToken(
   employeeId: number,
   version: number = 1,
-  deviceId: string = ''
+  deviceId: string = '',
+  branchId?: number | null
 ): string {
+  const bid = Number(branchId || 0);
   const payload: Record<string, any> = {
     employeeId: Number(employeeId),
     v: Math.max(1, Number(version) || 1),
     iat: Date.now()
   };
+  if (bid > 0) {
+    payload.bid = bid;
+  }
   if (deviceId && String(deviceId).trim()) {
     payload.did = String(deviceId).trim();
   }
   const payloadB64 = toBase64Url(JSON.stringify(payload));
-  const sig = hmacSign(`EMP1:${payloadB64}`);
+  const sig = hmacSign(bid > 0 ? `EMP1:B${bid}:${payloadB64}` : `EMP1:${payloadB64}`);
   return `EMP1_${payloadB64}.${sig}`;
 }
 
@@ -285,6 +389,7 @@ export function extractEmployeeLinkTokenString(rawInput: string): string {
 export function verifyEmployeeSessionToken(rawToken: string): {
   valid: boolean;
   employeeId?: number;
+  branchId?: number;
   version?: number;
   deviceId?: string;
   error?: string;
@@ -296,17 +401,29 @@ export function verifyEmployeeSessionToken(rawToken: string): {
   if (dotIdx <= 0 || dotIdx === body.length - 1) return { valid: false, error: 'رمز جلسة الموظف تالف' };
   const payloadB64 = body.slice(0, dotIdx);
   const sig = body.slice(dotIdx + 1);
-  if (!hmacVerifyAny(`EMP1:${payloadB64}`, sig)) return { valid: false, error: 'توقيع جلسة الموظف غير صالح' };
+  let parsed: any;
   try {
-    const parsed = JSON.parse(fromBase64Url(payloadB64));
-    const empId = Number(parsed?.employeeId);
-    if (!empId || Number.isNaN(empId)) return { valid: false, error: 'معرّف الموظف مفقود' };
-    const version = Math.max(1, Number(parsed?.v || 1) || 1);
-    const deviceId = typeof parsed?.did === 'string' ? parsed.did.trim() : '';
-    return { valid: true, employeeId: empId, version, deviceId };
+    parsed = JSON.parse(fromBase64Url(payloadB64));
   } catch {
     return { valid: false, error: 'بيانات جلسة الموظف غير صالحة' };
   }
+  const bid = Number(parsed?.bid || 0);
+  const validSig =
+    (bid > 0 && hmacVerifyAny(`EMP1:B${bid}:${payloadB64}`, sig)) ||
+    (bid === 0 && hmacVerifyAny(`EMP1:${payloadB64}`, sig));
+  if (!validSig) return { valid: false, error: 'توقيع جلسة الموظف غير صالح' };
+
+  const empId = Number(parsed?.employeeId);
+  if (!empId || Number.isNaN(empId)) return { valid: false, error: 'معرّف الموظف مفقود' };
+  const version = Math.max(1, Number(parsed?.v || 1) || 1);
+  const deviceId = typeof parsed?.did === 'string' ? parsed.did.trim() : '';
+  return {
+    valid: true,
+    employeeId: empId,
+    branchId: bid > 0 ? bid : undefined,
+    version,
+    deviceId
+  };
 }
 
 export function generateEmployeeDeviceId(): string {
@@ -330,8 +447,10 @@ export function safeVerifyPin(inputPin: string, expectedPin: string): boolean {
   return safeEqual(a, b);
 }
 
-export function generateDeviceId(): string {
-  return `TRM-${crypto.randomUUID().slice(0, 8).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+export function generateDeviceId(branchId?: number | null): string {
+  const bid = Number(branchId || 0);
+  const prefix = bid > 0 ? `TRM-B${bid}` : 'TRM';
+  return `${prefix}-${crypto.randomUUID().slice(0, 8).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 }
 
 export function parseUserAgentDetails(ua: string): {

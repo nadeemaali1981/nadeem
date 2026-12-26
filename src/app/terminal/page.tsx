@@ -4,8 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { formatAmmanFullDateAr, formatAmmanTime12Ar } from '@/lib/ammanTime';
 import {
-  COMPANY_SETTINGS_BROADCAST_CHANNEL,
-  COMPANY_SETTINGS_STORAGE_EVENT_KEY,
+  getBranchTerminalStorageKeys,
   TERMINAL_BROADCAST_CHANNEL,
   TERMINAL_DEVICE_ID_KEY,
   TERMINAL_DEVICE_NAME_KEY,
@@ -13,6 +12,19 @@ import {
   TERMINAL_STORAGE_EVENT_KEY,
   TerminalRevocationPayload
 } from '@/lib/terminalSync';
+
+const BRANCH_ACCENTS = [
+  { bg: 'linear-gradient(135deg, #0ea5e9, #2563eb)', pillBg: 'rgba(14, 165, 233, 0.2)', border: '#38bdf8', text: '#7dd3fc' },
+  { bg: 'linear-gradient(135deg, #8b5cf6, #6d28d9)', pillBg: 'rgba(139, 92, 246, 0.2)', border: '#a78bfa', text: '#ddd6fe' },
+  { bg: 'linear-gradient(135deg, #10b981, #047857)', pillBg: 'rgba(16, 185, 129, 0.2)', border: '#34d399', text: '#a7f3d0' },
+  { bg: 'linear-gradient(135deg, #f59e0b, #d97706)', pillBg: 'rgba(245, 158, 11, 0.2)', border: '#fbbf24', text: '#fde68a' },
+  { bg: 'linear-gradient(135deg, #ec4899, #be185d)', pillBg: 'rgba(236, 72, 153, 0.2)', border: '#f472b6', text: '#fbcfe8' }
+];
+
+function getBranchAccent(branchId?: number | string | null) {
+  const n = Math.abs(Number(branchId || 0));
+  return BRANCH_ACCENTS[n % BRANCH_ACCENTS.length];
+}
 
 export default function TerminalQrPage() {
   const [authorized, setAuthorized] = useState(false);
@@ -24,6 +36,7 @@ export default function TerminalQrPage() {
   const [revokedNotice, setRevokedNotice] = useState('');
 
   const [shopName, setShopName] = useState('نديم للحسابات');
+  const [activeBranchCode, setActiveBranchCode] = useState('');
   const [branches, setBranches] = useState<Array<{ id: number; code: string; name: string; is_default?: boolean }>>([]);
   const [selectedBranchId, setSelectedBranchId] = useState<string>('');
   const [deviceInfo, setDeviceInfo] = useState<{ device_id: string; device_name: string } | null>(null);
@@ -41,6 +54,7 @@ export default function TerminalQrPage() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const sessionTokenRef = useRef<string>('');
   const deviceIdRef = useRef<string>('');
+  const activeBranchIdRef = useRef<string>('');
   const refreshSecondsRef = useRef<number>(8);
   const nextRefreshAtRef = useRef<number>(0);
   const fetchingTokenRef = useRef<boolean>(false);
@@ -63,7 +77,13 @@ export default function TerminalQrPage() {
       if (clearDeviceToken) {
         sessionTokenRef.current = '';
         try {
-          localStorage.removeItem(TERMINAL_SESSION_TOKEN_KEY);
+          const bid = activeBranchIdRef.current;
+          if (bid) {
+            const keys = getBranchTerminalStorageKeys(bid);
+            localStorage.removeItem(keys.sessionTokenKey);
+          } else {
+            localStorage.removeItem(TERMINAL_SESSION_TOKEN_KEY);
+          }
         } catch {}
       }
       if (notice) {
@@ -73,16 +93,19 @@ export default function TerminalQrPage() {
     [clearCanvas]
   );
 
-  const drawQrOnCanvas = useCallback(async (qrToken: string, publicBaseUrl?: string) => {
+  const drawQrOnCanvas = useCallback(async (qrToken: string, publicBaseUrl?: string, branchId?: number | string) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     try {
-      // Encode as direct HTTPS URL using configured publicBaseUrl (so terminal QR & employee activation link ALWAYS share the exact same origin!)
+      // Encode as direct HTTPS URL with explicit branch param (?b=<branchId>&t=SHOP2_...) so every branch has a distinct,
+      // self-identifying QR URL and always lands on the exact same origin as employee activation links!
       const configuredOrigin = String(publicBaseUrl || '').trim().replace(/\/+$/, '');
       const fallbackOrigin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
       const qrOrigin = configuredOrigin || fallbackOrigin;
+      const cleanBid = String(branchId || activeBranchIdRef.current || '').trim();
+      const bQuery = cleanBid ? `b=${encodeURIComponent(cleanBid)}&` : '';
       const directScanUrl = qrOrigin
-        ? `${qrOrigin}/q?t=${encodeURIComponent(qrToken)}`
+        ? `${qrOrigin}/q?${bQuery}t=${encodeURIComponent(qrToken)}`
         : qrToken;
 
       await QRCode.toCanvas(canvas, directScanUrl, {
@@ -125,11 +148,37 @@ export default function TerminalQrPage() {
         return;
       }
 
+      // Strict branch isolation guard: if stored token belongs to a DIFFERENT branch than requested ?branch=X,
+      // DO NOT display the wrong branch's QR — prompt to authorize THIS branch cleanly!
+      const expectedBranchId = activeBranchIdRef.current;
+      const serverBranchId = data.branchId ? String(data.branchId) : '';
+      if (expectedBranchId && serverBranchId && serverBranchId !== expectedBranchId) {
+        sessionTokenRef.current = '';
+        deviceIdRef.current = '';
+        clearCanvas();
+        setAuthorized(false);
+        setCheckingSession(false);
+        return;
+      }
+
+      if (serverBranchId) {
+        activeBranchIdRef.current = serverBranchId;
+        setSelectedBranchId(serverBranchId);
+        // Migrate/persist under branch-scoped localStorage keys so branches never collide
+        try {
+          const bKeys = getBranchTerminalStorageKeys(serverBranchId);
+          localStorage.setItem(bKeys.sessionTokenKey, token);
+          if (data.device?.device_id) localStorage.setItem(bKeys.deviceIdKey, data.device.device_id);
+          if (data.device?.device_name) localStorage.setItem(bKeys.deviceNameKey, data.device.device_name);
+        } catch {}
+      }
+
       const nextRefresh = Math.max(4, Number(data.refreshSeconds || 8));
       refreshSecondsRef.current = nextRefresh;
       setRefreshSeconds(nextRefresh);
       setExpiresInSeconds(Number(data.expiresInSeconds || 22));
-      if (data.shopName) setShopName(data.shopName);
+      if (data.branchName || data.shopName) setShopName(String(data.branchName || data.shopName));
+      if (data.branchCode) setActiveBranchCode(String(data.branchCode));
       if (data.device) {
         setDeviceInfo({
           device_id: data.device.device_id,
@@ -146,57 +195,14 @@ export default function TerminalQrPage() {
       setQrSequence((prev) => prev + 1);
 
       // Draw directly onto HTML <canvas> (no img/dataURL copyable)
-      await drawQrOnCanvas(data.token, data.publicBaseUrl);
+      await drawQrOnCanvas(data.token, data.publicBaseUrl, serverBranchId || expectedBranchId);
     } catch {
       setTokenError('انقطع الاتصال بالخادم — جاري إعادة المحاولة تلقائياً...');
     } finally {
       fetchingTokenRef.current = false;
       setCheckingSession(false);
     }
-  }, [drawQrOnCanvas, lockTerminal]);
-
-  // 0. Fetch live company/shop name immediately (even on PIN screen) & listen for live updates
-  useEffect(() => {
-    let active = true;
-    (async () => {
-      try {
-        const res = await fetch('/api/settings/company', { cache: 'no-store' });
-        const data = await res.json();
-        if (active && res.ok && data?.success && data?.settings?.company_name) {
-          setShopName(data.settings.company_name);
-        }
-      } catch {}
-    })();
-
-    let compChannel: BroadcastChannel | null = null;
-    try {
-      if ('BroadcastChannel' in window) {
-        compChannel = new BroadcastChannel(COMPANY_SETTINGS_BROADCAST_CHANNEL);
-        compChannel.onmessage = (ev) => {
-          const nextName = ev?.data?.settings?.company_name;
-          if (nextName) setShopName(String(nextName));
-        };
-      }
-    } catch {}
-
-    const onCompStorage = (ev: StorageEvent) => {
-      if (ev.key === COMPANY_SETTINGS_STORAGE_EVENT_KEY && ev.newValue) {
-        try {
-          const parsed = JSON.parse(ev.newValue);
-          if (parsed?.settings?.company_name) setShopName(String(parsed.settings.company_name));
-        } catch {}
-      }
-    };
-    window.addEventListener('storage', onCompStorage);
-
-    return () => {
-      active = false;
-      window.removeEventListener('storage', onCompStorage);
-      try {
-        compChannel?.close();
-      } catch {}
-    };
-  }, []);
+  }, [clearCanvas, drawQrOnCanvas, lockTerminal]);
 
   useEffect(() => {
     try {
@@ -204,27 +210,73 @@ export default function TerminalQrPage() {
     } catch {}
   }, [shopName]);
 
-  // 1. Initial load: restore stored session token if any
+  // 1. Load active branches first, resolve target branch (?branch=X), then restore ONLY that branch's isolated session!
   useEffect(() => {
-    try {
-      const savedToken = localStorage.getItem(TERMINAL_SESSION_TOKEN_KEY) || '';
-      const savedDevId = localStorage.getItem(TERMINAL_DEVICE_ID_KEY) || '';
-      const savedDevName = localStorage.getItem(TERMINAL_DEVICE_NAME_KEY) || '';
-      if (savedDevId) deviceIdRef.current = savedDevId;
-      if (savedDevName) setDeviceLabel(savedDevName);
+    let active = true;
+    (async () => {
+      let urlBranch = '';
+      try {
+        const params = new URLSearchParams(window.location.search);
+        urlBranch = (params.get('branch') || params.get('branchId') || '').trim();
+      } catch {}
 
-      if (savedToken) {
-        sessionTokenRef.current = savedToken;
-        setAuthorized(true);
-        setTimeout(() => {
-          fetchAndRenderToken();
-        }, 60);
-      } else {
+      let resolvedBranchId = urlBranch;
+      let matchedBranch: { id: number; code: string; name: string; is_default?: boolean } | null = null;
+      try {
+        const res = await fetch('/api/branches?activeOnly=1', { cache: 'no-store' });
+        const data = await res.json();
+        const list = Array.isArray(data?.branches) ? data.branches : [];
+        if (active && list.length > 0) {
+          setBranches(list);
+          matchedBranch =
+            list.find((b: any) => String(b.id) === String(urlBranch)) ||
+            list.find((b: any) => b.is_default) ||
+            list[0];
+          if (matchedBranch) {
+            resolvedBranchId = String(matchedBranch.id);
+            setSelectedBranchId(resolvedBranchId);
+            setShopName(String(matchedBranch.name));
+            setActiveBranchCode(String(matchedBranch.code || ''));
+          }
+        }
+      } catch {}
+
+      if (!active) return;
+      activeBranchIdRef.current = resolvedBranchId;
+
+      try {
+        const bKeys = getBranchTerminalStorageKeys(resolvedBranchId);
+        let savedToken = localStorage.getItem(bKeys.sessionTokenKey) || '';
+        let savedDevId = localStorage.getItem(bKeys.deviceIdKey) || '';
+        let savedDevName = localStorage.getItem(bKeys.deviceNameKey) || '';
+
+        // Safe legacy migration: ONLY check legacy global key if no branch-scoped key exists yet;
+        // fetchAndRenderToken strictly verifies serverBranchId === resolvedBranchId before accepting it!
+        if (!savedToken && (!urlBranch || matchedBranch?.is_default)) {
+          savedToken = localStorage.getItem(TERMINAL_SESSION_TOKEN_KEY) || '';
+          if (!savedDevId) savedDevId = localStorage.getItem(TERMINAL_DEVICE_ID_KEY) || '';
+          if (!savedDevName) savedDevName = localStorage.getItem(TERMINAL_DEVICE_NAME_KEY) || '';
+        }
+
+        if (savedDevId) deviceIdRef.current = savedDevId;
+        if (savedDevName) setDeviceLabel(savedDevName);
+
+        if (savedToken) {
+          sessionTokenRef.current = savedToken;
+          setTimeout(() => {
+            if (active) fetchAndRenderToken();
+          }, 40);
+        } else {
+          setCheckingSession(false);
+        }
+      } catch {
         setCheckingSession(false);
       }
-    } catch {
-      setCheckingSession(false);
-    }
+    })();
+
+    return () => {
+      active = false;
+    };
   }, [fetchAndRenderToken]);
 
   // 2. Live Amman clock + smooth countdown progress + auto refresh every N seconds
@@ -372,31 +424,6 @@ export default function TerminalQrPage() {
     };
   }, [fetchAndRenderToken]);
 
-  useEffect(() => {
-    let active = true;
-    (async () => {
-      try {
-        const params = new URLSearchParams(window.location.search);
-        const urlBranch = params.get('branch') || params.get('branchId') || '';
-        const res = await fetch('/api/branches?activeOnly=1', { cache: 'no-store' });
-        const data = await res.json();
-        const list = Array.isArray(data?.branches) ? data.branches : [];
-        if (active && list.length > 0) {
-          setBranches(list);
-          const matched = list.find((b: any) => String(b.id) === String(urlBranch));
-          const def = matched || list.find((b: any) => b.is_default) || list[0];
-          if (def) {
-            setSelectedBranchId(String(def.id));
-            setShopName((prev) => (prev === 'نديم للحسابات' ? String(def.name) : prev));
-          }
-        }
-      } catch {}
-    })();
-    return () => {
-      active = false;
-    };
-  }, []);
-
   const handleAuthorizeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!pin.trim()) {
@@ -408,8 +435,9 @@ export default function TerminalQrPage() {
     setRevokedNotice('');
 
     try {
-      const existingDeviceId = localStorage.getItem(TERMINAL_DEVICE_ID_KEY) || undefined;
       const parsedBranchId = parseInt(selectedBranchId, 10);
+      const bKeys = getBranchTerminalStorageKeys(Number.isInteger(parsedBranchId) && parsedBranchId > 0 ? parsedBranchId : '');
+      const existingDeviceId = localStorage.getItem(bKeys.deviceIdKey) || undefined;
       const res = await fetch('/api/terminal/authorize', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -426,19 +454,27 @@ export default function TerminalQrPage() {
         return;
       }
 
+      const finalBranchId = String(data.branch_id || parsedBranchId || '');
+      activeBranchIdRef.current = finalBranchId;
+      setSelectedBranchId(finalBranchId);
       sessionTokenRef.current = data.deviceSessionToken;
       deviceIdRef.current = data.device.device_id;
       try {
-        localStorage.setItem(TERMINAL_SESSION_TOKEN_KEY, data.deviceSessionToken);
-        localStorage.setItem(TERMINAL_DEVICE_ID_KEY, data.device.device_id);
-        localStorage.setItem(TERMINAL_DEVICE_NAME_KEY, data.device.device_name || '');
+        const finalKeys = getBranchTerminalStorageKeys(finalBranchId);
+        localStorage.setItem(finalKeys.sessionTokenKey, data.deviceSessionToken);
+        localStorage.setItem(finalKeys.deviceIdKey, data.device.device_id);
+        localStorage.setItem(finalKeys.deviceNameKey, data.device.device_name || '');
+        if (finalBranchId) {
+          window.history.replaceState({}, '', `/terminal?branch=${encodeURIComponent(finalBranchId)}`);
+        }
       } catch {}
 
       setDeviceInfo({
         device_id: data.device.device_id,
         device_name: data.device.device_name
       });
-      if (data.settings?.shop_name) setShopName(data.settings.shop_name);
+      if (data.branch_name || data.settings?.shop_name) setShopName(String(data.branch_name || data.settings?.shop_name));
+      if (data.branch_code) setActiveBranchCode(String(data.branch_code));
       if (data.settings?.qr_refresh_seconds) {
         refreshSecondsRef.current = data.settings.qr_refresh_seconds;
         setRefreshSeconds(data.settings.qr_refresh_seconds);
@@ -454,6 +490,11 @@ export default function TerminalQrPage() {
     } finally {
       setAuthLoading(false);
     }
+  };
+
+  const handleSwitchTerminalBranch = (nextBranchId: string) => {
+    if (!nextBranchId || nextBranchId === selectedBranchId) return;
+    window.location.href = `/terminal?branch=${encodeURIComponent(nextBranchId)}`;
   };
 
   const toggleFullscreen = async () => {
@@ -591,7 +632,7 @@ export default function TerminalQrPage() {
               width: 44,
               height: 44,
               borderRadius: 12,
-              background: 'linear-gradient(135deg, #0ea5e9, #2563eb)',
+              background: getBranchAccent(selectedBranchId).bg,
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
@@ -603,16 +644,54 @@ export default function TerminalQrPage() {
             QR
           </div>
           <div>
-            <div style={{ fontSize: '1.15rem', fontWeight: 800, color: '#fff' }}>
-              {shopName} — شاشة الحضور والانصراف
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+              <span style={{ fontSize: '1.15rem', fontWeight: 800, color: '#fff' }}>
+                {shopName} — شاشة الحضور والانصراف
+              </span>
+              <span
+                style={{
+                  background: getBranchAccent(selectedBranchId).pillBg,
+                  border: `1px solid ${getBranchAccent(selectedBranchId).border}`,
+                  color: getBranchAccent(selectedBranchId).text,
+                  padding: '0.15rem 0.65rem',
+                  borderRadius: 999,
+                  fontSize: '0.76rem',
+                  fontWeight: 800
+                }}
+              >
+                🏢 فرع مستقل: {shopName}{activeBranchCode ? ` (${activeBranchCode})` : ''}
+              </span>
             </div>
             <div style={{ fontSize: '0.8rem', color: '#94a3b8' }}>
-              توقيت الأردن المعتمد (Asia/Amman) • توقيع تشفيري HMAC-SHA256
+              رمز QR خاص ومشفّر حصرياً لهذا الفرع • توقيت الأردن (Asia/Amman)
             </div>
           </div>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+          {branches.length > 1 && (
+            <select
+              value={selectedBranchId}
+              onChange={(e) => handleSwitchTerminalBranch(e.target.value)}
+              title="فتح شاشة QR لفرع آخر (كل فرع مستقل برمزه)"
+              style={{
+                background: 'rgba(30, 41, 59, 0.9)',
+                color: '#f8fafc',
+                border: `1px solid ${getBranchAccent(selectedBranchId).border}`,
+                borderRadius: 10,
+                padding: '0.45rem 0.75rem',
+                fontSize: '0.84rem',
+                fontWeight: 800,
+                cursor: 'pointer'
+              }}
+            >
+              {branches.map((b) => (
+                <option key={b.id} value={String(b.id)}>
+                  🏢 شاشة فرع: {b.name} ({b.code})
+                </option>
+              ))}
+            </select>
+          )}
           <button
             type="button"
             onClick={toggleFullscreen}
@@ -729,11 +808,7 @@ export default function TerminalQrPage() {
                   </label>
                   <select
                     value={selectedBranchId}
-                    onChange={(e) => {
-                      setSelectedBranchId(e.target.value);
-                      const chosen = branches.find((b) => String(b.id) === e.target.value);
-                      if (chosen) setShopName(chosen.name);
-                    }}
+                    onChange={(e) => handleSwitchTerminalBranch(e.target.value)}
                     style={{
                       width: '100%',
                       padding: '0.7rem 0.9rem',
@@ -991,6 +1066,21 @@ export default function TerminalQrPage() {
               }}
             >
               <div style={{ textAlign: 'center' }}>
+                <div
+                  style={{
+                    display: 'inline-block',
+                    background: getBranchAccent(selectedBranchId).pillBg,
+                    border: `1px solid ${getBranchAccent(selectedBranchId).border}`,
+                    color: getBranchAccent(selectedBranchId).text,
+                    padding: '0.25rem 0.85rem',
+                    borderRadius: 999,
+                    fontSize: '0.84rem',
+                    fontWeight: 900,
+                    marginBottom: 8
+                  }}
+                >
+                  🏢 QR حصري لفرع: {shopName}{activeBranchCode ? ` (${activeBranchCode})` : ''}
+                </div>
                 <div style={{ fontSize: '1.15rem', fontWeight: 800, color: '#fff' }}>
                   امسح رمز الحضور والانصراف
                 </div>

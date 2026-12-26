@@ -608,12 +608,21 @@ export default function AttendanceSettingsPanel() {
     notifyToast(ok ? `تم نسخ رابط ${label}` : 'تعذر نسخ الرابط تلقائياً');
   };
 
-  const buildPersonalEmployeeUrl = (emp: EmployeeScheduleRow, overrideToken?: string, overrideBase?: string) => {
+  const buildPersonalEmployeeUrl = (
+    emp: EmployeeScheduleRow,
+    overrideToken?: string,
+    overrideBase?: string,
+    overridePath?: string
+  ) => {
     const cleanOverrideBase = String(overrideBase || '').trim().replace(/\/+$/, '');
     const base = cleanOverrideBase || resolvePublicBaseUrl();
+    if (overridePath && overridePath.startsWith('/')) {
+      return `${base}${overridePath}`;
+    }
     const token = String(overrideToken || emp.personal_token || '').trim();
     if (!token) return `${base}/employee/attendance`;
-    return `${base}/employee/attendance?link=${encodeURIComponent(token)}`;
+    const bParam = activeBranchId ? `branch=${encodeURIComponent(String(activeBranchId))}&` : '';
+    return `${base}/employee/attendance?${bParam}link=${encodeURIComponent(token)}`;
   };
 
   const fetchFreshPersonalLinkForEmployee = async (emp: EmployeeScheduleRow): Promise<string> => {
@@ -638,7 +647,12 @@ export default function AttendanceSettingsPanel() {
               : row
           )
         );
-        return buildPersonalEmployeeUrl(emp, String(data.token), String(data.public_base_url || ''));
+        return buildPersonalEmployeeUrl(
+          emp,
+          String(data.token),
+          String(data.public_base_url || ''),
+          String(data.path || '')
+        );
       }
     } catch {}
     return buildPersonalEmployeeUrl(emp);
@@ -651,10 +665,10 @@ export default function AttendanceSettingsPanel() {
       setBanner({ type: 'error', text: 'تعذر نسخ الرابط تلقائياً — يرجى استخدام زر واتساب أو النسخ اليدوي' });
       return;
     }
-    notifyToast(`تم نسخ رابط هاتف الموظف (${emp.name}) بنجاح`);
+    notifyToast(`تم نسخ رابط فرع (${settings.shop_name}) للموظف (${emp.name}) بنجاح`);
     setBanner({
       type: 'success',
-      text: `تم نسخ الرابط الشخصي المحدّث للموظف "${emp.name}" (${url.split('?')[0]}) — يتفعّل هذا الرابط على جهاز واحد فقط معتمد في هذا الفرع (أول جهاز يفتحه الموظف من Safari أو Chrome).`
+      text: `تم نسخ رابط التفعيل المستقل لفرع "${settings.shop_name}" للموظف "${emp.name}" — هذا الرابط حصري لفرع "${settings.shop_name}" فقط ولا يتداخل مع أي فرع آخر.`
     });
   };
 
@@ -693,7 +707,7 @@ export default function AttendanceSettingsPanel() {
     const url = await fetchFreshPersonalLinkForEmployee(emp);
     const digits = String(emp.phone || '').replace(/[^\d]/g, '');
     const intlPhone = digits.startsWith('07') && digits.length === 10 ? `962${digits.slice(1)}` : digits;
-    const msg = `مرحباً ${emp.name}،\nهذا رابطك الشخصي لتسجيل الحضور والمغادرات والانصراف عبر مسح رمز QR من هاتفك في ${settings.shop_name}:\n${url}\n\n⚠️ مهم: افتح الرابط من متصفح الهاتف الأساسي (Safari أو Chrome) لأن الرابط يتفعّل على جهاز واحد فقط معتمد (أول جهاز يتم فتح الرابط من خلاله) وسيُظهر اسمك فقط تلقائياً عند مسح QR.`;
+    const msg = `مرحباً ${emp.name}،\nهذا رابط التفعيل الشخصي المستقل الخاص بك في فرع (${settings.shop_name}) لتسجيل الحضور والمغادرات والانصراف عبر مسح رمز QR الخاص بفرع (${settings.shop_name}):\n${url}\n\n⚠️ مهم: افتح الرابط من متصفح الهاتف الأساسي (Safari أو Chrome) لأن هذا الرابط خاص بفرع (${settings.shop_name}) فقط ويتفعّل على جهاز واحد معتمد.`;
     const waUrl = intlPhone
       ? `https://wa.me/${intlPhone}?text=${encodeURIComponent(msg)}`
       : `https://wa.me/?text=${encodeURIComponent(msg)}`;
@@ -721,11 +735,26 @@ export default function AttendanceSettingsPanel() {
         }}
       >
         <div>
-          <h3 style={{ fontSize: '1rem', fontWeight: 800, color: '#1e3a5f', marginBottom: 3 }}>
-            🛡️ لوحة تحكم المالك — نظام الحضور والانصراف الذكي عبر QR
-          </h3>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap', marginBottom: 3 }}>
+            <h3 style={{ fontSize: '1rem', fontWeight: 800, color: '#1e3a5f', margin: 0 }}>
+              🛡️ لوحة تحكم المالك — نظام الحضور والانصراف الذكي عبر QR
+            </h3>
+            <span
+              style={{
+                background: '#dbeafe',
+                color: '#1e40af',
+                border: '1px solid #93c5fd',
+                padding: '2px 10px',
+                borderRadius: 999,
+                fontSize: '0.76rem',
+                fontWeight: 900
+              }}
+            >
+              🏢 فرع مستقل: {settings.shop_name}
+            </span>
+          </div>
           <p style={{ fontSize: '0.82rem', color: '#475569', margin: 0 }}>
-            التحكم الكامل بشاشة المحل، الأجهزة المفوضة، رمز PIN، استراحة الغداء، موافقات الدخول المبكر، وجداول الموظفين.
+            شاشة QR وروابط تفعيل هواتف الموظفين معزولة ومشفّرة بشكل مستقل تماماً لفرع ({settings.shop_name}) دون أي تداخل مع الفروع الأخرى.
           </p>
         </div>
 
@@ -737,14 +766,14 @@ export default function AttendanceSettingsPanel() {
             className="btn btn-primary btn-sm"
             style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: 5 }}
           >
-            🖥️ فتح شاشة المحل (/terminal)
+            🖥️ فتح شاشة QR فرع ({settings.shop_name})
           </a>
           <button
             type="button"
             className="btn btn-secondary btn-sm"
-            onClick={() => copyUrl(terminalPathWithBranch, 'شاشة المحل', false)}
+            onClick={() => copyUrl(terminalPathWithBranch, `شاشة QR فرع (${settings.shop_name})`, false)}
           >
-            📋 نسخ رابط الشاشة
+            📋 نسخ رابط شاشة الفرع
           </button>
           <a
             href="/employee/attendance"
