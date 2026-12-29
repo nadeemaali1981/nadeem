@@ -2005,7 +2005,7 @@ async function getPriorExtraRevenues(sheetDate) {
   await initSchema();
   const branchId = await resolveBranchId();
   const row = await get(`
-    SELECT COALESCE(SUM(COALESCE(i.amount1, 0)), 0) as total
+    SELECT COALESCE(SUM(COALESCE(i.amount1, 0) - COALESCE(i.amount2, 0)), 0) as total
     FROM daily_sheet_items i
     JOIN daily_sheets s ON s.id = i.sheet_id
     WHERE s.branch_id = ?
@@ -6459,25 +6459,29 @@ async function getExtraRevenueOpeningMovements(includeDaily = true) {
           s.sheet_date,
           s.day_name,
           COALESCE(i.col1, '') as desc,
-          COALESCE(i.amount1, 0) as amount,
+          COALESCE(i.amount1, 0) as credit_amount,
+          COALESCE(i.amount2, 0) as debit_amount,
           i.created_at
         FROM daily_sheet_items i
         JOIN daily_sheets s ON s.id = i.sheet_id
         WHERE s.branch_id = ?
           AND i.category IN ('extra_revenue', 'extra_revenues')
-          AND COALESCE(i.amount1, 0) > 0
+          AND (COALESCE(i.amount1, 0) > 0 OR COALESCE(i.amount2, 0) > 0)
         ORDER BY s.sheet_date ASC, i.id ASC
       `, [branchId]);
 
       dailyItems.forEach(item => {
+        const creditAmt = Number(item.credit_amount || 0);
+        const debitAmt = Number(item.debit_amount || 0);
+        const defaultLabel = debitAmt > 0 && creditAmt === 0 ? 'خصم / مدين إيرادات أخرى' : 'إيرادات أخرى';
         allMovements.push({
           id: 'daily_' + item.item_id,
           source: 'daily_sheet',
           movement_date: item.sheet_date,
           day_name: item.day_name || getArabicDayName(item.sheet_date),
-          description: (item.desc ? item.desc : 'إيرادات أخرى') + ' (يومية ' + item.sheet_date + ')',
-          credit: Number(item.amount || 0),
-          debit: 0,
+          description: (item.desc ? item.desc : defaultLabel) + ' (يومية ' + item.sheet_date + ')',
+          credit: creditAmt,
+          debit: debitAmt,
           balance_after: 0,
           created_at: item.created_at
         });

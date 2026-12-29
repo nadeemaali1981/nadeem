@@ -8855,14 +8855,17 @@ async function loadExtraRevMovements() {
     const summary = data.summary || { total_credit: 0, total_debit: 0, net_balance: 0, count: 0 };
 
     const curSym = getCompanyCurrencySymbol();
+    const allCreditSum = extraRevMovementsCache.reduce((acc, m) => acc + Number(m.credit || 0), 0);
+    const allDebitSum = extraRevMovementsCache.reduce((acc, m) => acc + Number(m.debit || 0), 0);
+
     const netEl = document.getElementById('kpiExtraRevOpeningNet');
     if (netEl) netEl.textContent = formatCurrency(summary.net_balance) + ' ' + curSym;
 
     const creditEl = document.getElementById('kpiExtraRevOpeningTotalCredit');
-    if (creditEl) creditEl.textContent = '+' + formatCurrency(summary.total_credit) + ' ' + curSym;
+    if (creditEl) creditEl.textContent = '+' + formatCurrency(allCreditSum) + ' ' + curSym;
 
     const debitEl = document.getElementById('kpiExtraRevOpeningTotalDebit');
-    if (debitEl) debitEl.textContent = '-' + formatCurrency(summary.total_debit) + ' ' + curSym;
+    if (debitEl) debitEl.textContent = '-' + formatCurrency(allDebitSum) + ' ' + curSym;
 
     const countEl = document.getElementById('kpiExtraRevOpeningCount');
     if (countEl) countEl.textContent = String(extraRevMovementsCache.length);

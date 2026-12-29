@@ -2057,22 +2057,30 @@ function renderExtraRevenuesTable() {
   if (!state.items.extra_revenues || state.items.extra_revenues.length === 0) {
     tbody.innerHTML = `
       <tr class="empty-row-placeholder">
-        <td colspan="3">لا توجد إيرادات إضافية (<span onclick="addRow('extra_revenues')">+ أضف سطر</span>)</td>
+        <td colspan="4">لا توجد إيرادات إضافية (<span onclick="addRow('extra_revenues')">+ أضف سطر</span>)</td>
       </tr>
     `;
     return;
   }
 
   state.items.extra_revenues.forEach((row, idx) => {
+    const debitVal = parseFloat(row.amount2) || 0;
     const tr = document.createElement('tr');
     tr.innerHTML = `
       <td>
-        <input type="text" class="table-input" value="${escapeHtml(row.col1 || '')}" placeholder="نوع الإيراد (مثلاً: فرق توصيل)"
+        <input type="text" class="table-input" value="${escapeHtml(row.col1 || '')}" placeholder="نوع الإيراد / البيان (مثلاً: فرق توصيل)"
                oninput="updateRowCol('extra_revenues', ${idx}, 'col1', this.value)">
       </td>
-      <td style="width: 130px;">
+      <td style="width: 115px;">
         <input type="text" inputmode="decimal" class="table-input num" value="${row.amount1 > 0 ? formatMoney(row.amount1) : ''}" placeholder="0:00"
+               style="color: #059669; font-weight: 700;"
                oninput="updateRowAmount('extra_revenues', ${idx}, 'amount1', this.value)"
+               onblur="this.value = parseMoney(this.value) > 0 ? formatMoney(parseMoney(this.value)) : ''">
+      </td>
+      <td style="width: 115px;">
+        <input type="text" inputmode="decimal" class="table-input num" value="${debitVal > 0 ? formatMoney(debitVal) : ''}" placeholder="0:00"
+               style="color: #dc2626; font-weight: 700;${debitVal > 0 ? ' border-color: #fca5a5; background: #fef2f2;' : ''}"
+               oninput="updateRowAmount('extra_revenues', ${idx}, 'amount2', this.value)"
                onblur="this.value = parseMoney(this.value) > 0 ? formatMoney(parseMoney(this.value)) : ''">
       </td>
       <td style="width: 38px; text-align: center;">
@@ -2394,7 +2402,9 @@ function recalculateAll() {
   const sumEmployeeAdvances = sumCategory('employee_advances', 'amount1');
   const sumSupplierPayments = sumCategory('supplier_payments', 'amount1');
   const sumCashPurchases = sumCategory('cash_purchases', 'amount1');
-  const sumExtraRevenues = sumCategory('extra_revenues', 'amount1');
+  const sumExtraRevenuesCredit = sumCategory('extra_revenues', 'amount1');
+  const sumExtraRevenuesDebit = sumCategory('extra_revenues', 'amount2');
+  const sumExtraRevenues = Math.round((sumExtraRevenuesCredit - sumExtraRevenuesDebit) * 100) / 100;
   const sumRevenueExpenses = sumCategory('revenue_expenses', 'amount1');
 
   // Merchant dispatches total
@@ -2423,9 +2433,13 @@ function recalculateAll() {
   setText('kpiEmployeeAdvances', formatMoney(sumEmployeeAdvances));
   setText('kpiSupplierPayments', formatMoney(sumSupplierPayments));
 
-  // إيرادات أخرى KPI (اليوم الحالي + التراكمي مع الرصيد الافتتاحي في الإعدادات)
+  // إيرادات أخرى KPI (اليوم الحالي صافي دائن - مدين + التراكمي مع الرصيد الافتتاحي في الإعدادات)
+  const sumExtraEl = document.getElementById('sumExtraRevenues');
+  if (sumExtraEl) {
+    sumExtraEl.style.color = sumExtraRevenues < 0 ? '#dc2626' : '';
+  }
   setText('kpiExtraRevenues', formatMoney(sumExtraRevenues));
-  const totalExtraRevenues = (state.priorExtraRevenues || 0) + (state.extraRevOpeningBalance || 0) + sumExtraRevenues;
+  const totalExtraRevenues = Math.round(((state.priorExtraRevenues || 0) + (state.extraRevOpeningBalance || 0) + sumExtraRevenues) * 100) / 100;
   setText('kpiTotalExtraRevenues', formatMoney(totalExtraRevenues));
 
   // 1. معادلة الصندوق الحالي لليوم:
@@ -2464,7 +2478,7 @@ function recalculateAll() {
 
   const salesCash = state.sales.cash || 0;
   const salesDelivery = state.sales.delivery || 0;
-  const netCashRemaining = (salesCash + salesDelivery) - (sumCashInternalExpenses + sumCashEmployeeAdvances + sumCashSupplierPayments + sumCashFromPurchases + sumExtraRevenues);
+  const netCashRemaining = (salesCash + salesDelivery) - (sumCashInternalExpenses + sumCashEmployeeAdvances + sumCashSupplierPayments + sumCashFromPurchases + sumExtraRevenuesCredit);
 
   setText('kpiNetCash', formatMoney(netCashRemaining));
   const kpiNetCard = document.getElementById('kpiNetCashCard');
